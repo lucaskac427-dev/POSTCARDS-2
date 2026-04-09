@@ -9,6 +9,9 @@ from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parent
 OUTPUTS_DIR = ROOT_DIR / "outputs"
+OUTPUTS_2_DIR = ROOT_DIR / "outputs2"
+OUTPUTS_VIDEO_DIR = ROOT_DIR / "outputs_video"
+PNG_OUTPUTS_DIR = ROOT_DIR / "PNG OUTPUTS"
 CUSTOM_TEMPLATES_PATH = ROOT_DIR / "custom_templates.json"
 
 
@@ -19,8 +22,33 @@ class GenerationPathSet:
     final_path: Path
 
 
+@dataclass(frozen=True)
+class StaticDesignPaths:
+    file_base: str
+    folder_name: str
+    generation_dir: Path
+    preview_path: Path
+    final_path: Path
+    metadata_path: Path
+    timestamp: str
+
+
+@dataclass(frozen=True)
+class FinalPairPaths:
+    file_base: str
+    folder_name: str
+    generation_dir: Path
+    front_tiff_path: Path
+    back_tiff_path: Path
+    metadata_path: Path
+    timestamp: str
+
+
 def ensure_storage() -> None:
     OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+    OUTPUTS_2_DIR.mkdir(parents=True, exist_ok=True)
+    OUTPUTS_VIDEO_DIR.mkdir(parents=True, exist_ok=True)
+    PNG_OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
     if not CUSTOM_TEMPLATES_PATH.exists():
         save_template_store({}, {})
 
@@ -139,6 +167,53 @@ def build_generation_paths(
     return sanitized_base, folder_name, generation_dir, path_sets, metadata_path, timestamp
 
 
+def build_static_design_paths(
+    output_dir: Path,
+    base_name: str,
+    preview_suffix: str = "_preview.png",
+    final_suffix: str = ".tiff",
+    metadata_suffix: str = "_metadata.json",
+) -> StaticDesignPaths:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    sanitized_base = sanitize_filename_base(base_name)
+    folder_name = _next_generation_folder_name(output_dir, sanitized_base)
+    generation_dir = output_dir / folder_name
+    generation_dir.mkdir(parents=True, exist_ok=False)
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+
+    return StaticDesignPaths(
+        file_base=sanitized_base,
+        folder_name=folder_name,
+        generation_dir=generation_dir,
+        preview_path=generation_dir / f"{sanitized_base}{preview_suffix}",
+        final_path=generation_dir / f"{sanitized_base}{final_suffix}",
+        metadata_path=generation_dir / f"{sanitized_base}{metadata_suffix}",
+        timestamp=timestamp,
+    )
+
+
+def build_final_pair_paths(
+    output_dir: Path,
+    base_name: str,
+) -> FinalPairPaths:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    sanitized_base = sanitize_filename_base(base_name)
+    folder_name = _next_generation_folder_name(output_dir, sanitized_base)
+    generation_dir = output_dir / folder_name
+    generation_dir.mkdir(parents=True, exist_ok=False)
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+
+    return FinalPairPaths(
+        file_base=sanitized_base,
+        folder_name=folder_name,
+        generation_dir=generation_dir,
+        front_tiff_path=generation_dir / f"{sanitized_base}_front.tiff",
+        back_tiff_path=generation_dir / f"{sanitized_base}_back.tiff",
+        metadata_path=generation_dir / f"{sanitized_base}_metadata.json",
+        timestamp=timestamp,
+    )
+
+
 def next_available_path(path: Path) -> Path:
     if not path.exists():
         return path
@@ -157,7 +232,7 @@ def save_generation_metadata(metadata_path: Path, payload: dict[str, Any]) -> No
 
 def load_recent_generation_history(
     output_dir: Path = OUTPUTS_DIR,
-    limit: int = 8,
+    limit: int | None = 8,
 ) -> list[dict[str, Any]]:
     if not output_dir.exists():
         return []
@@ -180,7 +255,7 @@ def load_recent_generation_history(
         payload.setdefault("generation_folder_name", metadata_path.parent.name)
         payload.setdefault("generation_folder_path", str(metadata_path.parent.resolve()))
         history_items.append(payload)
-        if len(history_items) >= limit:
+        if limit is not None and len(history_items) >= limit:
             break
 
     return history_items
@@ -188,13 +263,16 @@ def load_recent_generation_history(
 
 def load_recent_image_records(
     output_dir: Path = OUTPUTS_DIR,
-    history_limit: int = 12,
-    image_limit: int = 24,
+    history_limit: int | None = 12,
+    image_limit: int | None = 24,
+    design_surface: str | None = "front_artwork",
 ) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
 
     for entry in load_recent_generation_history(output_dir, limit=history_limit):
+        if design_surface and entry.get("design_surface", "front_artwork") != design_surface:
+            continue
         timestamp = entry.get("timestamp", "Unknown timestamp")
         folder_name = entry.get("generation_folder_name", "unknown_folder")
         file_base = entry.get("file_base") or folder_name
@@ -261,7 +339,7 @@ def load_recent_image_records(
                         ),
                     }
                 )
-                if len(records) >= image_limit:
+                if image_limit is not None and len(records) >= image_limit:
                     return records
 
     return records

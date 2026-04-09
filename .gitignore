@@ -23,3 +23,14 @@ __pycache__/
 # Generated artwork exports
 outputs/*
 !outputs/.gitkeep
+outputs2/*
+!outputs2/.gitkeep
+outputs_video/*
+!outputs_video/.gitkeep
+PNG OUTPUTS/*
+!PNG OUTPUTS/.gitkeep
+
+# Local design libraries and scratch previews
+finalpostcarddesigns/
+Final Postcard Designs/
+front_slogan_check_v3.png

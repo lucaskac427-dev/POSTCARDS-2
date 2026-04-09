@@ -39,6 +39,9 @@ class OutputValidation:
     compression: str
     width_inches: float
     height_inches: float
+    expected_width_px: int
+    expected_height_px: int
+    expected_dpi: int
     is_valid: bool
 
 
@@ -163,7 +166,12 @@ def create_processed_preview(
     )
 
 
-def validate_output_image(output_image_path: str | Path) -> OutputValidation:
+def validate_output_image(
+    output_image_path: str | Path,
+    expected_width_px: int = TARGET_WIDTH_PX,
+    expected_height_px: int = TARGET_HEIGHT_PX,
+    expected_dpi: int = TARGET_DPI,
+) -> OutputValidation:
     output_path = Path(output_image_path)
 
     with Image.open(output_path) as image:
@@ -180,10 +188,10 @@ def validate_output_image(output_image_path: str | Path) -> OutputValidation:
     width_inches = width_px / dpi_x if dpi_x else 0.0
     height_inches = height_px / dpi_y if dpi_y else 0.0
     is_valid = (
-        width_px == TARGET_WIDTH_PX
-        and height_px == TARGET_HEIGHT_PX
-        and abs(dpi_x - TARGET_DPI) < 0.01
-        and abs(dpi_y - TARGET_DPI) < 0.01
+        width_px == expected_width_px
+        and height_px == expected_height_px
+        and abs(dpi_x - expected_dpi) < 0.01
+        and abs(dpi_y - expected_dpi) < 0.01
         and image_format.upper() == "TIFF"
         and mode == "RGB"
         and compression == "tiff_lzw"
@@ -200,6 +208,9 @@ def validate_output_image(output_image_path: str | Path) -> OutputValidation:
         compression=compression,
         width_inches=width_inches,
         height_inches=height_inches,
+        expected_width_px=expected_width_px,
+        expected_height_px=expected_height_px,
+        expected_dpi=expected_dpi,
         is_valid=is_valid,
     )
 
