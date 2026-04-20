@@ -1,0 +1,1177 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Vizualizer AR Plane Editor</title>
+<style>
+  html, body {
+    width: 100%; height: 100%; margin: 0; padding: 0;
+    background: #f4f5f9;
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', sans-serif;
+    color: #1f2028;
+  }
+  canvas#scene {
+    position: absolute; inset: 0;
+    width: 100%; height: 100%;
+    display: block;
+    outline: none;
+  }
+  .pill {
+    position: absolute;
+    padding: 6px; border-radius: 10px;
+    background: rgba(255,255,255,0.94);
+    box-shadow: 0 2px 10px rgba(0,0,0,0.12);
+    z-index: 5;
+    user-select: none;
+    display: flex; gap: 6px;
+    flex-wrap: wrap;
+  }
+  #targetSel { top: 10px; left: 10px; }
+  #modeBar  { top: 10px; left: 50%; transform: translateX(-50%); }
+  #actions  { top: 10px; right: 10px; }
+  .pill button {
+    font-size: 11px; font-weight: 600;
+    padding: 6px 10px;
+    border: 1px solid #d8d8df;
+    background: #fff;
+    color: #1f2028;
+    border-radius: 6px;
+    cursor: pointer;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+  }
+  .pill button:hover { background: #f1f1f5; }
+  .pill button.active {
+    background: #1f2028;
+    color: #f3c46a;
+    border-color: #1f2028;
+  }
+  .pill .sep { width: 1px; background: #e0e0e6; margin: 2px 2px; }
+  #hint {
+    position: absolute; bottom: 10px; left: 10px;
+    padding: 6px 10px;
+    background: rgba(255,255,255,0.85);
+    border-radius: 6px;
+    font-size: 11px; color: #4a4a55;
+    pointer-events: none;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+    z-index: 5;
+    max-width: 360px;
+  }
+  #readout {
+    position: absolute; bottom: 10px; right: 10px;
+    padding: 8px 12px;
+    background: rgba(255,255,255,0.94);
+    border-radius: 8px;
+    font-size: 11px; color: #1f2028;
+    font-variant-numeric: tabular-nums;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+    z-index: 5;
+    line-height: 1.55;
+    min-width: 190px;
+  }
+  #readout b { color: #896215; }
+  #readout .label {
+    display: inline-block; width: 50px; color: #6a6a75;
+  }
+  #error {
+    position: absolute; inset: 0;
+    display: none;
+    align-items: center; justify-content: center;
+    background: rgba(255,255,255,0.95);
+    color: #b33030;
+    font-size: 13px;
+    text-align: center;
+    padding: 20px;
+    z-index: 10;
+  }
+
+  /* ── Preview mode ────────────────────────────────────────────── */
+  /* A full-screen phone chassis overlays the canvas.  The canvas is
+     re-parented into #phoneScreen via JS so it only shows through
+     the phone's screen area.  All editor chrome (toolbars, readout,
+     hint) is hidden. */
+  #phoneShell {
+    position: fixed;
+    top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    height: 92vh; aspect-ratio: 9/19.5;
+    background: linear-gradient(145deg,#1f1f22,#0a0a0b);
+    border-radius: 8% / 3.7%;
+    padding: 2.5% 2%;
+    box-shadow: 0 30px 80px rgba(0,0,0,0.55),
+                0 0 0 1.5px #2b2b2f inset;
+    display: none;
+    z-index: 20;
+  }
+  #phoneBezel {
+    width: 100%; height: 100%;
+    border-radius: 36px;
+    background: #000;
+    padding: 2px;
+    position: relative;
+    overflow: hidden;
+  }
+  #phoneScreen {
+    width: 100%; height: 100%;
+    border-radius: 34px;
+    overflow: hidden;
+    position: relative;
+    background: #111;
+  }
+  #phoneNotch {
+    position: absolute; top: 10px; left: 50%;
+    transform: translateX(-50%);
+    width: 104px; height: 28px;
+    background: #000;
+    border-radius: 14px;
+    z-index: 3;
+  }
+  #phoneStatusBar {
+    position: absolute; top: 12px; left: 0; right: 0;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 26px;
+    color: #fff; font-size: 12px; font-weight: 600;
+    z-index: 3; pointer-events: none;
+    text-shadow: 0 1px 2px rgba(0,0,0,0.4);
+    line-height: 24px;
+  }
+  #phoneUrlBar {
+    position: absolute; bottom: 10px; left: 50%;
+    transform: translateX(-50%);
+    width: calc(100% - 36px); height: 32px;
+    background: rgba(255,255,255,0.92);
+    border-radius: 16px;
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+    color: #111; font-size: 11px; font-weight: 500;
+    z-index: 3;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.3);
+  }
+  #phoneUrlBar .lock { font-size: 10px; opacity: 0.7; }
+  #phoneHomeBar {
+    position: absolute; bottom: 2%; left: 50%;
+    transform: translateX(-50%);
+    width: 120px; height: 5px;
+    background: rgba(255,255,255,0.55);
+    border-radius: 3px;
+    z-index: 4;
+  }
+  #exitPreview {
+    position: fixed;
+    top: 20px; right: 20px;
+    z-index: 30;
+    display: none;
+    background: rgba(255,255,255,0.95);
+    color: #1f2028;
+    border: none;
+    border-radius: 18px;
+    padding: 9px 16px;
+    font-size: 13px; font-weight: 600;
+    cursor: pointer;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.35);
+  }
+  #exitPreview:hover { background: #fff; }
+
+  /* ── Start AR landing screen (preview only) ─────────────────────
+     Mirrors the production landing on vizualizeronline.com so what
+     you see here matches what end-users see on their phones. */
+  #vizStart {
+    position: absolute;
+    inset: 0;
+    z-index: 6;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    gap: 18px;
+    padding: 40px 28px;
+    background: radial-gradient(1200px 800px at 50% 35%, #111827, #05080d 65%);
+    text-align: center;
+    color: #f6f6f7;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
+    border-radius: 34px;
+  }
+  #vizStart.hidden { display: none; }
+  #vizStart h1 {
+    font-size: 22px; margin: 0; font-weight: 600; letter-spacing: 0.2px;
+  }
+  #vizStart p {
+    font-size: 13px; opacity: 0.82; max-width: 260px; line-height: 1.5; margin: 0;
+  }
+  #vizStart button {
+    appearance: none; border: 0;
+    border-radius: 999px;
+    padding: 14px 28px;
+    font-size: 15px; font-weight: 600;
+    background: linear-gradient(135deg, #4f9dff, #a76bff);
+    color: #fff; cursor: pointer;
+    box-shadow: 0 10px 36px rgba(79, 157, 255, 0.32);
+  }
+  #vizStart button:active { transform: translateY(1px); }
+
+  /* Mute toggle — only visible once AR starts. */
+  #vizMute {
+    position: absolute;
+    top: 44px; right: 12px;
+    z-index: 7;
+    appearance: none; border: 0;
+    width: 36px; height: 36px;
+    border-radius: 999px;
+    background: rgba(10, 12, 18, 0.58);
+    color: #f6f6f7;
+    font-size: 16px;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    cursor: pointer;
+  }
+  #vizMute.visible { display: flex; }
+
+  body.preview-mode {
+    background: #0a0a0c;
+  }
+  body.preview-mode .pill,
+  body.preview-mode #hint,
+  body.preview-mode #readout {
+    display: none !important;
+  }
+  body.preview-mode #phoneShell { display: block; }
+  body.preview-mode #exitPreview { display: block; }
+  body.preview-mode #phoneScreen canvas#scene {
+    position: absolute !important;
+    inset: 0 !important;
+    width: 100% !important;
+    height: 100% !important;
+  }
+</style>
+</head>
+<body>
+
+<canvas id="scene"></canvas>
+
+<div id="targetSel" class="pill">
+  <button id="targetVideo" class="active" title="Manipulate the animation">🎬 Video</button>
+  <button id="targetImage" title="Manipulate the postcard (preview only)">🖼 Image</button>
+</div>
+
+<div id="modeBar" class="pill">
+  <button id="modeTranslate" class="active" title="Move / Lift (T)">↔ Move</button>
+  <button id="modeRotate" title="Rotate (R)">⟳ Rotate</button>
+  <button id="modeScale" title="Scale (S)">⇔ Scale</button>
+</div>
+
+<div id="actions" class="pill">
+  <button id="actionAutofit" title="Auto-fit animation to postcard">✨ Auto-fit</button>
+  <button id="actionReset" title="Reset the selected target">↺ Reset</button>
+  <button id="actionPreview" title="Live preview on phone (P)">📱 Preview</button>
+</div>
+
+<div id="hint">
+  Drag colored arrows to move · green arrow lifts above / below · ring spins · boxes scale.
+  Orbit: drag empty space · scroll to zoom · shift+drag to pan.
+  T/R/S switch mode · V/I switch target · P previews.
+</div>
+<div id="readout">
+  <div><span class="label">target</span><b id="rTarget">Video</b></div>
+  <div><span class="label">scale</span><b id="rScale">1.00 × 1.00</b></div>
+  <div><span class="label">offset</span><b id="rOff">+0.00 / +0.00</b></div>
+  <div><span class="label">lift</span><b id="rLift">+0.000</b></div>
+  <div><span class="label">rot</span><b id="rRot">+0.0°</b></div>
+</div>
+
+<!-- Phone chassis shown only in preview mode.  The canvas is moved
+     into #phoneScreen so it shows through just the phone's display. -->
+<div id="phoneShell">
+  <div id="phoneBezel">
+    <div id="phoneScreen">
+      <div id="phoneNotch"></div>
+      <div id="phoneStatusBar">
+        <span>9:41</span>
+        <span>100%</span>
+      </div>
+      <!-- Mirrors the real landing screen users see on their phones.
+           Hidden until Preview is activated; Start AR kicks off
+           playback (and counts as the user gesture required for
+           audio autoplay). -->
+      <div id="vizStart" class="hidden">
+        <h1>Vizualizer AR</h1>
+        <p>Point your camera at any registered postcard to watch it come to life.</p>
+        <button id="vizStartBtn">Start AR</button>
+      </div>
+      <button id="vizMute" aria-label="Toggle audio">🔇</button>
+      <div id="phoneUrlBar">
+        <span class="lock">&#128274;</span>
+        <span>vizualizeronline.com</span>
+      </div>
+      <div id="phoneHomeBar"></div>
+    </div>
+  </div>
+</div>
+<button id="exitPreview" title="Exit preview (P or Esc)">✕ Exit preview</button>
+
+<div id="error"></div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { TransformControls } from 'three/addons/controls/TransformControls.js';
+
+// ─── Streamlit component protocol ──────────────────────────────────
+function sendToStreamlit(type, data) {
+  const outer = Object.assign({ isStreamlitMessage: true, type: type }, data || {});
+  window.parent.postMessage(outer, '*');
+}
+function notifyReady() { sendToStreamlit('streamlit:componentReady', { apiVersion: 1 }); }
+function setFrameHeight(h) { sendToStreamlit('streamlit:setFrameHeight', { height: h }); }
+function setComponentValue(value) {
+  sendToStreamlit('streamlit:setComponentValue', { value: value, dataType: 'json' });
+}
+
+// ─── Chroma-key shader (port of the A-Frame ``chromakey-video``
+// shader used in the deployed gallery) so what the Preview mode
+// renders is bit-for-bit what ships live on vizualizeronline.com. ──
+const CHROMA_VERTEX = /* glsl */`
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+const CHROMA_FRAGMENT = /* glsl */`
+precision mediump float;
+uniform sampler2D src;
+uniform vec3 chromaColor;
+uniform float similarity;
+uniform float smoothness;
+uniform float spill;
+varying vec2 vUv;
+
+// BT.709 chrominance distance — solid chroma backdrops sit far from
+// subject hues in (Cb, Cr) space even when codec luma drifts.
+vec2 rgbToChroma(vec3 rgb) {
+  float y  = 0.2627 * rgb.r + 0.6780 * rgb.g + 0.0593 * rgb.b;
+  float cb = (rgb.b - y) / 1.8814;
+  float cr = (rgb.r - y) / 1.4746;
+  return vec2(cb, cr);
+}
+
+void main() {
+  vec4 px = texture2D(src, vUv);
+  vec2 pxChroma = rgbToChroma(px.rgb);
+  vec2 keyChroma = rgbToChroma(chromaColor);
+  float dist = distance(pxChroma, keyChroma);
+  float alpha = smoothstep(similarity, similarity + smoothness, dist);
+  if (spill > 0.0 && dist < similarity + smoothness) {
+    float t = 1.0 - clamp(dist / (similarity + smoothness), 0.0, 1.0);
+    float desat = dot(px.rgb, vec3(0.2627, 0.6780, 0.0593));
+    px.rgb = mix(px.rgb, vec3(desat), t * spill);
+  }
+  if (alpha <= 0.001) discard;
+  gl_FragColor = vec4(px.rgb, alpha);
+}
+`;
+
+function hexToRgb(hex) {
+  if (!hex) return new THREE.Vector3(0, 1, 0);
+  let h = String(hex).trim().replace('#', '');
+  if (h.length === 3) h = h.split('').map(c => c + c).join('');
+  if (h.length !== 6) return new THREE.Vector3(0, 1, 0);
+  const r = parseInt(h.slice(0, 2), 16) / 255;
+  const g = parseInt(h.slice(2, 4), 16) / 255;
+  const b = parseInt(h.slice(4, 6), 16) / 255;
+  return new THREE.Vector3(r, g, b);
+}
+
+// ─── Scene state ───────────────────────────────────────────────────
+const state = {
+  scene: null, camera: null, renderer: null,
+  orbit: null, tcontrols: null,
+  markerGroup: null,
+  overlayGroup: null,
+  markerMesh: null, markerOutline: null,
+  overlayMesh: null,
+  overlayStaticMat: null,     // MeshBasicMaterial w/ keyed PNG (edit)
+  overlayVideoMat: null,      // ShaderMaterial w/ chromakey video (preview)
+  overlayVideo: null,         // HTMLVideoElement
+  overlayVideoTex: null,
+  aspectH: 1.0,
+  initialized: false,
+  mode: 'translate',
+  target: 'video',
+  rev: 0,
+  previewing: false,
+  chromaHex: '#a020f0',
+  chromaSimilarity: 0.35,
+  chromaSmoothness: 0.08,
+  chromaSpill: 0.15,
+  videoDataUrl: null,
+  // ── Preview-only scene dressing ────────────────────────────────
+  roomGroup: null,              // wood floor + cream back wall
+  editorHelpers: [],             // grids + axes hidden in preview
+  editorBackground: null,        // swap-out light background for preview room mood
+  savedCamera: null,             // { pos, tgt } captured on enter
+};
+
+const canvas = document.getElementById('scene');
+const errorEl = document.getElementById('error');
+const rTarget = document.getElementById('rTarget');
+const rScale = document.getElementById('rScale');
+const rOff = document.getElementById('rOff');
+const rLift = document.getElementById('rLift');
+const rRot = document.getElementById('rRot');
+const phoneShell = document.getElementById('phoneShell');
+const phoneScreen = document.getElementById('phoneScreen');
+const exitPreviewBtn = document.getElementById('exitPreview');
+const vizStartEl = document.getElementById('vizStart');
+const vizStartBtn = document.getElementById('vizStartBtn');
+const vizMuteBtn = document.getElementById('vizMute');
+
+function showError(msg) {
+  errorEl.textContent = msg;
+  errorEl.style.display = 'flex';
+}
+function fmt(v, digits = 2, signed = false) {
+  const s = Number(v).toFixed(digits);
+  if (!signed) return s;
+  return (Number(v) >= 0 ? '+' : '') + s;
+}
+
+function readOverlayTransform() {
+  if (!state.overlayGroup) return null;
+  const g = state.overlayGroup;
+  return {
+    scale_x: g.scale.x,
+    scale_y: g.scale.z,
+    offset_x: g.position.x,
+    offset_y: -g.position.z / state.aspectH,
+    offset_z: g.position.y,
+    rotation_z: g.rotation.y * 180 / Math.PI,
+  };
+}
+
+function applyOverlayTransform(t) {
+  if (!state.overlayGroup) return;
+  const g = state.overlayGroup;
+  g.position.x = Number(t.offset_x) || 0;
+  g.position.y = Number(t.offset_z) || 0;
+  g.position.z = -(Number(t.offset_y) || 0) * state.aspectH;
+  g.rotation.set(0, (Number(t.rotation_z) || 0) * Math.PI / 180, 0);
+  g.scale.x = Number(t.scale_x) || 1;
+  g.scale.y = 1;
+  g.scale.z = Number(t.scale_y) || 1;
+  refreshReadout();
+}
+
+function refreshReadout() {
+  const t = readOverlayTransform();
+  if (!t) return;
+  rTarget.textContent = state.target === 'image' ? 'Image (preview)' : 'Video';
+  rScale.textContent = fmt(t.scale_x) + ' × ' + fmt(t.scale_y);
+  rOff.textContent = fmt(t.offset_x, 2, true) + ' / ' + fmt(t.offset_y, 2, true);
+  rLift.textContent = fmt(t.offset_z, 3, true);
+  rRot.textContent = fmt(t.rotation_z, 1, true) + '°';
+}
+
+// ─── Procedural wood-grain canvas texture ──────────────────────────
+// Keeps everything self-contained — no remote texture fetches.
+function makeWoodTexture() {
+  const size = 512;
+  const c = document.createElement('canvas');
+  c.width = size; c.height = size;
+  const g = c.getContext('2d');
+  // Warm base.
+  const grad = g.createLinearGradient(0, 0, size, size);
+  grad.addColorStop(0, '#8a5a30');
+  grad.addColorStop(0.5, '#a5764a');
+  grad.addColorStop(1, '#6d4320');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, size, size);
+  // Plank lines.
+  g.strokeStyle = 'rgba(60, 34, 14, 0.55)';
+  g.lineWidth = 2;
+  for (let y = 40; y < size; y += 64) {
+    g.beginPath(); g.moveTo(0, y); g.lineTo(size, y); g.stroke();
+  }
+  // Grain streaks.
+  g.strokeStyle = 'rgba(40, 22, 8, 0.22)';
+  g.lineWidth = 1;
+  for (let i = 0; i < 180; i++) {
+    const y = Math.random() * size;
+    const x = Math.random() * size;
+    const w = 40 + Math.random() * 120;
+    g.beginPath();
+    g.moveTo(x, y);
+    g.quadraticCurveTo(x + w / 2, y + (Math.random() - 0.5) * 4, x + w, y);
+    g.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(2, 2);
+  return tex;
+}
+
+function buildRoom() {
+  const g = new THREE.Group();
+
+  // Floor — warm wood, sits at y=0 so the postcard marker (also at
+  // y=0) looks like it's lying on the table.  Slightly below so the
+  // postcard floats by ~2mm avoiding z-fighting.
+  const floor = new THREE.Mesh(
+    new THREE.PlaneGeometry(6, 6),
+    new THREE.MeshBasicMaterial({ map: makeWoodTexture() }),
+  );
+  floor.rotation.x = -Math.PI / 2;
+  floor.position.y = -0.003;
+  g.add(floor);
+
+  // Back wall — cream.  Stands 3m tall, 2m behind the postcard.
+  const wall = new THREE.Mesh(
+    new THREE.PlaneGeometry(6, 3),
+    new THREE.MeshBasicMaterial({ color: 0xece0cc, side: THREE.DoubleSide }),
+  );
+  wall.position.set(0, 1.3, -2);
+  g.add(wall);
+
+  // Side wall (left) — slightly darker for depth.
+  const sideL = new THREE.Mesh(
+    new THREE.PlaneGeometry(4, 3),
+    new THREE.MeshBasicMaterial({ color: 0xd9cdb8, side: THREE.DoubleSide }),
+  );
+  sideL.position.set(-2.5, 1.3, 0);
+  sideL.rotation.y = Math.PI / 2;
+  g.add(sideL);
+
+  // Soft baseboard.
+  const base = new THREE.Mesh(
+    new THREE.PlaneGeometry(6, 0.08),
+    new THREE.MeshBasicMaterial({ color: 0xb89d7b, side: THREE.DoubleSide }),
+  );
+  base.position.set(0, 0.04, -1.995);
+  g.add(base);
+
+  return g;
+}
+
+function ensureVideoMaterial() {
+  if (state.overlayVideoMat) return state.overlayVideoMat;
+  if (!state.videoDataUrl) return null;
+
+  const video = document.createElement('video');
+  video.src = state.videoDataUrl;
+  // Start muted so load + any passive play() attempts don't get
+  // blocked by browser autoplay policy.  The explicit Start AR tap
+  // counts as a user gesture → we unmute at that point for full
+  // audio.
+  video.muted = true;
+  video.loop = true;
+  video.playsInline = true;
+  video.crossOrigin = 'anonymous';
+  video.preload = 'auto';
+  // Hidden DOM attachment keeps the browser happy about playback.
+  video.style.cssText = 'position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;';
+  document.body.appendChild(video);
+  state.overlayVideo = video;
+
+  const tex = new THREE.VideoTexture(video);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  state.overlayVideoTex = tex;
+
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      src: { value: tex },
+      chromaColor: { value: hexToRgb(state.chromaHex) },
+      similarity: { value: state.chromaSimilarity },
+      smoothness: { value: state.chromaSmoothness },
+      spill: { value: state.chromaSpill },
+    },
+    vertexShader: CHROMA_VERTEX,
+    fragmentShader: CHROMA_FRAGMENT,
+    transparent: true,
+    side: THREE.DoubleSide,
+  });
+  state.overlayVideoMat = mat;
+  return mat;
+}
+
+function enterPreview() {
+  if (state.previewing) return;
+  if (!state.videoDataUrl) {
+    showError('No overlay video available for preview.');
+    setTimeout(() => { errorEl.style.display = 'none'; }, 2400);
+    return;
+  }
+  state.previewing = true;
+  // Hide gizmo + outline in preview.
+  if (state.tcontrols) state.tcontrols.enabled = false;
+  if (state.tcontrols) state.tcontrols.visible = false;
+  if (state.markerOutline) state.markerOutline.visible = false;
+  // Hide editor helpers (grid + axes) and show the room dressing.
+  state.editorHelpers.forEach(h => { h.visible = false; });
+  if (state.roomGroup) state.roomGroup.visible = true;
+
+  // Build the video material up front so the shader is ready, but
+  // DO NOT start playback — we wait for the user to tap Start AR
+  // inside the phone, which matches the real gallery behaviour and
+  // satisfies the browser audio-gesture requirement.
+  const videoMat = ensureVideoMaterial();
+  if (videoMat && state.overlayMesh) {
+    state.overlayMesh.material = videoMat;
+  }
+  if (state.overlayVideo) {
+    try {
+      state.overlayVideo.muted = true;
+      state.overlayVideo.pause();
+      state.overlayVideo.currentTime = 0;
+    } catch (e) {}
+  }
+
+  // Save the editor's camera so exitPreview can restore it, then
+  // pop to a more zoomed-out vantage so the postcard + room fit
+  // comfortably in the portrait phone without the user needing to
+  // pinch-zoom out first.
+  if (state.camera && state.orbit) {
+    state.savedCamera = {
+      pos: state.camera.position.toArray(),
+      tgt: state.orbit.target.toArray(),
+    };
+    state.camera.position.set(0, 3.2, 3.8);
+    state.orbit.target.set(0, 0, 0);
+    state.orbit.update();
+  }
+  // Warmer background to match the room mood.
+  if (state.scene) {
+    state.scene.background = new THREE.Color(0xe6d7bf);
+  }
+
+  // Show Start AR landing; hide mute until AR actually starts.
+  if (vizStartEl) vizStartEl.classList.remove('hidden');
+  if (vizMuteBtn) vizMuteBtn.classList.remove('visible');
+
+  // Move the canvas into the phone screen.
+  phoneScreen.appendChild(canvas);
+  document.body.classList.add('preview-mode');
+
+  // Force a resize so the canvas now fits the phone screen rect.
+  requestAnimationFrame(() => {
+    const W = canvas.clientWidth || 400;
+    const H = canvas.clientHeight || 800;
+    if (state.camera) {
+      state.camera.aspect = W / H;
+      state.camera.updateProjectionMatrix();
+    }
+    if (state.renderer) state.renderer.setSize(W, H, false);
+  });
+}
+
+function startArPlayback() {
+  // Called from Start AR button inside the phone — this is the
+  // user-gesture we need to unmute audio on iOS Safari / Chrome.
+  if (!state.overlayVideo) return;
+  if (vizStartEl) vizStartEl.classList.add('hidden');
+  if (vizMuteBtn) {
+    vizMuteBtn.classList.add('visible');
+    vizMuteBtn.textContent = '🔊';
+  }
+  try {
+    state.overlayVideo.muted = false;
+    state.overlayVideo.currentTime = 0;
+  } catch (e) {}
+  const p = state.overlayVideo.play();
+  if (p && typeof p.catch === 'function') {
+    p.catch((err) => {
+      console.warn('[ar_plane_editor] video play failed', err);
+      // Fall back to muted autoplay if the browser still blocks
+      // audio for any reason — at least the animation plays.
+      try {
+        state.overlayVideo.muted = true;
+        state.overlayVideo.play();
+        if (vizMuteBtn) vizMuteBtn.textContent = '🔇';
+      } catch (e2) {}
+    });
+  }
+}
+
+function toggleMute() {
+  if (!state.overlayVideo || !vizMuteBtn) return;
+  state.overlayVideo.muted = !state.overlayVideo.muted;
+  vizMuteBtn.textContent = state.overlayVideo.muted ? '🔇' : '🔊';
+}
+
+function exitPreview() {
+  if (!state.previewing) return;
+  state.previewing = false;
+  document.body.classList.remove('preview-mode');
+  // Move the canvas back to the body root.
+  document.body.insertBefore(canvas, document.body.firstChild);
+
+  if (state.overlayMesh && state.overlayStaticMat) {
+    state.overlayMesh.material = state.overlayStaticMat;
+  }
+  if (state.overlayVideo) {
+    try {
+      state.overlayVideo.pause();
+      state.overlayVideo.muted = true;   // reset for next preview
+    } catch (e) {}
+  }
+  // Reset landing + mute UI for the next preview session.
+  if (vizStartEl) vizStartEl.classList.add('hidden');
+  if (vizMuteBtn) {
+    vizMuteBtn.classList.remove('visible');
+    vizMuteBtn.textContent = '🔇';
+  }
+  if (state.tcontrols) {
+    state.tcontrols.enabled = true;
+    state.tcontrols.visible = true;
+  }
+  if (state.markerOutline) state.markerOutline.visible = true;
+  // Re-show editor helpers, hide room.
+  state.editorHelpers.forEach(h => { h.visible = true; });
+  if (state.roomGroup) state.roomGroup.visible = false;
+  // Restore editor camera + background.
+  if (state.savedCamera && state.camera && state.orbit) {
+    state.camera.position.fromArray(state.savedCamera.pos);
+    state.orbit.target.fromArray(state.savedCamera.tgt);
+    state.orbit.update();
+    state.savedCamera = null;
+  }
+  if (state.scene && state.editorBackground) {
+    state.scene.background = state.editorBackground;
+  }
+
+  // Resize back to full frame.
+  requestAnimationFrame(() => {
+    const W = canvas.clientWidth || window.innerWidth;
+    const H = canvas.clientHeight || window.innerHeight;
+    if (state.camera) {
+      state.camera.aspect = W / H;
+      state.camera.updateProjectionMatrix();
+    }
+    if (state.renderer) state.renderer.setSize(W, H, false);
+  });
+}
+
+function buildScene(args) {
+  const aspectH = Math.max(0.1, Number(args.aspectH) || 1.0);
+  state.aspectH = aspectH;
+  state.videoDataUrl = args.video || null;
+  state.chromaHex = args.chromaHex || '#a020f0';
+  state.chromaSimilarity = Number(args.chromaSimilarity);
+  if (!isFinite(state.chromaSimilarity)) state.chromaSimilarity = 0.35;
+  state.chromaSmoothness = Number(args.chromaSmoothness);
+  if (!isFinite(state.chromaSmoothness)) state.chromaSmoothness = 0.08;
+  state.chromaSpill = Number(args.chromaSpill);
+  if (!isFinite(state.chromaSpill)) state.chromaSpill = 0.15;
+
+  const scene = new THREE.Scene();
+  state.editorBackground = new THREE.Color(0xf4f5f9);
+  scene.background = state.editorBackground;
+
+  scene.add(new THREE.AmbientLight(0xffffff, 1.0));
+  const dir = new THREE.DirectionalLight(0xffffff, 0.35);
+  dir.position.set(2, 3, 2);
+  scene.add(dir);
+
+  const gridTop = new THREE.GridHelper(8, 16, 0xcccccc, 0xe7e7ec);
+  gridTop.position.y = -0.005;
+  scene.add(gridTop);
+  const gridBot = new THREE.GridHelper(8, 16, 0xcccccc, 0xe7e7ec);
+  gridBot.position.y = -0.01;
+  gridBot.rotation.x = Math.PI;
+  scene.add(gridBot);
+  const axes = new THREE.AxesHelper(0.55);
+  axes.position.y = 0.06;
+  scene.add(axes);
+  // Track editor-only helpers so Preview mode can hide them cleanly
+  // and restore them on exit.
+  state.editorHelpers = [gridTop, gridBot, axes];
+
+  // ── Room dressing (preview only) ────────────────────────────────
+  // Built once, hidden during editing.  ``enterPreview()`` flips
+  // ``visible = true`` so the postcard is shown sitting on a warm
+  // wood table with a cream back wall — same camera moves, just a
+  // richer set dressing than the editing grid.
+  state.roomGroup = buildRoom();
+  state.roomGroup.visible = false;
+  scene.add(state.roomGroup);
+
+  const markerGroup = new THREE.Group();
+  scene.add(markerGroup);
+  state.markerGroup = markerGroup;
+
+  const loader = new THREE.TextureLoader();
+  const markerTex = loader.load(args.postcard);
+  markerTex.colorSpace = THREE.SRGBColorSpace;
+  const markerMat = new THREE.MeshBasicMaterial({
+    map: markerTex, side: THREE.DoubleSide, transparent: true,
+  });
+  const marker = new THREE.Mesh(new THREE.PlaneGeometry(1, aspectH), markerMat);
+  marker.rotation.x = -Math.PI / 2;
+  markerGroup.add(marker);
+  state.markerMesh = marker;
+
+  const outlinePts = [
+    new THREE.Vector3(-0.5, 0.0008, -aspectH/2),
+    new THREE.Vector3( 0.5, 0.0008, -aspectH/2),
+    new THREE.Vector3( 0.5, 0.0008,  aspectH/2),
+    new THREE.Vector3(-0.5, 0.0008,  aspectH/2),
+    new THREE.Vector3(-0.5, 0.0008, -aspectH/2),
+  ];
+  const outline = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints(outlinePts),
+    new THREE.LineBasicMaterial({ color: 0xff4444 }),
+  );
+  markerGroup.add(outline);
+  state.markerOutline = outline;
+
+  const overlayGroup = new THREE.Group();
+  markerGroup.add(overlayGroup);
+  state.overlayGroup = overlayGroup;
+
+  const overlayTex = loader.load(args.overlay);
+  overlayTex.colorSpace = THREE.SRGBColorSpace;
+  const overlayStaticMat = new THREE.MeshBasicMaterial({
+    map: overlayTex, transparent: true, alphaTest: 0.02, side: THREE.DoubleSide,
+  });
+  state.overlayStaticMat = overlayStaticMat;
+
+  const overlayMesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(1, aspectH),
+    overlayStaticMat,
+  );
+  overlayMesh.rotation.x = -Math.PI / 2;
+  overlayGroup.add(overlayMesh);
+  state.overlayMesh = overlayMesh;
+
+  const w = canvas.clientWidth || window.innerWidth;
+  const h = canvas.clientHeight || window.innerHeight;
+  const camera = new THREE.PerspectiveCamera(34, w / h, 0.05, 100);
+  camera.position.set(1.15, 1.3, 1.55);
+  camera.lookAt(0, 0, 0);
+  state.camera = camera;
+
+  try {
+    const saved = JSON.parse(sessionStorage.getItem('viz-ar-cam-full') || 'null');
+    if (saved && saved.pos) camera.position.fromArray(saved.pos);
+  } catch (e) {}
+
+  const renderer = new THREE.WebGLRenderer({
+    canvas: canvas, antialias: true, alpha: false,
+  });
+  renderer.setSize(w, h, false);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  state.renderer = renderer;
+
+  const orbit = new OrbitControls(camera, canvas);
+  orbit.target.set(0, 0, 0);
+  orbit.enableDamping = true;
+  orbit.dampingFactor = 0.08;
+  orbit.minDistance = 0.3;
+  orbit.maxDistance = 10;
+  orbit.minPolarAngle = 0;
+  orbit.maxPolarAngle = Math.PI;
+  try {
+    const saved = JSON.parse(sessionStorage.getItem('viz-ar-cam-full') || 'null');
+    if (saved && saved.tgt) orbit.target.fromArray(saved.tgt);
+  } catch (e) {}
+  orbit.addEventListener('change', () => {
+    try {
+      sessionStorage.setItem('viz-ar-cam-full', JSON.stringify({
+        pos: camera.position.toArray(),
+        tgt: orbit.target.toArray(),
+      }));
+    } catch (e) {}
+  });
+  state.orbit = orbit;
+
+  const tc = new TransformControls(camera, renderer.domElement);
+  tc.size = 0.85;
+  tc.setTranslationSnap(null);
+  tc.setRotationSnap(null);
+  tc.setScaleSnap(null);
+  scene.add(tc);
+  state.tcontrols = tc;
+
+  tc.addEventListener('dragging-changed', (e) => {
+    orbit.enabled = !e.value;
+  });
+  tc.addEventListener('objectChange', () => {
+    refreshReadout();
+  });
+  tc.addEventListener('mouseUp', () => {
+    if (state.target === 'video') commitTransform();
+  });
+
+  applyGizmoTarget('video');
+  applyGizmoMode(tc, 'translate');
+
+  applyOverlayTransform(args.transform || {
+    scale_x: 1, scale_y: 1, offset_x: 0, offset_y: 0, offset_z: 0, rotation_z: 0,
+  });
+
+  state.scene = scene;
+  state.initialized = true;
+
+  function tick() {
+    if (state.orbit) state.orbit.update();
+    renderer.render(state.scene, state.camera);
+    requestAnimationFrame(tick);
+  }
+  tick();
+
+  const resize = () => {
+    const W = canvas.clientWidth || window.innerWidth;
+    const H = canvas.clientHeight || window.innerHeight;
+    camera.aspect = W / H;
+    camera.updateProjectionMatrix();
+    renderer.setSize(W, H, false);
+  };
+  window.addEventListener('resize', resize);
+  setFrameHeight(args.height || 640);
+}
+
+function applyGizmoTarget(target) {
+  state.target = target;
+  if (!state.tcontrols) return;
+  if (target === 'image') {
+    state.tcontrols.attach(state.markerGroup);
+  } else {
+    state.tcontrols.attach(state.overlayGroup);
+  }
+  applyGizmoMode(state.tcontrols, state.mode);
+  document.getElementById('targetVideo').classList
+    .toggle('active', target === 'video');
+  document.getElementById('targetImage').classList
+    .toggle('active', target === 'image');
+  refreshReadout();
+}
+
+function applyGizmoMode(tc, mode) {
+  state.mode = mode;
+  tc.setMode(mode);
+  const isImage = state.target === 'image';
+  if (mode === 'translate') {
+    tc.showX = true; tc.showY = true; tc.showZ = true;
+  } else if (mode === 'rotate') {
+    if (isImage) {
+      tc.showX = true; tc.showY = true; tc.showZ = true;
+    } else {
+      tc.showX = false; tc.showY = true; tc.showZ = false;
+    }
+  } else if (mode === 'scale') {
+    if (isImage) {
+      tc.showX = true; tc.showY = true; tc.showZ = true;
+    } else {
+      tc.showX = true; tc.showY = false; tc.showZ = true;
+    }
+  }
+  ['modeTranslate', 'modeRotate', 'modeScale'].forEach(id => {
+    document.getElementById(id).classList.remove('active');
+  });
+  document.getElementById('mode' + mode[0].toUpperCase() + mode.slice(1))
+    .classList.add('active');
+}
+
+function commitTransform() {
+  const t = readOverlayTransform();
+  if (!t) return;
+  state.rev += 1;
+  setComponentValue({
+    scale_x: Number(t.scale_x.toFixed(4)),
+    scale_y: Number(t.scale_y.toFixed(4)),
+    offset_x: Number(t.offset_x.toFixed(4)),
+    offset_y: Number(t.offset_y.toFixed(4)),
+    offset_z: Number(t.offset_z.toFixed(4)),
+    rotation_z: Number(t.rotation_z.toFixed(2)),
+    _rev: state.rev,
+    _action: 'transform',
+  });
+}
+
+function sendAction(action) {
+  state.rev += 1;
+  const t = readOverlayTransform() || {
+    scale_x: 1, scale_y: 1, offset_x: 0, offset_y: 0, offset_z: 0, rotation_z: 0,
+  };
+  setComponentValue({
+    scale_x: Number(t.scale_x.toFixed(4)),
+    scale_y: Number(t.scale_y.toFixed(4)),
+    offset_x: Number(t.offset_x.toFixed(4)),
+    offset_y: Number(t.offset_y.toFixed(4)),
+    offset_z: Number(t.offset_z.toFixed(4)),
+    rotation_z: Number(t.rotation_z.toFixed(2)),
+    _rev: state.rev,
+    _action: action,
+  });
+}
+
+// ─── Toolbar wiring ────────────────────────────────────────────────
+document.getElementById('targetVideo').addEventListener('click', () => {
+  applyGizmoTarget('video');
+});
+document.getElementById('targetImage').addEventListener('click', () => {
+  applyGizmoTarget('image');
+});
+document.getElementById('modeTranslate').addEventListener('click', () => {
+  if (state.tcontrols) applyGizmoMode(state.tcontrols, 'translate');
+});
+document.getElementById('modeRotate').addEventListener('click', () => {
+  if (state.tcontrols) applyGizmoMode(state.tcontrols, 'rotate');
+});
+document.getElementById('modeScale').addEventListener('click', () => {
+  if (state.tcontrols) applyGizmoMode(state.tcontrols, 'scale');
+});
+document.getElementById('actionAutofit').addEventListener('click', () => {
+  applyGizmoTarget('video');
+  sendAction('autofit');
+});
+document.getElementById('actionReset').addEventListener('click', () => {
+  if (state.target === 'image') {
+    if (state.markerGroup) {
+      state.markerGroup.position.set(0, 0, 0);
+      state.markerGroup.rotation.set(0, 0, 0);
+      state.markerGroup.scale.set(1, 1, 1);
+    }
+  } else {
+    applyOverlayTransform({
+      scale_x: 1, scale_y: 1, offset_x: 0, offset_y: 0,
+      offset_z: 0, rotation_z: 0,
+    });
+    sendAction('reset');
+  }
+});
+document.getElementById('actionPreview').addEventListener('click', () => {
+  enterPreview();
+});
+exitPreviewBtn.addEventListener('click', () => {
+  exitPreview();
+});
+if (vizStartBtn) {
+  vizStartBtn.addEventListener('click', () => { startArPlayback(); });
+}
+if (vizMuteBtn) {
+  vizMuteBtn.addEventListener('click', () => { toggleMute(); });
+}
+
+window.addEventListener('keydown', (e) => {
+  if (e.target && ['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
+  const k = e.key.toLowerCase();
+  if (!state.tcontrols && k !== 'escape' && k !== 'p') return;
+  if (k === 'escape') { exitPreview(); return; }
+  if (k === 'p') {
+    state.previewing ? exitPreview() : enterPreview();
+    return;
+  }
+  if (state.previewing) return;
+  if (k === 't') applyGizmoMode(state.tcontrols, 'translate');
+  else if (k === 'r') applyGizmoMode(state.tcontrols, 'rotate');
+  else if (k === 's') applyGizmoMode(state.tcontrols, 'scale');
+  else if (k === 'v') applyGizmoTarget('video');
+  else if (k === 'i') applyGizmoTarget('image');
+  else if (k === 'enter') commitTransform();
+});
+
+// ─── Streamlit render events ───────────────────────────────────────
+let lastArgsKey = null;
+window.addEventListener('message', (event) => {
+  const data = event.data;
+  if (!data || data.type !== 'streamlit:render') return;
+  const args = (data.args && data.args.args) || data.args || {};
+  try {
+    if (!state.initialized) {
+      buildScene(args);
+      lastArgsKey = JSON.stringify({
+        postcard: args.postcard && args.postcard.length,
+        overlay: args.overlay && args.overlay.length,
+        aspectH: args.aspectH,
+      });
+    } else {
+      const key = JSON.stringify({
+        postcard: args.postcard && args.postcard.length,
+        overlay: args.overlay && args.overlay.length,
+        aspectH: args.aspectH,
+      });
+      if (key !== lastArgsKey) {
+        state.initialized = false;
+        if (state.renderer) state.renderer.dispose();
+        if (state.tcontrols) state.tcontrols.dispose();
+        if (state.orbit) state.orbit.dispose();
+        // Tear down any in-flight video material so the new scene
+        // builds one fresh against the new source.
+        if (state.overlayVideo) {
+          try { state.overlayVideo.pause(); } catch (e) {}
+          if (state.overlayVideo.parentNode) {
+            state.overlayVideo.parentNode.removeChild(state.overlayVideo);
+          }
+          state.overlayVideo = null;
+        }
+        state.overlayVideoTex = null;
+        state.overlayVideoMat = null;
+        state.previewing = false;
+        document.body.classList.remove('preview-mode');
+        if (vizStartEl) vizStartEl.classList.add('hidden');
+        if (vizMuteBtn) {
+          vizMuteBtn.classList.remove('visible');
+          vizMuteBtn.textContent = '🔇';
+        }
+        const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+        if (gl && gl.getExtension) {
+          const ext = gl.getExtension('WEBGL_lose_context');
+          if (ext) ext.loseContext();
+        }
+        setTimeout(() => { buildScene(args); }, 30);
+        lastArgsKey = key;
+      } else {
+        // Same scene — just update the chroma params + transform in
+        // case the user tweaked chroma hex or a Python-side reset
+        // flowed back.
+        if (args.chromaHex && args.chromaHex !== state.chromaHex) {
+          state.chromaHex = args.chromaHex;
+          if (state.overlayVideoMat) {
+            state.overlayVideoMat.uniforms.chromaColor.value = hexToRgb(args.chromaHex);
+          }
+        }
+        if (args.video && args.video !== state.videoDataUrl) {
+          state.videoDataUrl = args.video;
+          // Force rebuild of video material on next preview.
+          if (state.overlayVideo) {
+            try { state.overlayVideo.pause(); } catch (e) {}
+            if (state.overlayVideo.parentNode) {
+              state.overlayVideo.parentNode.removeChild(state.overlayVideo);
+            }
+          }
+          state.overlayVideo = null;
+          state.overlayVideoTex = null;
+          state.overlayVideoMat = null;
+        }
+        if (args.transform) applyOverlayTransform(args.transform);
+      }
+    }
+    if (args.height) setFrameHeight(args.height);
+  } catch (err) {
+    console.error('[ar_plane_editor] render error', err);
+    showError('Editor render error: ' + (err && err.message ? err.message : err));
+  }
+});
+
+notifyReady();
+setFrameHeight(640);
+</script>
+</body>
+</html>

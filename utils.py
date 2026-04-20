@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import re
 from dataclasses import dataclass
@@ -7,11 +8,53 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from product_specs import (
+    OUTPUTS_VIDEO_SCREEN_PRINT_DIR,
+    OUTPUTS_VIDEO_STICKER_DIR,
+    SCREEN_PRINT_OUTPUTS_DIR,
+    STICKER_OUTPUTS_DIR,
+)
+
 ROOT_DIR = Path(__file__).resolve().parent
-OUTPUTS_DIR = ROOT_DIR / "outputs"
-OUTPUTS_2_DIR = ROOT_DIR / "outputs2"
-OUTPUTS_VIDEO_DIR = ROOT_DIR / "outputs_video"
-PNG_OUTPUTS_DIR = ROOT_DIR / "PNG OUTPUTS"
+
+# ─── New canonical folder layout ─────────────────────────────────────────
+# All new work is written under these three top-level directories.  The
+# per-product buckets mirror each other so downloaders/writers can
+# consistently route by product type.
+DESIGNS_DIR = ROOT_DIR / "Designs"
+DESIGNS_POSTCARDS_DIR = DESIGNS_DIR / "Postcards"
+DESIGNS_STICKERS_DIR = DESIGNS_DIR / "Stickers"
+DESIGNS_SCREEN_PRINTS_DIR = DESIGNS_DIR / "Screen Prints"
+
+ANIMATIONS_DIR = ROOT_DIR / "Animations"
+ANIMATIONS_POSTCARDS_DIR = ANIMATIONS_DIR / "Postcards"
+ANIMATIONS_STICKERS_DIR = ANIMATIONS_DIR / "Stickers"
+ANIMATIONS_SCREEN_PRINTS_DIR = ANIMATIONS_DIR / "Screen Prints"
+
+LIVE_PRODUCTS_DIR = ROOT_DIR / "Live Products"
+LIVE_POSTCARD_SEA_LIFE_DIR = LIVE_PRODUCTS_DIR / "Postcard Sea Life Line"
+
+AUDIO_DIR = ROOT_DIR / "Audio"
+
+# ─── Legacy locations (read-only — kept so historical work still shows up
+# in galleries but nothing new is written here).
+LEGACY_OUTPUTS_DIR = ROOT_DIR / "outputs"
+LEGACY_OUTPUTS_VIDEO_DIR = ROOT_DIR / "outputs_video"
+
+# ─── Aliases ─────────────────────────────────────────────────────────────
+# Historic names still referenced throughout the codebase.  They now point
+# at the new canonical locations so existing callers route to the right
+# product bucket without any per-call changes.
+OUTPUTS_DIR = DESIGNS_POSTCARDS_DIR
+OUTPUTS_VIDEO_DIR = ANIMATIONS_POSTCARDS_DIR
+
+# Secondary write locations for workspaces that still exist but aren't
+# surfaced in the main nav (consolidated into AR setup).  They live under
+# `Designs/` so everything stays tidy inside the new tree.
+FINAL_PAIRS_LEGACY_DIR = DESIGNS_DIR / "_final_pairs"
+PNG_EXPORTS_DIR = DESIGNS_DIR / "_png_exports"
+TRANSPARENT_CACHE_DIR = ANIMATIONS_DIR / "_transparent_cache"
+
 CUSTOM_TEMPLATES_PATH = ROOT_DIR / "custom_templates.json"
 
 
@@ -45,10 +88,18 @@ class FinalPairPaths:
 
 
 def ensure_storage() -> None:
-    OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
-    OUTPUTS_2_DIR.mkdir(parents=True, exist_ok=True)
-    OUTPUTS_VIDEO_DIR.mkdir(parents=True, exist_ok=True)
-    PNG_OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+    # New canonical buckets
+    for _dir in (
+        DESIGNS_POSTCARDS_DIR,
+        DESIGNS_STICKERS_DIR,
+        DESIGNS_SCREEN_PRINTS_DIR,
+        ANIMATIONS_POSTCARDS_DIR,
+        ANIMATIONS_STICKERS_DIR,
+        ANIMATIONS_SCREEN_PRINTS_DIR,
+        LIVE_POSTCARD_SEA_LIFE_DIR,
+        AUDIO_DIR,
+    ):
+        _dir.mkdir(parents=True, exist_ok=True)
     if not CUSTOM_TEMPLATES_PATH.exists():
         save_template_store({}, {})
 
@@ -142,6 +193,7 @@ def build_generation_paths(
     base_name: str,
     batch_count: int,
     allow_overwrite: bool = False,
+    final_extension: str = ".tiff",
 ) -> tuple[str, str, Path, list[GenerationPathSet], Path, str]:
     _ = allow_overwrite
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -154,7 +206,7 @@ def build_generation_paths(
     path_sets: list[GenerationPathSet] = []
     for version in range(1, batch_count + 1):
         source_path = generation_dir / f"{sanitized_base}_v{version}_source.png"
-        final_path = generation_dir / f"{sanitized_base}_v{version}.tiff"
+        final_path = generation_dir / f"{sanitized_base}_v{version}{final_extension}"
         path_sets.append(
             GenerationPathSet(
                 version=version,
@@ -227,22 +279,38 @@ def next_available_path(path: Path) -> Path:
 
 
 def save_generation_metadata(metadata_path: Path, payload: dict[str, Any]) -> None:
-    metadata_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    metadata_path.write_text(
+        json.dumps(_make_json_serializable(payload), indent=2),
+        encoding="utf-8",
+    )
 
 
 def load_recent_generation_history(
-    output_dir: Path = OUTPUTS_DIR,
+    output_dir: Path | list[Path] | tuple[Path, ...] = (
+        DESIGNS_POSTCARDS_DIR,
+        DESIGNS_STICKERS_DIR,
+        DESIGNS_SCREEN_PRINTS_DIR,
+        LEGACY_OUTPUTS_DIR,
+    ),
     limit: int | None = 8,
 ) -> list[dict[str, Any]]:
-    if not output_dir.exists():
-        return []
-
     history_items: list[dict[str, Any]] = []
+    metadata_paths: list[Path] = []
+    for search_dir in _normalize_history_dirs(output_dir):
+        if not search_dir.exists():
+            continue
+        metadata_paths.extend(search_dir.rglob("*_metadata.json"))
+
+    seen_metadata_paths: set[str] = set()
     for metadata_path in sorted(
-        output_dir.rglob("*_metadata.json"),
+        metadata_paths,
         key=lambda item: item.stat().st_mtime,
         reverse=True,
     ):
+        resolved_metadata_path = str(metadata_path.resolve())
+        if resolved_metadata_path in seen_metadata_paths:
+            continue
+        seen_metadata_paths.add(resolved_metadata_path)
         try:
             payload = json.loads(metadata_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
@@ -250,6 +318,8 @@ def load_recent_generation_history(
 
         if not isinstance(payload, dict):
             continue
+
+        payload = _restore_json_special_types(payload)
 
         payload["metadata_path"] = str(metadata_path.resolve())
         payload.setdefault("generation_folder_name", metadata_path.parent.name)
@@ -262,7 +332,12 @@ def load_recent_generation_history(
 
 
 def load_recent_image_records(
-    output_dir: Path = OUTPUTS_DIR,
+    output_dir: Path | list[Path] | tuple[Path, ...] = (
+        DESIGNS_POSTCARDS_DIR,
+        DESIGNS_STICKERS_DIR,
+        DESIGNS_SCREEN_PRINTS_DIR,
+        LEGACY_OUTPUTS_DIR,
+    ),
     history_limit: int | None = 12,
     image_limit: int | None = 24,
     design_surface: str | None = "front_artwork",
@@ -312,6 +387,7 @@ def load_recent_image_records(
                     {
                         "id": f"{image_kind}:{raw_path}",
                         "label": label,
+                        "product_type": entry.get("product_type", "Postcard"),
                         "image_kind": image_kind,
                         "image_path": str(image_path.resolve()),
                         "filename": filename,
@@ -404,3 +480,73 @@ def _next_generation_folder_name(output_dir: Path, base_name: str) -> str:
             highest_version = max(highest_version, int(match.group("version")))
 
     return f"{base_name}_v{highest_version + 1}"
+
+
+def _normalize_history_dirs(
+    output_dir: Path | list[Path] | tuple[Path, ...],
+) -> list[Path]:
+    if isinstance(output_dir, Path):
+        return [output_dir]
+    return [Path(item) for item in output_dir]
+
+
+def _make_json_serializable(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+
+    if isinstance(value, bytes):
+        return {
+            "__type__": "bytes",
+            "base64": base64.b64encode(value).decode("ascii"),
+        }
+
+    if isinstance(value, bytearray):
+        return {
+            "__type__": "bytes",
+            "base64": base64.b64encode(bytes(value)).decode("ascii"),
+        }
+
+    if isinstance(value, Path):
+        return str(value.resolve())
+
+    if isinstance(value, dict):
+        return {
+            str(key): _make_json_serializable(item_value)
+            for key, item_value in value.items()
+        }
+
+    if isinstance(value, (list, tuple, set)):
+        return [_make_json_serializable(item) for item in value]
+
+    if hasattr(value, "model_dump"):
+        try:
+            return _make_json_serializable(value.model_dump(exclude_none=True))
+        except Exception:
+            return str(value)
+
+    if hasattr(value, "tolist"):
+        try:
+            return _make_json_serializable(value.tolist())
+        except Exception:
+            return str(value)
+
+    return str(value)
+
+
+def _restore_json_special_types(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_restore_json_special_types(item) for item in value]
+
+    if not isinstance(value, dict):
+        return value
+
+    if value.get("__type__") == "bytes" and isinstance(value.get("base64"), str):
+        try:
+            return base64.b64decode(value["base64"])
+        except Exception:
+            return value["base64"]
+
+    return {
+        key: _restore_json_special_types(item_value)
+        for key, item_value in value.items()
+    }

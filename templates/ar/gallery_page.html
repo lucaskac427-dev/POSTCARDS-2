@@ -1,0 +1,511 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no"
+  />
+  <meta name="theme-color" content="#0b0f14" />
+  <title>{{gallery_title}}</title>
+
+  <!-- 8th Wall engine + xrextras (image tracking A-Frame components) -->
+  <script src="https://aframe.io/releases/1.5.0/aframe.min.js"></script>
+  <script
+    src="https://cdn.jsdelivr.net/npm/@8thwall/xrextras@1/dist/xrextras.js"
+    async
+    crossorigin="anonymous"
+  ></script>
+  <script
+    src="https://cdn.jsdelivr.net/npm/@8thwall/engine-binary@1/dist/xr.js"
+    async
+    data-preload-chunks="slam"
+    crossorigin="anonymous"
+  ></script>
+
+  <!-- Client-side chroma-key shader.  We do the keying in the fragment
+       shader instead of relying on WebM-alpha encoding because ffmpeg's
+       libvpx-vp9 alpha output is not decoded by the native VP9 decoders
+       browsers ship with (only libvpx-vp9-specific decode paths see it).
+       Keying here also lets us serve regular H.264 MP4 overlays — these
+       play on every phone, carry audio natively, and the shader strips
+       the solid purple / green / blue backdrop at playback. -->
+  <script>
+    (function () {
+      if (!window.AFRAME) return;
+      if (AFRAME.shaders && AFRAME.shaders['chromakey-video']) return;
+
+      function hexToRgb(hex) {
+        if (!hex) return [0, 1, 0];
+        var h = String(hex).replace('#', '').trim();
+        if (h.length === 3) h = h.split('').map(function (c) { return c + c; }).join('');
+        if (h.length !== 6) return [0, 1, 0];
+        var n = parseInt(h, 16);
+        return [
+          ((n >> 16) & 0xff) / 255,
+          ((n >> 8) & 0xff) / 255,
+          (n & 0xff) / 255
+        ];
+      }
+
+      AFRAME.registerShader('chromakey-video', {
+        schema: {
+          src: { type: 'map', is: 'uniform' },
+          chromaColor: { type: 'color', default: '#00ff00', is: 'uniform' },
+          similarity: { type: 'number', default: 0.35, is: 'uniform' },
+          smoothness: { type: 'number', default: 0.08, is: 'uniform' },
+          spill: { type: 'number', default: 0.15, is: 'uniform' }
+        },
+        vertexShader: [
+          'varying vec2 vUv;',
+          'void main() {',
+          '  vUv = uv;',
+          '  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);',
+          '}'
+        ].join('\n'),
+        fragmentShader: [
+          'precision mediump float;',
+          'uniform sampler2D src;',
+          'uniform vec3 chromaColor;',
+          'uniform float similarity;',
+          'uniform float smoothness;',
+          'uniform float spill;',
+          'varying vec2 vUv;',
+          '',
+          '// BT.709 chroma difference — distance in (Cb, Cr) is the right',
+          '// metric because solid chroma screens sit far from subject hues',
+          '// in chrominance space even when luma drifts from codec noise.',
+          'vec2 rgbToChroma(vec3 rgb) {',
+          '  float y  =  0.2627 * rgb.r + 0.6780 * rgb.g + 0.0593 * rgb.b;',
+          '  float cb = (rgb.b - y) / 1.8814;',
+          '  float cr = (rgb.r - y) / 1.4746;',
+          '  return vec2(cb, cr);',
+          '}',
+          '',
+          'void main() {',
+          '  vec4 px = texture2D(src, vUv);',
+          '  vec2 pxChroma = rgbToChroma(px.rgb);',
+          '  vec2 keyChroma = rgbToChroma(chromaColor);',
+          '  float dist = distance(pxChroma, keyChroma);',
+          '  float alpha = smoothstep(similarity, similarity + smoothness, dist);',
+          '  // Spill suppression: for pixels still partially matched to the',
+          '  // key, fade their RGB toward the perpendicular chroma direction',
+          '  // so edge halos don\'t carry backdrop colour.',
+          '  if (spill > 0.0 && dist < similarity + smoothness) {',
+          '    float t = 1.0 - clamp(dist / (similarity + smoothness), 0.0, 1.0);',
+          '    float desat = dot(px.rgb, vec3(0.2627, 0.6780, 0.0593));',
+          '    px.rgb = mix(px.rgb, vec3(desat), t * spill);',
+          '  }',
+          '  if (alpha <= 0.001) discard;',
+          '  gl_FragColor = vec4(px.rgb, alpha);',
+          '}'
+        ].join('\n')
+      });
+
+      // Expose a helper the gallery JS uses to normalise colour input.
+      window.VIZ_HEX_TO_RGB = hexToRgb;
+    })();
+  </script>
+
+  <!-- Full manifest of registered postcards — consumed at runtime to wire
+       xrextras-named-image-target components and to populate the
+       XR8.XrController target array in one pass. -->
+  <script>
+    window.VIZUALIZER_GALLERY = {
+      title: {{gallery_title_json}},
+      empty: {{is_empty_json}},
+      experiences: {{experiences_json}}
+    };
+  </script>
+
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #000;
+      color: #f6f6f7;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      -webkit-tap-highlight-color: transparent;
+      overflow: hidden;
+    }
+    a-scene { width: 100%; height: 100%; }
+
+    #viz-start {
+      position: fixed;
+      inset: 0;
+      z-index: 4;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      gap: 18px;
+      padding: 32px;
+      background: radial-gradient(1200px 800px at 50% 35%, #111827, #05080d 65%);
+      text-align: center;
+    }
+    #viz-start h1 {
+      font-size: 22px;
+      margin: 0;
+      font-weight: 600;
+      letter-spacing: 0.2px;
+    }
+    #viz-start p {
+      font-size: 14px;
+      opacity: 0.82;
+      max-width: 320px;
+      line-height: 1.5;
+      margin: 0;
+    }
+    #viz-start button {
+      appearance: none;
+      border: 0;
+      border-radius: 999px;
+      padding: 14px 28px;
+      font-size: 15px;
+      font-weight: 600;
+      background: linear-gradient(135deg, #4f9dff, #a76bff);
+      color: #fff;
+      cursor: pointer;
+      box-shadow: 0 10px 36px rgba(79, 157, 255, 0.32);
+    }
+    #viz-start.hidden { display: none; }
+
+    #viz-hint, #viz-title {
+      position: fixed;
+      z-index: 3;
+      display: flex;
+      justify-content: center;
+      pointer-events: none;
+    }
+    #viz-hint { inset: auto 0 24px 0; }
+    #viz-title { inset: 20px 0 auto 0; opacity: 0; transition: opacity 0.3s ease; }
+    #viz-title.visible { opacity: 1; }
+
+    #viz-hint span, #viz-title span {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 18px;
+      background: rgba(10, 12, 18, 0.58);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 999px;
+      font-size: 14px;
+      letter-spacing: 0.3px;
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      max-width: calc(100vw - 32px);
+      text-align: center;
+    }
+    #viz-hint.hidden { opacity: 0; transition: opacity 0.5s ease; }
+    #viz-hint.warn span { border-color: rgba(255, 186, 100, 0.4); }
+
+    #viz-mute {
+      position: fixed;
+      top: 16px;
+      right: 16px;
+      z-index: 3;
+      appearance: none;
+      border: 0;
+      width: 40px;
+      height: 40px;
+      border-radius: 999px;
+      background: rgba(10, 12, 18, 0.58);
+      color: #f6f6f7;
+      font-size: 18px;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+    }
+    #viz-mute.visible { display: flex; }
+
+    #viz-empty {
+      position: fixed;
+      inset: 0;
+      z-index: 5;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      gap: 12px;
+      padding: 32px;
+      background: radial-gradient(1200px 800px at 50% 35%, #111827, #05080d 65%);
+      text-align: center;
+    }
+    #viz-empty.visible { display: flex; }
+    #viz-empty h2 { font-size: 20px; margin: 0; font-weight: 600; }
+    #viz-empty p  { font-size: 14px; opacity: 0.82; max-width: 340px; margin: 0; }
+  </style>
+</head>
+<body>
+  <div id="viz-start">
+    <h1>{{gallery_title}}</h1>
+    <p>Point your camera at any registered postcard to watch it come to life.</p>
+    <button id="viz-start-btn">Start AR</button>
+  </div>
+
+  <div id="viz-empty">
+    <h2>Nothing registered yet</h2>
+    <p>No postcards have been added to this gallery. Check back soon!</p>
+  </div>
+
+  <div id="viz-hint"><span id="viz-hint-text">Hold steady over a postcard</span></div>
+  <div id="viz-title"><span id="viz-title-text"></span></div>
+  <button id="viz-mute" aria-label="Toggle audio">🔇</button>
+
+  <a-scene
+    xrextras-loading
+    xrextras-runtime-error
+    xrweb="disableWorldTracking: true"
+    renderer="colorManagement: true; alpha: true"
+  >
+    <a-assets id="viz-assets"></a-assets>
+    <a-entity id="viz-targets"></a-entity>
+    <a-camera position="0 0 0"></a-camera>
+  </a-scene>
+
+  <script>
+    (function () {
+      var gallery = window.VIZUALIZER_GALLERY || { experiences: [], empty: true }
+      var experiences = Array.isArray(gallery.experiences) ? gallery.experiences : []
+
+      var startEl = document.getElementById('viz-start')
+      var startBtn = document.getElementById('viz-start-btn')
+      var emptyEl = document.getElementById('viz-empty')
+      var hintEl = document.getElementById('viz-hint')
+      var hintText = document.getElementById('viz-hint-text')
+      var titleEl = document.getElementById('viz-title')
+      var titleText = document.getElementById('viz-title-text')
+      var muteBtn = document.getElementById('viz-mute')
+      var assets = document.getElementById('viz-assets')
+      var targets = document.getElementById('viz-targets')
+
+      if (!experiences.length) {
+        startEl.classList.add('hidden')
+        emptyEl.classList.add('visible')
+        return
+      }
+
+      // Build <video> assets + <xrextras-named-image-target> entities per
+      // registered experience.  Videos load lazily (preload=none) and only
+      // start playing once their specific marker is detected — this keeps
+      // the initial page weight reasonable even with a large gallery.
+      //
+      // The overlay file is either ``overlay.mp4`` (client-side chroma-key)
+      // or legacy ``overlay.webm`` (pre-encoded alpha).  The per-experience
+      // ``overlay_relpath`` tells us which to use; ``chroma_hex``, when
+      // present, selects the shader-based transparent path.
+      experiences.forEach(function (exp) {
+        var v = document.createElement('video')
+        v.id = 'viz-overlay-' + exp.slug
+        v.src = exp.overlay_relpath || ('experiences/' + exp.slug + '/overlay.mp4')
+        v.loop = true
+        v.muted = true
+        v.setAttribute('playsinline', '')
+        v.setAttribute('webkit-playsinline', '')
+        v.setAttribute('crossorigin', 'anonymous')
+        v.preload = 'none'
+        assets.appendChild(v)
+
+        var target = document.createElement('xrextras-named-image-target')
+        target.setAttribute('name', exp.slug)
+        target.dataset.vizTitle = exp.title || exp.slug
+        target.dataset.vizSlug = exp.slug
+
+        // Build the quad on the marker.  When ``chroma_hex`` is set we use
+        // the custom chromakey-video shader so the purple / green / blue
+        // backdrop is stripped at playback.  Without a chroma hint we fall
+        // back to the legacy alpha-video path for pre-keyed WebMs.
+        var video = document.createElement('a-entity')
+
+        // Plane editor transform.  Defaults to the identity (1:1 with
+        // the postcard marker, centred, unrotated) so legacy manifests
+        // without ``overlay_transform`` still render correctly.  When
+        // the user nudged the sliders in Streamlit we apply the exact
+        // same scale / offset / rotation here so the live AR scene
+        // matches what they previewed.
+        var xform = exp.overlay_transform || {}
+        var scaleX = (xform.scale_x != null ? Number(xform.scale_x) : 1.0)
+        var scaleY = (xform.scale_y != null ? Number(xform.scale_y) : 1.0)
+        var offX   = (xform.offset_x != null ? Number(xform.offset_x) : 0.0)
+        var offY   = (xform.offset_y != null ? Number(xform.offset_y) : 0.0)
+        var offZ   = (xform.offset_z != null ? Number(xform.offset_z) : 0.0)
+        var rotZ   = (xform.rotation_z != null ? Number(xform.rotation_z) : 0.0)
+        var planeW = (exp.aspect_w || 1) * scaleX
+        var planeH = (exp.aspect_h || 1) * scaleY
+        video.setAttribute('geometry',
+          'primitive: plane; width: ' + planeW + '; height: ' + planeH)
+        // Offsets are authored as fractions of the postcard's width
+        // (X) and height (Y), then mapped into the marker's local
+        // coordinate space.  In that space the marker width is 1 unit
+        // and the marker height is ``aspect_h`` units, so multiplying
+        // offset_y by aspect_h gives the user intuitive "fraction of
+        // the postcard" movement regardless of marker aspect.  offset_z
+        // lifts the plane off the marker surface so the user can float
+        // the animation above / below the printed image.
+        var posY = offY * (exp.aspect_h || 1)
+        video.setAttribute('position', offX + ' ' + posY + ' ' + offZ)
+        video.setAttribute('rotation', '0 0 ' + rotZ)
+
+        var mat
+        if (exp.chroma_hex) {
+          mat = [
+            'shader: chromakey-video',
+            'src: #viz-overlay-' + exp.slug,
+            'chromaColor: ' + exp.chroma_hex,
+            'similarity: ' + (exp.chroma_similarity != null ? exp.chroma_similarity : 0.35),
+            'smoothness: ' + (exp.chroma_smoothness != null ? exp.chroma_smoothness : 0.08),
+            'spill: '      + (exp.chroma_spill      != null ? exp.chroma_spill      : 0.15),
+            'transparent: true',
+            'side: double'
+          ].join('; ')
+        } else {
+          mat = [
+            'shader: flat',
+            'src: #viz-overlay-' + exp.slug,
+            'transparent: true',
+            'alphaTest: 0.01',
+            'side: double'
+          ].join('; ')
+        }
+        video.setAttribute('material', mat)
+        target.appendChild(video)
+        targets.appendChild(target)
+      })
+
+      function videoFor(slug) {
+        return document.getElementById('viz-overlay-' + slug)
+      }
+
+      function configureTargets() {
+        if (!window.XR8 || !experiences.length) return
+        try {
+          var payload = experiences.map(function (e) { return e.target_data })
+          window.XR8.XrController.configure({ imageTargetData: payload })
+        } catch (err) {
+          console.warn('XrController.configure failed:', err)
+        }
+      }
+
+      var hasStarted = false
+      var hasFoundAny = false
+      var notFoundTimer = null
+
+      function ensurePlaying(vid) {
+        if (!vid) return
+        if (vid.paused || vid.ended) {
+          vid.preload = 'auto'
+          var p = vid.play()
+          if (p && p.catch) p.catch(function () {})
+        }
+      }
+
+      function showTitle(label) {
+        if (!label) return
+        titleText.textContent = label
+        titleEl.classList.add('visible')
+      }
+
+      function hideTitle() {
+        titleEl.classList.remove('visible')
+      }
+
+      function onImageFound(event) {
+        var name = event && event.detail && event.detail.name
+        var entry = experiences.find(function (e) { return e.slug === name })
+        if (!entry) return
+        hasFoundAny = true
+        clearTimeout(notFoundTimer)
+        hintEl.classList.add('hidden')
+        showTitle(entry.title || entry.slug)
+        ensurePlaying(videoFor(entry.slug))
+      }
+
+      function onImageUpdated(event) {
+        var name = event && event.detail && event.detail.name
+        ensurePlaying(videoFor(name))
+      }
+
+      function onImageLost() {
+        hideTitle()
+        // Don't pause — a-video stops rendering the plane while the target
+        // is lost, but the <video> element must keep looping so the texture
+        // is live the moment the user reacquires the postcard.
+        experiences.forEach(function (e) { ensurePlaying(videoFor(e.slug)) })
+      }
+
+      // If the user taps Start AR but no postcard is detected within 15s,
+      // swap the hint into a "check back soon" message so they know this
+      // particular card may not be registered yet.
+      function startNotFoundTimer() {
+        clearTimeout(notFoundTimer)
+        notFoundTimer = setTimeout(function () {
+          if (hasFoundAny) return
+          hintEl.classList.remove('hidden')
+          hintEl.classList.add('warn')
+          hintText.textContent =
+            'Not seeing any registered postcard — check back soon.'
+        }, 15000)
+      }
+
+      function installListeners() {
+        window.addEventListener('xrimagefound', onImageFound)
+        window.addEventListener('xrimageupdated', onImageUpdated)
+        window.addEventListener('xrimagelost', onImageLost)
+
+        document.addEventListener('visibilitychange', function () {
+          if (!document.hidden) {
+            experiences.forEach(function (e) { ensurePlaying(videoFor(e.slug)) })
+          }
+        })
+      }
+
+      function updateMuteUi() {
+        muteBtn.textContent = experiences.some(function (e) {
+          var v = videoFor(e.slug); return v && !v.muted
+        }) ? '🔊' : '🔇'
+      }
+
+      function onXrLoaded() {
+        configureTargets()
+        installListeners()
+      }
+
+      if (window.XR8) onXrLoaded()
+      else window.addEventListener('xrloaded', onXrLoaded)
+
+      startBtn.addEventListener('click', function () {
+        if (hasStarted) return
+        hasStarted = true
+        startEl.classList.add('hidden')
+        muteBtn.classList.add('visible')
+        startNotFoundTimer()
+        // User gesture — unmute all videos.  We eagerly unmute so that the
+        // first postcard detected plays audio without needing a second tap.
+        experiences.forEach(function (e) {
+          var v = videoFor(e.slug)
+          if (v) {
+            v.muted = false
+            var p = v.play()
+            if (p && p.catch) p.catch(function () { v.muted = true })
+          }
+        })
+        updateMuteUi()
+      })
+
+      muteBtn.addEventListener('click', function () {
+        var shouldMute = !muteBtn.textContent.includes('🔇') // toggle based on current state
+        experiences.forEach(function (e) {
+          var v = videoFor(e.slug)
+          if (v) v.muted = shouldMute
+        })
+        updateMuteUi()
+      })
+    })()
+  </script>
+</body>
+</html>

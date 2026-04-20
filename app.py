@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
+import uuid
+from functools import lru_cache
 from contextlib import ExitStack, contextmanager
 from html import escape
 from io import BytesIO
@@ -36,10 +40,12 @@ from image_pipeline import (
     TARGET_HEIGHT_PX,
     TARGET_WIDTH_INCHES,
     TARGET_WIDTH_PX,
+    apply_sticker_die_cut_mask,
     compute_adjusted_crop_box,
     create_crop_overlay_preview,
     create_processed_preview,
     process_postcard_image,
+    process_sticker_image,
     validate_output_image,
 )
 from postcard_back import (
@@ -59,21 +65,23 @@ from postcard_back import (
     save_postcard_back_tiff,
 )
 from prompts import (
-    BUILT_IN_DESIGN_TEMPLATES,
     DEFAULT_PROMPT_PRESET,
     DEFAULT_STYLE_CATEGORY,
     DEFAULT_STYLE_PRESET,
-    NO_CUSTOM_STYLE_TEMPLATE_LABEL,
+    DESIGN_TEMPLATE_GUIDANCE,
     NO_TEMPLATE_LABEL,
     PROMPT_PRESETS,
+    STICKER_SHAPE_OPTIONS,
     VARIATION_STRENGTH_LABELS,
     build_edit_prompt,
     build_generation_prompt,
+    build_screen_print_conversion_prompt,
+    build_sticker_redesign_prompt,
     build_variation_prompt,
+    get_design_template_names,
     get_prompt_preset_names,
-    get_style_category_names,
-    get_style_names_for_category,
-    get_style_preset_details,
+    get_style_names_for_design_template,
+    resolve_style_preset_for_prompt,
 )
 from qr_integration import (
     QR_PLACEMENT_AUTO,
@@ -81,47 +89,90 @@ from qr_integration import (
     create_test_qr_image,
     render_qr_integrated_front,
 )
+import eightwall_publish
 from slogan_art import (
+    FrontSloganEditPlan,
     SloganPlacementSettings,
     build_slogan_graphic_prompt,
     compose_slogan_on_front,
-    create_front_slogan_edit_preview,
     get_front_slogan_safe_box,
     placement_from_click,
     plan_front_slogan_edit,
+    prepare_slogan_art_for_overlay,
+    render_front_slogan_art,
     transform_slogan_art,
 )
 from utils import (
+    ANIMATIONS_POSTCARDS_DIR,
+    ANIMATIONS_SCREEN_PRINTS_DIR,
+    ANIMATIONS_STICKERS_DIR,
+    AUDIO_DIR,
     CUSTOM_TEMPLATES_PATH,
+    DESIGNS_POSTCARDS_DIR,
+    DESIGNS_SCREEN_PRINTS_DIR,
+    DESIGNS_STICKERS_DIR,
+    FINAL_PAIRS_LEGACY_DIR,
+    LEGACY_OUTPUTS_DIR,
+    LEGACY_OUTPUTS_VIDEO_DIR,
+    LIVE_POSTCARD_SEA_LIFE_DIR,
+    LIVE_PRODUCTS_DIR,
     OUTPUTS_DIR,
-    OUTPUTS_2_DIR,
     OUTPUTS_VIDEO_DIR,
-    PNG_OUTPUTS_DIR,
+    PNG_EXPORTS_DIR,
+    TRANSPARENT_CACHE_DIR,
     build_final_pair_paths,
     build_generation_paths,
     build_static_design_paths,
     ensure_storage,
-    load_custom_style_templates,
     load_custom_templates,
     load_recent_generation_history,
     load_recent_image_records,
     sanitize_filename_base,
-    save_custom_style_templates,
     save_custom_templates,
     save_generation_metadata,
     summarize_text,
 )
+from audio_pipeline import (
+    AUDIO_OUTPUTS_DIR,
+    ELEVENLABS_SFX_MODELS,
+    ELEVENLABS_TTS_MODELS,
+    VOICE_PRESETS,
+    AudioLayerSettings,
+    AudioProject,
+    MixerSettings,
+    MouthSegment,
+    analyze_video_for_audio,
+    detect_has_audio,
+    detect_mouth_timing,
+    generate_lipsync_audio,
+    generate_music,
+    generate_sfx,
+    generate_voice,
+    get_audio_duration,
+    list_voices,
+    mix_audio_layers,
+    mux_audio_into_video,
+)
+from background_tasks import (
+    clear_task,
+    get_task_status,
+    is_running,
+    start_video_generation,
+    update_task_progress,
+)
 from video_pipeline import (
     CHROMA_KEY_OPTIONS,
     OPENAI_VIDEO_SIZE_OPTIONS,
-    VIDEO_DURATION_OPTIONS,
-    VIDEO_CAMERA_MOTION_OPTIONS,
     VIDEO_MODEL_OPTIONS,
     VIDEO_MOTION_OPTIONS,
+    XAI_PROMPT_CHAR_LIMIT,
     build_ar_video_prompt,
     build_video_export_paths,
     create_ar_stage_reference,
+    export_transparent_webm,
+    export_transparent_webm_hq,
     create_sticker_ar_stage_reference,
+    get_video_duration_options_for_model,
     get_video_model_by_label,
     get_video_model_labels,
     get_video_resolution_options_for_model,
@@ -129,9 +180,606 @@ from video_pipeline import (
     parse_video_size,
     resolve_video_output_size,
 )
+from product_specs import (
+    OUTPUTS_VIDEO_SCREEN_PRINT_DIR,
+    OUTPUTS_VIDEO_STICKER_DIR,
+    SCREEN_PRINT_OUTPUTS_DIR,
+    STICKER_OUTPUTS_DIR,
+    artwork_target_pixels,
+    is_screen_print_product,
+    is_sticker_product,
+    primary_image_output_dir,
+    video_output_dir_for_product,
+)
 
 APP_TITLE = "postcard-tool"
-DISPLAY_TITLE = "Luke's design software"
+DISPLAY_TITLE = "Vizualize"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Vizualize brand identity
+#
+# Every mark is an inline SVG returned by a Python helper. This keeps assets
+# resolution-independent, themeable via the existing neon CSS variables, and
+# animatable with CSS / SMIL. No external image files are shipped.
+#
+# To change which icon is the canonical one used in the top-bar lockup and
+# browser favicon, update BRAND_PRIMARY_ICON below. Valid values are the keys
+# in BRAND_ICON_REGISTRY (populated further down in this section).
+#
+# Colors intentionally reuse existing tokens:
+#   --hot  = #c9a347 (burnished gold)
+#   --cool = #e8d4a8 (pale champagne)
+# SVGs hardcode the hex values so they render correctly in <img>/favicon
+# contexts where CSS custom properties are not available.
+# ─────────────────────────────────────────────────────────────────────────────
+
+BRAND_NAME = "Vizualize"
+BRAND_SHORT = "Vz"
+BRAND_HOT = "#c9a347"
+BRAND_COOL = "#e8d4a8"
+BRAND_WHITE = "#f5efe4"
+BRAND_PRIMARY_ICON = "eye"
+
+
+def _brand_uid() -> str:
+    """Unique id suffix so multiple SVG instances on a page don't collide."""
+    return uuid.uuid4().hex[:8]
+
+
+def _brand_defs_duo(uid: str) -> str:
+    """Shared linearGradient + radialGradient defs used by most marks."""
+    return (
+        f'<defs>'
+        f'<linearGradient id="vz-duo-{uid}" x1="0" y1="0" x2="1" y2="1">'
+        f'<stop offset="0%" stop-color="{BRAND_HOT}"/>'
+        f'<stop offset="100%" stop-color="{BRAND_COOL}"/>'
+        f'</linearGradient>'
+        f'<linearGradient id="vz-duo-h-{uid}" x1="0" y1="0.5" x2="1" y2="0.5">'
+        f'<stop offset="0%" stop-color="{BRAND_HOT}"/>'
+        f'<stop offset="50%" stop-color="{BRAND_WHITE}"/>'
+        f'<stop offset="100%" stop-color="{BRAND_COOL}"/>'
+        f'</linearGradient>'
+        f'<radialGradient id="vz-orb-{uid}" cx="35%" cy="35%" r="70%">'
+        f'<stop offset="0%" stop-color="{BRAND_HOT}" stop-opacity="0.95"/>'
+        f'<stop offset="55%" stop-color="{BRAND_COOL}" stop-opacity="0.55"/>'
+        f'<stop offset="100%" stop-color="{BRAND_COOL}" stop-opacity="0"/>'
+        f'</radialGradient>'
+        f'<filter id="vz-glow-{uid}" x="-30%" y="-30%" width="160%" height="160%">'
+        f'<feGaussianBlur stdDeviation="1.4" result="b"/>'
+        f'<feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>'
+        f'</filter>'
+        f'</defs>'
+    )
+
+
+@lru_cache(maxsize=64)
+def mark_lens(size: int = 64, animate: bool = True) -> str:
+    """Concentric aperture rings — evokes 'seeing'."""
+    uid = _brand_uid()
+    spin = (
+        f'<animateTransform attributeName="transform" type="rotate" '
+        f'from="0 32 32" to="360 32 32" dur="28s" repeatCount="indefinite"/>'
+        if animate else ""
+    )
+    spin2 = (
+        f'<animateTransform attributeName="transform" type="rotate" '
+        f'from="360 32 32" to="0 32 32" dur="40s" repeatCount="indefinite"/>'
+        if animate else ""
+    )
+    return (
+        f'<svg class="vz-mark vz-lens" viewBox="0 0 64 64" width="{size}" height="{size}" '
+        f'xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Vizualize lens mark">'
+        f'{_brand_defs_duo(uid)}'
+        f'<circle cx="32" cy="32" r="28" fill="none" stroke="url(#vz-duo-{uid})" '
+        f'stroke-width="1.2" opacity="0.45"/>'
+        f'<g opacity="0.9">{spin}'
+        f'<circle cx="32" cy="32" r="22" fill="none" stroke="{BRAND_HOT}" stroke-width="1.6" '
+        f'stroke-dasharray="6 4" opacity="0.85"/>'
+        f'</g>'
+        f'<g opacity="0.9">{spin2}'
+        f'<circle cx="32" cy="32" r="15" fill="none" stroke="{BRAND_COOL}" stroke-width="1.6" '
+        f'stroke-dasharray="3 3"/>'
+        f'</g>'
+        f'<circle cx="32" cy="32" r="6" fill="url(#vz-orb-{uid})" filter="url(#vz-glow-{uid})"/>'
+        f'<circle cx="32" cy="32" r="1.6" fill="{BRAND_WHITE}"/>'
+        f'</svg>'
+    )
+
+
+@lru_cache(maxsize=64)
+def mark_orbit(size: int = 64, animate: bool = True) -> str:
+    """Nucleus + orbiting satellite (echoes the generation-orb hero widget)."""
+    uid = _brand_uid()
+    orbit_anim = (
+        f'<animateTransform attributeName="transform" type="rotate" '
+        f'from="0 32 32" to="360 32 32" dur="9s" repeatCount="indefinite"/>'
+        if animate else ""
+    )
+    pulse = (
+        f'<animate attributeName="r" values="8;10;8" dur="3.2s" repeatCount="indefinite"/>'
+        if animate else ""
+    )
+    return (
+        f'<svg class="vz-mark vz-orbit" viewBox="0 0 64 64" width="{size}" height="{size}" '
+        f'xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Vizualize orbit mark">'
+        f'{_brand_defs_duo(uid)}'
+        f'<ellipse cx="32" cy="32" rx="26" ry="10" fill="none" stroke="{BRAND_COOL}" '
+        f'stroke-width="1.2" opacity="0.55" transform="rotate(-18 32 32)"/>'
+        f'<ellipse cx="32" cy="32" rx="26" ry="10" fill="none" stroke="{BRAND_HOT}" '
+        f'stroke-width="1.2" opacity="0.45" transform="rotate(28 32 32)"/>'
+        f'<circle cx="32" cy="32" r="9" fill="url(#vz-orb-{uid})" filter="url(#vz-glow-{uid})">'
+        f'{pulse}</circle>'
+        f'<circle cx="32" cy="32" r="3.6" fill="{BRAND_WHITE}"/>'
+        f'<g>{orbit_anim}'
+        f'<circle cx="58" cy="32" r="2.6" fill="{BRAND_HOT}" filter="url(#vz-glow-{uid})"/>'
+        f'</g>'
+        f'</svg>'
+    )
+
+
+@lru_cache(maxsize=64)
+def mark_prism(size: int = 64, animate: bool = True) -> str:
+    """Triangle refracting white light into the neon duo."""
+    uid = _brand_uid()
+    shimmer = (
+        f'<animate attributeName="opacity" values="0.65;1;0.65" dur="3.6s" '
+        f'repeatCount="indefinite"/>'
+        if animate else ""
+    )
+    return (
+        f'<svg class="vz-mark vz-prism" viewBox="0 0 64 64" width="{size}" height="{size}" '
+        f'xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Vizualize prism mark">'
+        f'{_brand_defs_duo(uid)}'
+        f'<line x1="6" y1="32" x2="24" y2="32" stroke="{BRAND_WHITE}" stroke-width="1.8" '
+        f'stroke-linecap="round" opacity="0.9">{shimmer}</line>'
+        f'<polygon points="24,14 24,50 54,32" fill="none" stroke="url(#vz-duo-{uid})" '
+        f'stroke-width="2" stroke-linejoin="round"/>'
+        f'<polygon points="24,14 24,50 54,32" fill="url(#vz-duo-{uid})" opacity="0.12"/>'
+        f'<line x1="54" y1="32" x2="60" y2="20" stroke="{BRAND_HOT}" stroke-width="1.8" '
+        f'stroke-linecap="round" filter="url(#vz-glow-{uid})"/>'
+        f'<line x1="54" y1="32" x2="60" y2="32" stroke="{BRAND_WHITE}" stroke-width="1.4" '
+        f'stroke-linecap="round" opacity="0.8"/>'
+        f'<line x1="54" y1="32" x2="60" y2="44" stroke="{BRAND_COOL}" stroke-width="1.8" '
+        f'stroke-linecap="round" filter="url(#vz-glow-{uid})"/>'
+        f'</svg>'
+    )
+
+
+@lru_cache(maxsize=64)
+def mark_eye(size: int = 64, animate: bool = True) -> str:
+    """Almond eye with a gradient-V pupil and a rotating iris ring.
+
+    Layered reading: outer almond lid (duo stroke) -> radial iris glow ->
+    dashed iris ring that rotates slowly -> neon-gradient V as the pupil ->
+    corner sparkle highlight. The V-inside-eye construction makes the mark
+    feel like the Vizualize signature even at favicon sizes.
+    """
+    uid = _brand_uid()
+    pulse = (
+        f'<animate attributeName="opacity" values="1;0.82;1" dur="3.4s" '
+        f'repeatCount="indefinite"/>'
+        if animate else ""
+    )
+    iris_spin = (
+        f'<animateTransform attributeName="transform" type="rotate" '
+        f'from="0 32 32" to="360 32 32" dur="20s" repeatCount="indefinite"/>'
+        if animate else ""
+    )
+    sparkle = (
+        f'<animate attributeName="opacity" values="0.4;0.95;0.4" dur="2.6s" '
+        f'repeatCount="indefinite"/>'
+        if animate else ""
+    )
+    return (
+        f'<svg class="vz-mark vz-eye" viewBox="0 0 64 64" width="{size}" height="{size}" '
+        f'xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Vizualize eye with V pupil">'
+        f'{_brand_defs_duo(uid)}'
+        # Outer almond lid
+        f'<path d="M4 32 Q32 6 60 32 Q32 58 4 32 Z" fill="none" '
+        f'stroke="url(#vz-duo-h-{uid})" stroke-width="2.4" stroke-linejoin="round" '
+        f'filter="url(#vz-glow-{uid})"/>'
+        # Soft iris glow fill
+        f'<circle cx="32" cy="32" r="13" fill="url(#vz-orb-{uid})" opacity="0.55"/>'
+        # Rotating dashed iris ring
+        f'<g>{iris_spin}'
+        f'<circle cx="32" cy="32" r="13" fill="none" stroke="{BRAND_HOT}" '
+        f'stroke-width="1" stroke-dasharray="3 4" opacity="0.75"/>'
+        f'</g>'
+        # Inner iris accent ring (static)
+        f'<circle cx="32" cy="32" r="9" fill="none" stroke="{BRAND_COOL}" '
+        f'stroke-width="0.7" opacity="0.55"/>'
+        # V letterform as the pupil — filled with the duo gradient
+        f'<path d="M23 21.5 L32 41.5 L41 21.5 L36.4 21.5 L32 31.4 L27.6 21.5 Z" '
+        f'fill="url(#vz-duo-{uid})" stroke="url(#vz-duo-h-{uid})" stroke-width="0.5" '
+        f'stroke-linejoin="round" filter="url(#vz-glow-{uid})">{pulse}</path>'
+        # Vertex hotspot
+        f'<circle cx="32" cy="40.5" r="1.3" fill="{BRAND_WHITE}" opacity="0.9"/>'
+        # Corner sparkle (upper-left, the "alive" eye)
+        f'<circle cx="19" cy="25" r="1.4" fill="{BRAND_WHITE}" opacity="0.75">'
+        f'{sparkle}</circle>'
+        # Tiny eyelash ticks at the almond corners (helps the silhouette read at 16px)
+        f'<line x1="3" y1="32" x2="1" y2="31" stroke="{BRAND_HOT}" '
+        f'stroke-width="1.2" stroke-linecap="round" opacity="0.85"/>'
+        f'<line x1="61" y1="32" x2="63" y2="31" stroke="{BRAND_COOL}" '
+        f'stroke-width="1.2" stroke-linecap="round" opacity="0.85"/>'
+        f'</svg>'
+    )
+
+
+@lru_cache(maxsize=64)
+def mark_gradient_v(size: int = 64, animate: bool = False) -> str:
+    """Bold geometric V — doubles as the monogram."""
+    uid = _brand_uid()
+    del animate  # static mark
+    return (
+        f'<svg class="vz-mark vz-grad-v" viewBox="0 0 64 64" width="{size}" height="{size}" '
+        f'xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Vizualize V monogram">'
+        f'{_brand_defs_duo(uid)}'
+        f'<path d="M10 12 L32 54 L54 12 L44 12 L32 36 L20 12 Z" '
+        f'fill="url(#vz-duo-{uid})" stroke="url(#vz-duo-h-{uid})" stroke-width="0.6" '
+        f'stroke-linejoin="round" filter="url(#vz-glow-{uid})"/>'
+        f'</svg>'
+    )
+
+
+@lru_cache(maxsize=64)
+def mark_orbital_v(size: int = 64, animate: bool = True) -> str:
+    """V letterform + orbiting particle ring — the canonical default."""
+    uid = _brand_uid()
+    orbit_anim = (
+        f'<animateTransform attributeName="transform" type="rotate" '
+        f'from="0 32 32" to="360 32 32" dur="11s" repeatCount="indefinite"/>'
+        if animate else ""
+    )
+    return (
+        f'<svg class="vz-mark vz-orbital-v" viewBox="0 0 64 64" width="{size}" height="{size}" '
+        f'xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Vizualize orbital V mark">'
+        f'{_brand_defs_duo(uid)}'
+        f'<ellipse cx="32" cy="32" rx="26" ry="10" fill="none" '
+        f'stroke="url(#vz-duo-h-{uid})" stroke-width="1.2" opacity="0.55" '
+        f'transform="rotate(-22 32 32)"/>'
+        f'<path d="M14 16 L32 50 L50 16 L42 16 L32 34 L22 16 Z" '
+        f'fill="url(#vz-duo-{uid})" filter="url(#vz-glow-{uid})"/>'
+        f'<g>{orbit_anim}'
+        f'<circle cx="58" cy="32" r="2.4" fill="{BRAND_HOT}" filter="url(#vz-glow-{uid})"/>'
+        f'<circle cx="6" cy="32" r="1.4" fill="{BRAND_COOL}" opacity="0.85"/>'
+        f'</g>'
+        f'</svg>'
+    )
+
+
+@lru_cache(maxsize=64)
+def mark_infinity(size: int = 64, animate: bool = True) -> str:
+    """Continuous loop that also reads as a V."""
+    uid = _brand_uid()
+    flow = (
+        f'<animate attributeName="stroke-dashoffset" from="120" to="0" dur="6s" '
+        f'repeatCount="indefinite"/>'
+        if animate else ""
+    )
+    return (
+        f'<svg class="vz-mark vz-infinity" viewBox="0 0 64 64" width="{size}" height="{size}" '
+        f'xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Vizualize infinity loop">'
+        f'{_brand_defs_duo(uid)}'
+        f'<path d="M10 32 C 10 18, 28 18, 32 32 C 36 46, 54 46, 54 32 '
+        f'C 54 18, 36 18, 32 32 C 28 46, 10 46, 10 32 Z" '
+        f'fill="none" stroke="url(#vz-duo-h-{uid})" stroke-width="3" stroke-linecap="round" '
+        f'stroke-linejoin="round" filter="url(#vz-glow-{uid})" '
+        f'stroke-dasharray="60 60">{flow}</path>'
+        f'<circle cx="32" cy="32" r="2.2" fill="{BRAND_WHITE}" opacity="0.9"/>'
+        f'</svg>'
+    )
+
+
+BRAND_ICON_REGISTRY: dict[str, Callable[..., str]] = {
+    "lens": mark_lens,
+    "orbit": mark_orbit,
+    "prism": mark_prism,
+    "eye": mark_eye,
+    "gradient_v": mark_gradient_v,
+    "orbital_v": mark_orbital_v,
+    "infinity": mark_infinity,
+}
+
+BRAND_ICON_LABELS: dict[str, str] = {
+    "lens": "Lens",
+    "orbit": "Orbit",
+    "prism": "Prism",
+    "eye": "Eye",
+    "gradient_v": "Gradient V",
+    "orbital_v": "Orbital V",
+    "infinity": "Infinity",
+}
+
+
+def brand_icon(name: str | None = None, size: int = 28, animate: bool = True) -> str:
+    """Return the inline SVG for the named icon (defaults to BRAND_PRIMARY_ICON)."""
+    key = (name or BRAND_PRIMARY_ICON).strip().lower()
+    fn = BRAND_ICON_REGISTRY.get(key, mark_orbital_v)
+    return fn(size=size, animate=animate)
+
+
+@lru_cache(maxsize=32)
+def wordmark(size: int = 28, animate: bool = True) -> str:
+    """'Vizualize' set in Unbounded with the neon duo gradient."""
+    uid = _brand_uid()
+    # Height-driven sizing: width fits the word at the chosen pixel height.
+    height = max(14, size)
+    width = int(height * 4.9)
+    shimmer = (
+        f'<animate attributeName="x1" values="-0.4;0.4;1.1;-0.4" dur="8s" '
+        f'repeatCount="indefinite"/>'
+        f'<animate attributeName="x2" values="0.4;1.1;1.8;0.4" dur="8s" '
+        f'repeatCount="indefinite"/>'
+        if animate else ""
+    )
+    return (
+        f'<svg class="vz-wordmark" viewBox="0 0 490 100" width="{width}" height="{height}" '
+        f'xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Vizualize" '
+        f'preserveAspectRatio="xMinYMid meet">'
+        f'<defs>'
+        f'<linearGradient id="vz-wm-{uid}" x1="0" y1="0.5" x2="1" y2="0.5">'
+        f'<stop offset="0%" stop-color="{BRAND_HOT}"/>'
+        f'<stop offset="50%" stop-color="{BRAND_WHITE}"/>'
+        f'<stop offset="100%" stop-color="{BRAND_COOL}"/>'
+        f'{shimmer}'
+        f'</linearGradient>'
+        f'</defs>'
+        f'<text x="0" y="78" fill="url(#vz-wm-{uid})" '
+        f'font-family="Unbounded, Inter, system-ui, sans-serif" '
+        f'font-size="78" font-weight="600" letter-spacing="-1.6" '
+        f'style="white-space:nowrap;">Vizualize</text>'
+        f'</svg>'
+    )
+
+
+def monogram(size: int = 96, animate: bool = False) -> str:
+    """Large stylized V — alias for the gradient_v mark at bigger sizes."""
+    return mark_gradient_v(size=size, animate=animate)
+
+
+@lru_cache(maxsize=32)
+def lockup(icon: str | None = None, size: int = 28, animate: bool = True) -> str:
+    """Icon + wordmark side-by-side for the top bar."""
+    icon_svg = brand_icon(icon, size=size + 4, animate=animate)
+    word_svg = wordmark(size=size, animate=animate)
+    return (
+        f'<span class="vz-lockup" style="display:inline-flex;align-items:center;gap:8px;'
+        f'white-space:nowrap;line-height:1;">'
+        f'<span class="vz-lockup-icon" style="display:inline-flex;align-items:center;">'
+        f'{icon_svg}</span>'
+        f'<span class="vz-lockup-word" style="display:inline-flex;align-items:center;">'
+        f'{word_svg}</span>'
+        f'</span>'
+    )
+
+
+def build_favicon_image(size: int = 128) -> Image.Image:
+    """Render a rasterized 'eye with V pupil' favicon using PIL primitives.
+
+    Streamlit's `page_icon` accepts a PIL Image directly, which sidesteps
+    the SVG-in-favicon edge cases across browsers. This mirrors the
+    canonical `mark_eye` composition so the browser tab matches the
+    in-app logo.
+    """
+    from PIL import ImageDraw
+
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    hot = (255, 62, 138, 255)
+    cool = (43, 229, 229, 255)
+    white = (244, 244, 250, 240)
+    iris_glow = (255, 120, 170, 60)
+
+    lid_stroke = max(3, int(size * 0.075))
+    v_stroke = max(3, int(size * 0.10))
+
+    # Almond lid approximated as a horizontally stretched ellipse.
+    lid_pad_x = int(size * 0.06)
+    lid_pad_y = int(size * 0.24)
+    lid_box = (lid_pad_x, lid_pad_y, size - lid_pad_x, size - lid_pad_y)
+    draw.ellipse(lid_box, outline=hot, width=lid_stroke)
+
+    # Soft iris fill (hot-tinted circle behind the V).
+    iris_pad = int(size * 0.30)
+    iris_box = (iris_pad, iris_pad, size - iris_pad, size - iris_pad)
+    draw.ellipse(iris_box, fill=iris_glow)
+
+    # Iris ring accent.
+    draw.ellipse(iris_box, outline=cool, width=max(1, int(size * 0.015)))
+
+    # V pupil — two strokes meeting at the bottom of the iris.
+    v_top_y = int(size * 0.34)
+    v_bot_y = int(size * 0.66)
+    v_left_x = int(size * 0.34)
+    v_right_x = int(size * 0.66)
+    v_mid_x = size / 2
+    draw.line([(v_left_x, v_top_y), (v_mid_x, v_bot_y)], fill=hot, width=v_stroke)
+    draw.line([(v_mid_x, v_bot_y), (v_right_x, v_top_y)], fill=cool, width=v_stroke)
+
+    # Vertex hotspot.
+    hotspot_r = max(2, int(size * 0.03))
+    cx, cy = int(v_mid_x), int(v_bot_y)
+    draw.ellipse(
+        (cx - hotspot_r, cy - hotspot_r, cx + hotspot_r, cy + hotspot_r),
+        fill=white,
+    )
+
+    # Corner sparkle — faint highlight that gives the eye "life".
+    sp = max(2, int(size * 0.025))
+    spx, spy = int(size * 0.27), int(size * 0.37)
+    draw.ellipse((spx - sp, spy - sp, spx + sp, spy + sp), fill=white)
+
+    return img
+
+
+def signature_animation(size: int = 64) -> str:
+    """Boot signature — eye → beam reveal → Vizualize wordmark.
+
+    The transition between eye and wordmark is a continuous, coordinated
+    motion (not a flat crossfade): the eye blooms outward + fades while
+    a luminous horizontal beam sweeps across the stage from the V's
+    centre, and the wordmark materializes through the beam's wake. Three
+    motions happen simultaneously, so there's never a static frame.
+
+    Timeline:
+      0.00–0.55s  Eye forms (lid stroke, iris glow, ring, inner, V pupil).
+      0.55–1.20s  Eye holds; iris ring rotates slowly, V breathes gently.
+      1.20–1.60s  Transition:
+                    • Eye group blooms (scale 1→1.22) and fades out.
+                    • Beam draws out from V centre — scaleX 0→1 → a wide
+                      horizontal shaft of light across the stage.
+                    • Iris glow swells briefly (scale 1→2, opacity fade)
+                      filling the stage with a hot→cool wash.
+      1.45–2.00s  Wordmark emerges through the beam (scale 0.88→1,
+                  opacity 0→1, slight upward drift).
+      1.60–2.10s  Beam + wash dissipate, leaving the wordmark alone.
+      2.00–2.60s  Wordmark holds centred.
+      2.60s+      Container dismiss takes it away.
+    """
+    uid = _brand_uid()
+    height = max(20, size)
+    width = int(height * 2.78)
+    return (
+        f'<svg class="vz-signature" viewBox="0 0 1000 360" width="{width}" height="{height}" '
+        f'xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Vizualize signature" '
+        f'preserveAspectRatio="xMidYMid meet">'
+        f'<defs>'
+        f'<linearGradient id="vz-sig-{uid}" x1="0" y1="0.5" x2="1" y2="0.5">'
+        f'<stop offset="0%" stop-color="{BRAND_HOT}"/>'
+        f'<stop offset="50%" stop-color="{BRAND_WHITE}"/>'
+        f'<stop offset="100%" stop-color="{BRAND_COOL}"/>'
+        f'</linearGradient>'
+        f'<linearGradient id="vz-sig-v-{uid}" x1="0" y1="0" x2="1" y2="1">'
+        f'<stop offset="0%" stop-color="{BRAND_HOT}"/>'
+        f'<stop offset="100%" stop-color="{BRAND_COOL}"/>'
+        f'</linearGradient>'
+        f'<radialGradient id="vz-sig-iris-{uid}" cx="50%" cy="50%" r="60%">'
+        f'<stop offset="0%" stop-color="{BRAND_HOT}" stop-opacity="0.9"/>'
+        f'<stop offset="55%" stop-color="{BRAND_COOL}" stop-opacity="0.45"/>'
+        f'<stop offset="100%" stop-color="{BRAND_COOL}" stop-opacity="0"/>'
+        f'</radialGradient>'
+        # Horizontal beam — white-hot at centre, fades to transparent
+        # at both ends so it reads as a light streak, not a flat bar.
+        f'<linearGradient id="vz-sig-beam-{uid}" x1="0" y1="0.5" x2="1" y2="0.5">'
+        f'<stop offset="0%"  stop-color="{BRAND_COOL}" stop-opacity="0"/>'
+        f'<stop offset="20%" stop-color="{BRAND_COOL}" stop-opacity="0.9"/>'
+        f'<stop offset="50%" stop-color="{BRAND_WHITE}" stop-opacity="1"/>'
+        f'<stop offset="80%" stop-color="{BRAND_HOT}" stop-opacity="0.9"/>'
+        f'<stop offset="100%" stop-color="{BRAND_HOT}" stop-opacity="0"/>'
+        f'</linearGradient>'
+        f'</defs>'
+
+        # ═══ EYE ═══════════════════════════════════════════════════
+        f'<g class="vz-sig-eye-wrap">'
+        f'<ellipse class="vz-sig-iris-glow" cx="500" cy="180" rx="72" ry="72" '
+        f'fill="url(#vz-sig-iris-{uid})"/>'
+        f'<path class="vz-sig-lid" '
+        f'd="M290 180 Q500 40 710 180 Q500 320 290 180 Z" fill="none" '
+        f'stroke="url(#vz-sig-{uid})" stroke-width="5" stroke-linecap="round" '
+        f'stroke-linejoin="round"/>'
+        f'<g class="vz-sig-iris-ring">'
+        f'<circle cx="500" cy="180" r="72" fill="none" '
+        f'stroke="{BRAND_HOT}" stroke-width="1.8" stroke-dasharray="6 7" '
+        f'opacity="0.8"/>'
+        f'</g>'
+        f'<circle class="vz-sig-iris-inner" cx="500" cy="180" r="50" fill="none" '
+        f'stroke="{BRAND_COOL}" stroke-width="1.1" opacity="0.55"/>'
+        f'<g class="vz-sig-v-wrap">'
+        f'<path class="vz-sig-v" '
+        f'd="M462 138 L500 224 L538 138 L525 138 L500 197 L475 138 Z" '
+        f'fill="url(#vz-sig-v-{uid})"/>'
+        f'</g>'
+        f'</g>'
+
+        # ═══ BEAM — horizontal light sweep (grows from V centre) ═══
+        f'<rect class="vz-sig-beam" x="0" y="176" width="1000" height="8" '
+        f'rx="4" fill="url(#vz-sig-beam-{uid})" opacity="0"/>'
+
+        # ═══ WORDMARK — emerges through the beam ══════════════════
+        f'<g class="vz-sig-wordmark-wrap">'
+        f'<text class="vz-sig-wordmark-fill" x="500" y="216" text-anchor="middle" '
+        f'font-family="Unbounded, Inter, system-ui, sans-serif" '
+        f'font-size="156" font-weight="600" letter-spacing="-4" '
+        f'fill="url(#vz-sig-{uid})">Vizualize</text>'
+        f'</g>'
+
+        f'</svg>'
+    )
+
+
+def _session_product_type() -> str:
+    return str(st.session_state.get("product_type", "Postcard"))
+
+
+def _session_sticker_shape() -> str | None:
+    if is_sticker_product(_session_product_type()):
+        return str(st.session_state.get("sticker_shape", "Circle"))
+    return None
+
+
+def _artwork_px_from_metadata(metadata: dict[str, Any] | None) -> tuple[int, int]:
+    pt = (metadata or {}).get("product_type") or _session_product_type()
+    return artwork_target_pixels(pt)
+
+
+def _video_output_dir_from_saved_metadata(meta: dict[str, Any] | None) -> Path:
+    if not meta:
+        return OUTPUTS_VIDEO_DIR
+    pt = meta.get("product_type") or meta.get("asset_type")
+    return video_output_dir_for_product(str(pt) if pt else None)
+
+
+def _get_session_id() -> str:
+    """Return the current Streamlit session ID (stable across reruns).
+
+    Falls back to a per-``session_state`` UUID when script context is missing
+    (edge cases / fragments) so background-task keys never collide across
+    users or tabs via a shared ``\"default\"`` string.
+    """
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        ctx = get_script_run_ctx()
+        if ctx is not None and getattr(ctx, "session_id", None) is not None:
+            return str(ctx.session_id)
+    except Exception:
+        pass
+    if "bg_task_session_fallback" not in st.session_state:
+        st.session_state.bg_task_session_fallback = str(uuid.uuid4())
+    return st.session_state.bg_task_session_fallback
+
+_IMG_GEN_DIALOG_WORK: Callable[[], None] | None = None
+
+
+@st.dialog("Generating artwork")
+def _open_image_generation_dialog() -> None:
+    """Run pending image work inside a centered dialog so progress bars appear in the middle."""
+    global _IMG_GEN_DIALOG_WORK
+    work = _IMG_GEN_DIALOG_WORK
+    _IMG_GEN_DIALOG_WORK = None
+    if work is None:
+        return
+    with st.status("Generation in progress", expanded=True) as status:
+        status.update(label="Starting…", state="running")
+        try:
+            work()
+            status.update(label="Complete", state="complete")
+        except Exception as exc:
+            status.update(label="Failed", state="error")
+            st.error(str(exc))
+            return
+    # Rerun so the dialog closes and the main canvas shows fresh results (work may not call rerun).
+    st.rerun()
+
+
+def schedule_image_generation_dialog(work: Callable[[], None]) -> None:
+    global _IMG_GEN_DIALOG_WORK
+    _IMG_GEN_DIALOG_WORK = work
+    _open_image_generation_dialog()
+
+
 OPENAI_IMAGE_MODEL = "gpt-image-1.5"
 AUDIO_TRANSCRIPTION_MODEL = "gpt-4o-mini-transcribe"
 VIDEO_PROMPT_BUILDER_MODEL = "gpt-4o-mini"
@@ -156,8 +804,8 @@ SLOGAN_WARP_OPTIONS = ["None", "Arch up", "Arch down", "Wave", "Flag", "Pinch"]
 BACK_SLOGAN_DEFAULT_SCALE_PCT = 118
 BACK_SLOGAN_DEFAULT_OFFSET_X_PCT = 0
 BACK_SLOGAN_DEFAULT_OFFSET_Y_PCT = -6
-GENERATION_MODE_OPTIONS = ["New", "Create Variations", "Edit Existing"]
-MEDIA_MODE_OPTIONS = ["Image", "Video"]
+GENERATION_MODE_OPTIONS = ["New", "Create Variations", "Edit Existing", "From Library", "Redesign"]
+MEDIA_MODE_OPTIONS = ["Image", "Video", "Audio"]
 WORKSPACE_OPTIONS = ["Front artwork", "Postcard back", "PNG converter"]
 RECENT_IMAGE_SELECTION_KEY = "recent_image_selection"
 RECENT_IMAGE_WIDGET_KEY = "recent_image_selection_widget"
@@ -165,7 +813,9 @@ REFERENCE_UPLOADER_KEY = "new_design_reference_assets"
 COMPARISON_SELECTION_KEY = "comparison_selection"
 POSTCARD_BACK_WORKSPACE = "Postcard back"
 FRONT_ARTWORK_WORKSPACE = "Front artwork"
+QR_INTEGRATION_WORKSPACE = "QR integration"
 PNG_CONVERTER_WORKSPACE = "PNG converter"
+AR_WORKSPACE = "AR"
 REFERENCE_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 REFERENCE_VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm"}
 REFERENCE_TEXT_EXTENSIONS = {".txt", ".md", ".json", ".csv"}
@@ -195,378 +845,2169 @@ MAX_REFERENCE_TEXT_CHARS = 1800
 MAX_COMPARISON_SELECTIONS = 4
 OPENAI_OPERATION_STATUS_CALLBACK: Callable[[str], None] | None = None
 
-load_dotenv()
+# Prefer the project's .env values over any stale inherited shell variables so the
+# running app always uses the key the user most recently saved locally.
+load_dotenv(override=True)
 
 
 def inject_app_styles() -> None:
+    wide_image_left_rail = (
+        st.session_state.get("media_mode") == "Image"
+        and st.session_state.get("workspace_page", FRONT_ARTWORK_WORKSPACE)
+        != POSTCARD_BACK_WORKSPACE
+    )
+    wide_left_rail_css = ""
+    if wide_image_left_rail:
+        wide_left_rail_css = """
+        /* Spacious left toolbar — Image workspaces except Postcard back */
+        section.main [data-testid="column"]:nth-child(1) div[data-testid="stVerticalBlockBorderWrapper"] {
+            padding: 0.82rem 1.05rem !important;
+        }
+        """
+
+    postcard_preview_css = ""
+    if (
+        st.session_state.get("media_mode") == "Image"
+        and st.session_state.get("workspace_page") == POSTCARD_BACK_WORKSPACE
+    ):
+        postcard_preview_css = """
+        /* Postcard back — middle column: nested 50/50 previews must shrink (no horizontal scroll) */
+        section.main [data-testid="column"]:nth-child(2) [data-testid="column"] {
+            min-width: 0 !important;
+        }
+        section.main [data-testid="column"]:nth-child(2) [data-testid="column"] [data-testid="stImage"] img {
+            width: 100% !important;
+            max-width: 100% !important;
+            height: auto !important;
+            object-fit: contain !important;
+        }
+        section.main [data-testid="column"]:nth-child(2) [data-testid="stImage"] img {
+            width: 100% !important;
+            max-width: 100% !important;
+            height: auto !important;
+            object-fit: contain !important;
+        }
+        section.main [data-testid="column"]:nth-child(2) [data-testid="column"] iframe {
+            max-width: 100% !important;
+        }
+        """
+
     st.markdown(
         """
         <style>
+        @import url('https://fonts.googleapis.com/css2?family=Unbounded:wght@300..800&family=DM+Sans:wght@400..700&family=JetBrains+Mono:wght@500&display=swap');
+
+        /* ═══ 00 · tokens ══════════════════════════════════════════════ */
         :root {
             color-scheme: dark;
-            --pt-bg-0: #04070d;
-            --pt-bg-1: #08111b;
-            --pt-bg-2: #0d1723;
-            --pt-bg-3: #111d2d;
-            --pt-panel: rgba(9, 16, 27, 0.86);
-            --pt-panel-strong: rgba(11, 19, 32, 0.96);
-            --pt-border: rgba(106, 226, 255, 0.14);
-            --pt-border-strong: rgba(106, 226, 255, 0.28);
-            --pt-text-0: #f3f8ff;
-            --pt-text-1: #d8e4f2;
-            --pt-text-2: #97adc1;
-            --pt-accent: #70e6ff;
-            --pt-accent-2: #1ed7c2;
-            --pt-warm: #ffb454;
+
+            /* ── Burnished gold + champagne duo ────────────────── */
+            /* --hot  = burnished gold  (#c9a347 · rgb 201,163,71) */
+            /* --cool = pale champagne  (#e8d4a8 · rgb 232,212,168) */
+            --hot:        #c9a347;
+            --cool:       #e8d4a8;
+            --hot-dim:    rgba(201, 163, 71, 0.22);
+            --cool-dim:   rgba(232, 212, 168, 0.22);
+            --hot-glow:   rgba(201, 163, 71, 0.55);
+            --cool-glow:  rgba(232, 212, 168, 0.55);
+            --duo:        linear-gradient(135deg, #e8d4a8 0%, #c9a347 50%, #8a6f2a 100%);
+            --duo-soft:   linear-gradient(135deg, rgba(232,212,168,.18) 0%, rgba(201,163,71,.18) 100%);
+
+            /* ── Surface system — warm charcoal ────────────────── */
+            --base-0:     #0f0d08;
+            --base-1:     #1a1712;
+            --base-2:     #262219;
+            --base-3:     #332d22;
+
+            /* ── Glass ────────────────────────────────────────── */
+            /* Strong-glass formulation: 86% warm-charcoal slab reads
+               crisply over the static warm-charcoal backdrop.  The
+               1px dark contour ring in --glass-shadow makes every
+               panel snap forward regardless of the hue behind it.    */
+            --glass-tint:    rgba(16, 13, 9, 0.86);
+            --glass-border:  rgba(245, 239, 228, 0.16);
+            --glass-edge:    linear-gradient(135deg,
+                               rgba(232,212,168,0.28) 0%,
+                               rgba(245,239,228,0.06) 40%,
+                               rgba(201,163,71,0.28) 100%);
+            --glass-shadow:  0 28px 80px -12px rgba(0, 0, 0, 0.85),
+                             0 0 0 1px rgba(0, 0, 0, 0.35),
+                             0 2px 0 inset rgba(245, 239, 228, 0.08);
+
+            /* ── Text ─ limewash hierarchy ─────────────────────── */
+            --text-0:     #f5efe4;
+            --text-1:     #c9c1b3;
+            --text-2:     #7a7265;
+
+            /* ── Status ───────────────────────────────────────── */
+            --danger:     #d95562;
+            --warn:       #d4a952;
+            --success:    #8fa896;
+
+            /* ── Motion ───────────────────────────────────────── */
+            --e-spring:    cubic-bezier(0.25, 1.5, 0.35, 1);
+            --e-smooth:    cubic-bezier(0.22, 1, 0.36, 1);
+            --e-snap:      cubic-bezier(0.7, 0, 0.2, 1);
+            --d-fast:      160ms;
+            --d-med:       320ms;
+            --d-slow:      560ms;
+            --d-cinematic: 1200ms;
+
+            /* ── Spacing / radius ─────────────────────────────── */
+            --s-1: 4px;  --s-2: 8px;  --s-3: 12px;  --s-4: 16px;
+            --s-5: 24px; --s-6: 32px; --s-7: 48px;  --s-8: 64px;
+            --r-sm: 8px;  --r-md: 12px;  --r-lg: 16px;  --r-xl: 24px;  --r-pill: 999px;
+
+            /* ── Blur tiers ───────────────────────────────────── */
+            --blur-1:  blur(12px) saturate(1.6);
+            --blur-2:  blur(24px) saturate(1.9);
+            --blur-3:  blur(48px) saturate(2.1);
+
+            /* ── Typography ───────────────────────────────────── */
+            --font-display: 'Unbounded', system-ui, sans-serif;
+            --font-sans:    'DM Sans', system-ui, sans-serif;
+            --font-mono:    'JetBrains Mono', ui-monospace, monospace;
+
+            /* ── Legacy pt-* aliases (cascade safety) ─────────── */
+            --pt-bg-0: var(--base-0); --pt-bg-1: var(--base-1);
+            --pt-bg-2: var(--base-2); --pt-bg-3: var(--base-3);
+            --pt-panel: var(--glass-tint); --pt-panel-strong: var(--base-2);
+            --pt-glass: var(--glass-tint); --pt-glass-strong: var(--base-2);
+            --pt-text-0: var(--text-0); --pt-text-1: var(--text-1);
+            --pt-text-2: var(--text-2); --pt-text-3: var(--text-2);
+            --pt-border: var(--glass-border); --pt-border-strong: rgba(245,239,228,0.12);
+            --pt-border-glow: var(--hot-glow);
+            --pt-accent: var(--hot); --pt-accent-2: var(--cool);
+            --pt-accent-glass: var(--hot-dim);
+            --pt-pink-glass: var(--hot-dim);
+            --pt-gold: var(--hot); --pt-gold-light: var(--cool);
+            --pt-rose: var(--danger); --pt-lilac: #b8935a;
+            --pt-blur: var(--blur-1); --pt-blur-strong: var(--blur-2);
+            --pt-spring: var(--e-spring); --pt-ease: var(--e-smooth);
+            --pt-focus-ring: 0 0 0 3px var(--cool-dim);
+            --pt-font-sans: var(--font-sans);
+            --pt-font-display: var(--font-display);
+            --pt-font-mono: var(--font-mono);
+            --pt-r-sm: var(--r-sm); --pt-r-md: var(--r-md);
+            --pt-r-lg: var(--r-lg); --pt-r-xl: var(--r-xl);
+            --pt-r-2xl: var(--r-xl);
+
+            /* extra compat */
+            --accent: var(--hot);
+            --accent-lit: var(--cool);
+            --accent-dim: var(--hot-dim);
+            --accent-glow: var(--hot-glow);
+            --bg-0: var(--base-0); --bg-1: var(--base-1);
+            --bg-2: var(--base-2); --bg-3: var(--base-3);
+            --bg-4: #3d3426;
+            --line-1: var(--glass-border); --line-2: rgba(245,239,228,0.12);
+            --line-3: rgba(245,239,228,0.18);
         }
+
+        /* ═══ 01 · reset + typography ══════════════════════════════════ */
+
+        @keyframes pt-morph-in {
+            0%   { opacity: 0; transform: translateY(14px) scale(0.985); filter: blur(6px); }
+            60%  { opacity: 1; transform: translateY(-2px) scale(1.003); filter: blur(0); }
+            100% { opacity: 1; transform: translateY(0) scale(1); filter: blur(0); }
+        }
+        @keyframes pt-fade-in { from { opacity: 0; } to { opacity: 1; } }
+        @keyframes pt-slide-up {
+            from { opacity: 0; transform: translateY(20px); }
+            to   { opacity: 1; transform: translateY(0); }
+        }
+        @keyframes pt-glow-pulse {
+            0%, 100% { opacity: 0.5; }
+            50%      { opacity: 1; }
+        }
+        @keyframes pt-shimmer {
+            0%   { background-position: -200% center; }
+            100% { background-position: 200% center; }
+        }
+        @keyframes pt-spin-slow  { to { transform: rotate(360deg); } }
+        @keyframes pt-spin-rev   { to { transform: rotate(-360deg); } }
+        @keyframes pt-breathe {
+            0%, 100% { transform: scale(1); opacity: 0.6; }
+            50%      { transform: scale(1.06); opacity: 1; }
+        }
+        @keyframes pt-progress-shimmer {
+            0%   { background-position: -200% 0; }
+            100% { background-position: 200% 0; }
+        }
+        @keyframes pt-scale-in {
+            from { opacity: 0; transform: scale(0.92); }
+            to   { opacity: 1; transform: scale(1); }
+        }
+        @keyframes pt-sweep {
+            0%   { left: -100%; }
+            100% { left: 200%; }
+        }
+        /* (legacy pt-aurora keyframes intentionally removed; the
+           backdrop is now a static warm-charcoal gradient.)         */
+        @keyframes pt-topbar-line {
+            0%   { background-position: -200% 0; }
+            100% { background-position: 200% 0; }
+        }
+        @keyframes pt-boot-shard-in {
+            0%   { opacity: 0; transform: translate(var(--sx,0), var(--sy,0)) rotate(var(--sr,0deg)) scale(0.4); }
+            70%  { opacity: 1; transform: translate(0,0) rotate(0deg) scale(1.04); }
+            100% { opacity: 1; transform: translate(0,0) rotate(0deg) scale(1); }
+        }
+        @keyframes pt-boot-mark-in {
+            0%   { opacity: 0; filter: blur(20px); transform: scale(0.8); }
+            100% { opacity: 1; filter: blur(0); transform: scale(1); }
+        }
+        @keyframes pt-boot-dismiss {
+            0%   { opacity: 1; }
+            100% { opacity: 0; transform: scale(1.08); pointer-events: none; }
+        }
+        @keyframes pt-orb-breathe {
+            0%, 100% { transform: scale(1); }
+            50%      { transform: scale(1.05); }
+        }
+        @keyframes pt-orb-generate {
+            0%, 100% { transform: scale(1); }
+            50%      { transform: scale(1.10); }
+        }
+        @keyframes pt-orb-complete {
+            0%   { transform: scale(1); opacity: 1; }
+            100% { transform: scale(1.3); opacity: 0; }
+        }
+        @keyframes pt-ring1 { to { transform: rotate(360deg); } }
+        @keyframes pt-ring2 { to { transform: rotate(-360deg); } }
+        @keyframes pt-ring3 { to { transform: rotate(360deg); } }
+        @keyframes pt-cmdk-in {
+            from { opacity: 0; transform: scale(0.96) translateY(8px); }
+            to   { opacity: 1; transform: scale(1) translateY(0); }
+        }
+        @keyframes pt-cmdk-out {
+            from { opacity: 1; transform: scale(1); }
+            to   { opacity: 0; transform: scale(0.98); }
+        }
+
+        html, body, .stApp, [data-testid="stAppViewContainer"] {
+            font-family: var(--font-sans);
+            font-size: 14px;
+            font-weight: 400;
+            line-height: 1.5;
+            letter-spacing: 0em;
+            color: var(--text-0);
+            -webkit-font-smoothing: antialiased;
+            -moz-osx-font-smoothing: grayscale;
+            text-rendering: optimizeLegibility;
+        }
+
+        /* Warm-charcoal base — painted on html/body so the whole
+           viewport sits on one calm dark gradient.  All Streamlit
+           container chrome above is forced transparent via a max-
+           specificity selector list so this gradient shows through
+           end-to-end.  `!important` everywhere defeats Streamlit
+           1.50's theme engine which also uses !important on its own
+           backgroundColor rules.                                     */
+        html, body {
+            background: linear-gradient(175deg, #0f0d08 0%, #1a1712 60%, #0a0805 100%) fixed !important;
+            background-color: #0f0d08 !important;
+        }
+        html body .stApp,
+        html body [data-testid="stApp"],
+        html body [data-testid="stAppViewContainer"],
+        html body [data-testid="stAppViewContainer"] > .main,
+        html body [data-testid="stMain"],
+        html body [data-testid="stMainBlockContainer"],
+        html body section.main,
+        html body .block-container,
+        html body .main,
+        html body .stAppHeader,
+        html body [data-testid="stHeader"],
+        html body [data-testid="stSidebarContent"],
+        html body [data-testid="stDecoration"] {
+            background: transparent !important;
+            background-color: transparent !important;
+        }
+        /* Streamlit 1.50 ships a top-of-page gradient decoration
+           and a header bar — hide the decoration entirely and keep
+           the header transparent so nothing paints above the scene. */
+        html body [data-testid="stDecoration"] { display: none !important; }
 
         .block-container {
-            padding-top: 1rem;
+            /* 56px topbar + 44px product-type bar + 4px hairline breath.
+               The old 20px buffer below the bars read as ~inch of dead
+               space above the left rail and right library — tightened
+               here so panels sit flush under the product-type bar.    */
+            padding-top: calc(56px + 44px + 4px);
             padding-bottom: 2rem;
-            max-width: 1580px;
+            max-width: min(1760px, 100vw);
+            padding-left: 0.35rem;
+            padding-right: 0.35rem;
+            animation: pt-morph-in 560ms var(--e-smooth);
         }
 
-        [data-testid="stHeader"] {
-            background: transparent;
+        section.main [data-testid="column"] {
+            min-width: 0;
+            animation: pt-slide-up 500ms var(--e-smooth) both;
         }
+        section.main [data-testid="column"]:nth-child(1) { animation-delay: 60ms; }
+        section.main [data-testid="column"]:nth-child(2) { animation-delay: 140ms; }
+        section.main [data-testid="column"]:nth-child(3) { animation-delay: 220ms; }
+        section.main [data-testid="column"]:nth-child(4) { animation-delay: 300ms; }
 
-        [data-testid="stToolbar"] {
-            right: 1rem;
-        }
+        [data-testid="stHeader"] { display: none !important; }
+        [data-testid="stToolbar"] { display: none !important; }
+
+        /* ═══ 02 · living background ═══════════════════════════════════ */
 
         [data-testid="stAppViewContainer"] {
-            background:
-                radial-gradient(circle at top left, rgba(30, 215, 194, 0.18), transparent 22%),
-                radial-gradient(circle at top right, rgba(112, 230, 255, 0.16), transparent 24%),
-                radial-gradient(circle at 50% 120%, rgba(255, 180, 84, 0.12), transparent 26%),
-                linear-gradient(180deg, #060b13 0%, #050912 38%, #04070d 100%);
-            color: var(--pt-text-0);
-        }
-
-        [data-testid="stAppViewContainer"] * {
-            color: inherit;
-        }
-
-        .pt-hero {
-            padding: 1.1rem 1.2rem;
-            border-radius: 26px;
-            border: 1px solid rgba(112, 230, 255, 0.14);
-            background:
-                linear-gradient(135deg, rgba(10, 21, 36, 0.98) 0%, rgba(11, 31, 46, 0.96) 48%, rgba(17, 43, 53, 0.94) 100%);
-            color: var(--pt-text-0);
-            box-shadow:
-                0 16px 38px rgba(0, 0, 0, 0.34),
-                inset 0 1px 0 rgba(255, 255, 255, 0.04);
-            margin-bottom: 0.7rem;
+            background: transparent !important;
+            color: var(--text-0);
             position: relative;
-            overflow: hidden;
         }
 
-        .pt-hero::after {
+        [data-testid="stAppViewContainer"] * { color: inherit; }
+
+        /* Background is the warm-charcoal gradient on html/body (above).
+           The previous Unicorn Studio WebGL scene was removed because
+           its gold wash made some text hard to read; the brand gold is
+           preserved on the wordmark, topbars, and accents below.      */
+
+        .pt-grain {
+            position: fixed !important; inset: 0; z-index: 0; pointer-events: none;
+            display: block !important;
+            background: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.04'/%3E%3C/svg%3E");
+            background-size: 256px 256px;
+            opacity: 0.5;
+        }
+
+        [data-testid="stAppViewContainer"] > .main,
+        .block-container {
+            position: relative;
+            z-index: 2;
+        }
+
+        /* ═══ 03 · glass system ════════════════════════════════════════ */
+
+        /* ── Topbar — 56px frosted obsidian ─────────────────────────── */
+        .pt-topbar {
+            position: fixed; top: 0; left: 0; right: 0;
+            height: 56px; z-index: 1000;
+            display: flex; align-items: center; justify-content: space-between;
+            padding: 0 28px;
+            background: rgba(15, 13, 8,0.75);
+            backdrop-filter: var(--blur-2);
+            -webkit-backdrop-filter: var(--blur-2);
+            border-bottom: 1px solid var(--glass-border);
+            box-shadow: 0 1px 0 rgba(255,255,255,0.03), 0 8px 32px rgba(0,0,0,0.50);
+            animation: pt-fade-in 400ms var(--e-smooth);
+        }
+        .pt-topbar::after {
             content: "";
-            position: absolute;
-            inset: auto -8% -45% auto;
-            width: 280px;
-            height: 280px;
-            background: radial-gradient(circle, rgba(112, 230, 255, 0.20), transparent 64%);
+            position: absolute; bottom: -1px; left: 0; right: 0; height: 1px;
+            background: linear-gradient(90deg,
+                transparent 0%, var(--hot) 25%, var(--cool) 50%, var(--hot) 75%, transparent 100%);
+            background-size: 200% 100%;
+            animation: pt-topbar-line 6s ease-in-out infinite;
+            opacity: 0.6;
+        }
+        .pt-topbar-left   { display: flex; align-items: center; gap: 4px; }
+        .pt-topbar-center  { position: absolute; left: 50%; transform: translateX(-50%);
+                             display: flex; align-items: center; gap: 2px; }
+        .pt-topbar-right   { display: flex; align-items: center; gap: 16px; }
+
+        /* ── Footer — mirrors the top bar shape at the bottom of the page ── */
+        .pt-footer {
+            margin-top: 56px;
+            padding: 14px 28px;
+            display: flex; align-items: center; justify-content: space-between;
+            gap: 16px;
+            background: rgba(15, 13, 8, 0.72);
+            backdrop-filter: var(--blur-2);
+            -webkit-backdrop-filter: var(--blur-2);
+            border-top: 1px solid var(--glass-border);
+            box-shadow: 0 -1px 0 rgba(255,255,255,0.03), 0 -8px 32px rgba(0,0,0,0.40);
+            border-radius: var(--r-md);
+            animation: pt-fade-in 400ms var(--e-smooth);
+        }
+        .pt-footer-left  { display: flex; align-items: center; gap: 10px; }
+        .pt-footer-center { flex: 1; }
+        .pt-footer-right { display: flex; align-items: center; gap: 16px; }
+        .pt-footer-mark  { display: inline-flex; align-items: center; opacity: 0.85; }
+        .pt-footer-tag   {
+            font-family: var(--font-sans);
+            font-size: 11px; font-weight: 500;
+            letter-spacing: 0.08em; text-transform: uppercase;
+            color: var(--text-3);
+        }
+
+        /* ── Wordmark (legacy text fallback; Vizualize now uses SVG lockup) ── */
+        .pt-wordmark {
+            font-family: var(--font-display);
+            font-size: 14px; font-weight: 600; font-style: normal;
+            letter-spacing: -0.02em;
+            background: linear-gradient(135deg, var(--hot) 0%, #f5efe4 40%, var(--cool) 100%);
+            background-size: 200% auto;
+            -webkit-background-clip: text !important;
+            -webkit-text-fill-color: transparent !important;
+            background-clip: text;
+            animation: pt-shimmer 8s ease-in-out infinite;
+            user-select: none;
+        }
+
+        /* ── Vizualize brand lockup (icon + wordmark SVG) ──────────── */
+        .vz-lockup {
+            display: inline-flex; align-items: center; gap: 8px;
+            line-height: 1; user-select: none; white-space: nowrap;
+        }
+        .vz-lockup .vz-mark {
+            display: block; flex-shrink: 0;
+            filter: drop-shadow(0 0 8px rgba(201, 163, 71,0.18))
+                    drop-shadow(0 0 14px rgba(232, 212, 168,0.10));
+            transition: filter var(--d-med) var(--e-smooth);
+        }
+        .vz-lockup:hover .vz-mark {
+            filter: drop-shadow(0 0 12px rgba(201, 163, 71,0.28))
+                    drop-shadow(0 0 20px rgba(232, 212, 168,0.18));
+        }
+        .vz-lockup .vz-wordmark { display: block; }
+        a.vz-lockup, a.vz-lockup:visited, a.vz-lockup:hover {
+            text-decoration: none !important; color: inherit !important;
+        }
+
+        /* ── Brand Lab page styles ─────────────────────────────────── */
+        .vz-lab-wrap {
+            max-width: 1200px; margin: 0 auto; padding: 24px 8px 80px;
+        }
+        .vz-lab-hero {
+            padding: 56px 32px; border-radius: var(--r-xl);
+            background: var(--glass-tint);
+            border: 1px solid var(--glass-border);
+            backdrop-filter: var(--blur-2); -webkit-backdrop-filter: var(--blur-2);
+            position: relative; overflow: hidden;
+            display: flex; align-items: center; justify-content: center;
+        }
+        .vz-lab-hero::before {
+            content: ""; position: absolute; inset: 0;
+            background: radial-gradient(ellipse at 30% 30%,
+                rgba(201, 163, 71,0.12), transparent 60%),
+                radial-gradient(ellipse at 70% 70%,
+                rgba(232, 212, 168,0.10), transparent 60%);
             pointer-events: none;
         }
-
-        .pt-hero-title {
-            font-size: 1.55rem;
-            font-weight: 700;
-            letter-spacing: -0.03em;
-            margin-bottom: 0.2rem;
-            color: var(--pt-text-0);
+        .vz-lab-hero .vz-signature { width: min(640px, 92%); height: auto; position: relative; z-index: 1; }
+        .vz-lab-section {
+            margin-top: 40px;
         }
-
-        .pt-hero-body {
-            max-width: 720px;
-            font-size: 0.93rem;
-            line-height: 1.45;
-            color: var(--pt-text-2);
+        .vz-lab-section-title {
+            font-family: var(--font-display); font-size: 18px; font-weight: 600;
+            color: var(--text-0); letter-spacing: -0.02em; margin-bottom: 4px;
         }
-
-        .pt-section-heading {
-            margin-bottom: 0.7rem;
+        .vz-lab-section-body {
+            font-family: var(--font-sans); font-size: 13px; color: var(--text-2);
+            margin-bottom: 18px; line-height: 1.55;
         }
-
-        .pt-stat-card,
-        .pt-stat-card-link {
-            display: block;
-            padding: 0.8rem 0.9rem;
-            border-radius: 16px;
-            border: 1px solid var(--pt-border);
-            background: linear-gradient(180deg, rgba(12, 22, 34, 0.95), rgba(8, 15, 25, 0.96));
-            box-shadow: 0 12px 24px rgba(0, 0, 0, 0.22);
-            min-height: 84px;
+        .vz-lab-grid {
+            display: grid; gap: 16px;
+            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
         }
-
-        .pt-stat-card-link {
+        .vz-lab-card {
+            padding: 22px 20px; border-radius: var(--r-lg);
+            background: var(--glass-tint);
+            border: 1px solid var(--glass-border);
+            display: flex; flex-direction: column; align-items: center; gap: 14px;
+            transition: transform var(--d-med) var(--e-smooth),
+                        border-color var(--d-med) ease;
+            text-decoration: none !important; color: inherit !important;
+        }
+        .vz-lab-card:hover {
+            transform: translateY(-2px);
+            border-color: rgba(201, 163, 71,0.35);
+        }
+        .vz-lab-card.is-selected {
+            border-color: rgba(232, 212, 168,0.55);
+            box-shadow: 0 0 22px rgba(232, 212, 168,0.18);
+        }
+        .vz-lab-card-sizes {
+            display: flex; align-items: flex-end; justify-content: center;
+            gap: 14px; min-height: 72px;
+        }
+        .vz-lab-card-label {
+            font-family: var(--font-sans); font-size: 12px; color: var(--text-2);
+            letter-spacing: 0.02em; text-transform: uppercase;
+        }
+        .vz-lab-wordmark-panel {
+            padding: 34px; border-radius: var(--r-lg);
+            display: flex; align-items: center; justify-content: center;
+            min-height: 120px;
+        }
+        .vz-lab-wordmark-panel.is-light {
+            background: linear-gradient(135deg, #f5efe4, #e8d4a8);
+            border: 1px solid rgba(0,0,0,0.06);
+        }
+        .vz-lab-wordmark-panel.is-dark {
+            background: linear-gradient(135deg, #0f0d08, #1a1712);
+            border: 1px solid var(--glass-border);
+        }
+        .vz-lab-lockup-row {
+            display: flex; flex-direction: column; gap: 10px;
+            padding: 18px 22px; border-radius: var(--r-md);
+            background: var(--glass-tint);
+            border: 1px solid var(--glass-border);
+        }
+        .vz-lab-preview-wrap {
+            display: grid; grid-template-columns: 1fr 1fr; gap: 16px;
+        }
+        .vz-lab-preview-card {
+            padding: 20px; border-radius: var(--r-lg);
+            background: var(--glass-tint);
+            border: 1px solid var(--glass-border);
+        }
+        .vz-lab-preview-card h4 {
+            font-family: var(--font-sans); font-size: 12px; font-weight: 500;
+            letter-spacing: 0.08em; text-transform: uppercase;
+            color: var(--text-2); margin: 0 0 14px 0;
+        }
+        .vz-lab-preview-topbar {
+            height: 56px; padding: 0 20px; border-radius: var(--r-md);
+            background: rgba(15, 13, 8, 0.85);
+            border: 1px solid var(--glass-border);
+            display: flex; align-items: center; justify-content: space-between;
+        }
+        .vz-lab-preview-boot {
+            height: 180px; border-radius: var(--r-md);
+            background: radial-gradient(ellipse at center,
+                rgba(232, 212, 168, 0.12), transparent 60%),
+                linear-gradient(175deg, #0f0d08, #1a1712);
+            display: flex; align-items: center; justify-content: center;
+        }
+        .vz-lab-preview-boot .vz-signature { width: min(380px, 90%); height: auto; }
+        .vz-lab-preview-orb {
+            height: 180px; display: flex; align-items: center; justify-content: center;
+        }
+        .vz-lab-preview-favicon {
+            height: 180px; display: flex; flex-direction: column;
+            align-items: center; justify-content: center; gap: 14px;
+        }
+        .vz-lab-preview-favicon-tab {
+            display: flex; align-items: center; gap: 10px;
+            padding: 8px 14px; border-radius: 10px 10px 0 0;
+            background: rgba(255,255,255,0.06);
+            border: 1px solid var(--glass-border); border-bottom: none;
+            font-family: var(--font-sans); font-size: 12px; color: var(--text-1);
+        }
+        .vz-lab-back-link {
+            display: inline-flex; align-items: center; gap: 6px;
+            margin-bottom: 16px;
+            font-family: var(--font-sans); font-size: 13px; color: var(--text-2);
             text-decoration: none !important;
-            transition: transform 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+            transition: color var(--d-fast) ease;
+        }
+        .vz-lab-back-link:hover { color: var(--text-0); }
+
+        /* ── Brand Lab entry pill (top bar) ────────────────────────── */
+        .pt-brand-pill {
+            display: inline-flex; align-items: center; gap: 6px;
+            font-family: var(--font-sans); font-size: 12px; font-weight: 400;
+            text-decoration: none !important;
+            color: var(--text-2) !important;
+            background: none; border: none; cursor: pointer; white-space: nowrap;
+            transition: color var(--d-fast) ease;
+        }
+        .pt-brand-pill:hover { color: var(--text-1) !important; }
+        .pt-brand-pill::before {
+            content: ""; width: 6px; height: 6px; border-radius: 50%;
+            background: linear-gradient(135deg, var(--hot), var(--cool));
+            box-shadow: 0 0 8px var(--hot-glow);
+            flex-shrink: 0;
         }
 
-        .pt-stat-card-link:hover {
-            transform: translateY(-1px);
-            border-color: var(--pt-border-strong);
-            box-shadow: 0 20px 38px rgba(0, 0, 0, 0.34);
+        /* ── Library entry pill (footer) ───────────────────────────── */
+        .pt-library-pill {
+            display: inline-flex; align-items: center; gap: 6px;
+            font-family: var(--font-sans); font-size: 12px; font-weight: 400;
+            text-decoration: none !important;
+            color: var(--text-2) !important;
+            background: none; border: none; cursor: pointer; white-space: nowrap;
+            transition: color var(--d-fast) ease;
+        }
+        .pt-library-pill:hover { color: var(--text-1) !important; }
+        .pt-library-pill::before {
+            content: ""; width: 6px; height: 6px; border-radius: 50%;
+            background: var(--cool);
+            box-shadow: 0 0 8px var(--cool-glow);
+            flex-shrink: 0;
         }
 
-        .pt-stat-label {
-            color: var(--pt-text-2);
-            font-size: 0.74rem;
+        /* ── Main nav links ────────────────────────────────────────── */
+        .pt-nav-btn {
+            display: inline-flex; align-items: center; justify-content: center;
+            padding: 6px 16px; border-radius: var(--r-sm);
+            font-family: var(--font-sans); font-size: 13px; font-weight: 500;
+            letter-spacing: -0.01em;
+            text-decoration: none !important;
+            color: var(--text-2) !important;
+            background: transparent; border: 1px solid transparent;
+            transition: all var(--d-fast) var(--e-smooth);
+            cursor: pointer; white-space: nowrap; min-width: max-content;
+            position: static; overflow: visible;
+        }
+        .pt-nav-btn::before, .pt-nav-btn::after { display: none; }
+        .pt-nav-btn:hover {
+            color: var(--text-0) !important;
+            background: rgba(201, 163, 71,0.08);
+            border-color: rgba(201, 163, 71,0.15);
+        }
+        .pt-nav-active {
+            color: var(--hot) !important;
+            background: var(--hot-dim);
+            border-color: rgba(201, 163, 71,0.25) !important;
+            font-weight: 600 !important;
+            box-shadow: 0 0 16px rgba(201, 163, 71,0.12) !important;
+            text-shadow: 0 0 10px rgba(201, 163, 71,0.25);
+            animation: none;
+        }
+        .pt-nav-active:hover {
+            color: var(--hot) !important;
+            background: rgba(201, 163, 71,0.14);
+            border-color: rgba(201, 163, 71,0.30) !important;
+        }
+
+        /* ── Workspace selector pills ──────────────────────────────── */
+        .pt-ws-btn {
+            display: inline-flex; align-items: center; justify-content: center;
+            padding: 4px 12px; border-radius: var(--r-sm);
+            font-family: var(--font-sans); font-size: 13px; font-weight: 500;
+            letter-spacing: -0.01em;
+            text-decoration: none !important;
+            color: var(--text-2) !important;
+            background: transparent; border: 1px solid transparent;
+            transition: all var(--d-fast) var(--e-smooth);
+            cursor: pointer; white-space: nowrap; min-width: max-content;
+        }
+        .pt-ws-btn:hover {
+            color: var(--cool) !important;
+            background: var(--cool-dim);
+            border-color: rgba(232, 212, 168,0.15);
+        }
+        .pt-ws-active {
+            color: var(--cool) !important;
+            background: var(--cool-dim) !important;
+            border-color: rgba(232, 212, 168,0.25) !important;
+            font-weight: 600; box-shadow: none !important;
+        }
+        .pt-ws-active:hover {
+            color: var(--cool) !important;
+            background: rgba(232, 212, 168,0.16) !important;
+        }
+        /* AR setup hero pill — larger, prominent, always visible */
+        .pt-ws-btn.pt-ws-ar-hero {
+            padding: 8px 22px;
+            font-size: 15px;
             font-weight: 600;
-            letter-spacing: 0.04em;
-            margin-bottom: 0.35rem;
+            letter-spacing: 0.01em;
+            border-radius: var(--r-md);
+            background: linear-gradient(135deg, rgba(232,212,168,0.14), rgba(232,212,168,0.06));
+            border: 1px solid rgba(232, 212, 168, 0.28);
+            color: var(--cool) !important;
+            box-shadow: 0 1px 0 rgba(255,255,255,0.04) inset, 0 6px 18px -10px rgba(232,212,168,0.35);
+        }
+        .pt-ws-btn.pt-ws-ar-hero:hover {
+            background: linear-gradient(135deg, rgba(232,212,168,0.24), rgba(232,212,168,0.10));
+            border-color: rgba(232, 212, 168, 0.45);
+        }
+        .pt-ws-btn.pt-ws-ar-hero.pt-ws-active {
+            background: linear-gradient(135deg, rgba(232,212,168,0.32), rgba(232,212,168,0.14)) !important;
+            border-color: rgba(232, 212, 168, 0.55) !important;
+            box-shadow: 0 0 0 1px rgba(232,212,168,0.12) inset, 0 8px 22px -10px rgba(232,212,168,0.55) !important;
         }
 
-        .pt-stat-value {
-            color: var(--pt-text-0);
-            font-size: 1.18rem;
-            font-weight: 700;
-            letter-spacing: -0.03em;
-            line-height: 1.12;
-            margin-bottom: 0;
+        /* ── Calm mode text toggle ─────────────────────────────────── */
+        .pt-calm-pill {
+            display: inline-flex; align-items: center; gap: 6px;
+            font-family: var(--font-sans); font-size: 12px; font-weight: 400;
+            text-decoration: none !important;
+            color: var(--text-2) !important;
+            background: none; border: none; cursor: pointer; white-space: nowrap;
+            transition: color var(--d-fast) ease;
+        }
+        .pt-calm-pill:hover { color: var(--text-1) !important; }
+        .pt-calm-pill::before {
+            content: ""; width: 6px; height: 6px; border-radius: 50%;
+            background: var(--text-2); flex-shrink: 0;
+            transition: all var(--d-med) var(--e-spring);
+        }
+        .pt-calm-pill.is-on::before {
+            background: var(--cool);
+            box-shadow: 0 0 10px var(--cool-glow);
+        }
+        .pt-calm-pill.is-on { color: var(--text-1) !important; }
+
+        /* ── Product-type bar (44px at top:56px) ───────────────────── */
+        .pt-product-type-bar {
+            position: fixed; top: 56px; left: 0; right: 0;
+            height: 44px; z-index: 999;
+            display: flex; align-items: center; justify-content: center; gap: 2px;
+            background: rgba(15, 13, 8,0.80);
+            backdrop-filter: var(--blur-1);
+            -webkit-backdrop-filter: var(--blur-1);
+            border-bottom: 1px solid var(--glass-border);
+            animation: pt-fade-in 500ms var(--e-smooth) 80ms both;
+        }
+        .pt-product-type-bar::after {
+            content: "";
+            position: absolute; bottom: -1px; left: 25%; right: 25%; height: 1px;
+            background: linear-gradient(90deg,
+                transparent 0%, rgba(232, 212, 168,0.20) 30%,
+                rgba(201, 163, 71,0.20) 70%, transparent 100%);
+            background-size: 200% 100%;
+            animation: pt-topbar-line 10s ease-in-out infinite;
+            opacity: 0.5;
+        }
+        .pt-pt-btn {
+            display: inline-flex; align-items: center; justify-content: center;
+            padding: 4px 14px; border-radius: var(--r-sm);
+            font-family: var(--font-sans); font-size: 13px; font-weight: 500;
+            letter-spacing: -0.01em;
+            text-decoration: none !important;
+            color: var(--text-2) !important;
+            background: transparent; border: 1px solid transparent;
+            transition: all var(--d-fast) var(--e-smooth);
+            cursor: pointer; white-space: nowrap; min-width: max-content;
+        }
+        .pt-pt-btn:hover {
+            color: var(--text-0) !important;
+            background: rgba(255,255,255,0.05);
+            border-color: rgba(255,255,255,0.08);
+        }
+        .pt-pt-active {
+            color: var(--hot) !important;
+            background: var(--hot-dim) !important;
+            border-color: rgba(201, 163, 71,0.22) !important;
+            font-weight: 600; box-shadow: none !important;
+        }
+        .pt-pt-active:hover {
+            color: var(--hot) !important;
+            background: rgba(201, 163, 71,0.14) !important;
         }
 
+        /* ═══ 04 · hero + headings ═════════════════════════════════════ */
+
+        .pt-hero {
+            padding: 28px 32px; border-radius: var(--r-lg);
+            background: var(--glass-tint);
+            backdrop-filter: var(--blur-2);
+            -webkit-backdrop-filter: var(--blur-2);
+            border: 1px solid var(--glass-border);
+            box-shadow: var(--glass-shadow);
+            color: var(--text-0);
+            margin-bottom: 14px; position: relative; overflow: hidden;
+            animation: pt-slide-up 600ms var(--e-smooth) 150ms both;
+        }
+        .pt-hero::before {
+            content: ""; position: absolute; inset: 0;
+            border-radius: inherit; padding: 1px;
+            background: var(--glass-edge);
+            -webkit-mask: linear-gradient(#000,#000) content-box, linear-gradient(#000,#000);
+            -webkit-mask-composite: xor; mask-composite: exclude;
+            pointer-events: none;
+        }
+        .pt-hero::after {
+            content: ""; position: absolute; top: 0; left: 0; right: 0; height: 55%;
+            background: linear-gradient(180deg, rgba(255,255,255,0.03) 0%, transparent 100%);
+            pointer-events: none;
+        }
+        .pt-hero-title {
+            font-family: var(--font-display); font-size: 24px; font-weight: 600;
+            letter-spacing: -0.02em; line-height: 1.15; margin-bottom: 6px;
+            color: var(--text-0); position: relative; z-index: 1;
+        }
+        .pt-hero-body {
+            max-width: 720px; font-family: var(--font-sans);
+            font-size: 14px; line-height: 1.5; color: var(--text-1);
+            position: relative; z-index: 1;
+        }
+
+        /* ── Section headings ──────────────────────────────────────── */
+        .pt-section-heading {
+            margin-bottom: 10px; padding-left: 0;
+            border-left: none; border-image: none;
+            animation: pt-slide-up 500ms var(--e-smooth) both;
+        }
         .pt-section-kicker {
-            display: none;
+            display: inline-block; font-family: var(--font-sans);
+            font-size: 11px; font-weight: 600; letter-spacing: 0.08em;
+            text-transform: uppercase; color: var(--hot);
+            margin-bottom: 4px; position: static;
         }
-
+        .pt-section-kicker:empty { display: none; }
+        .pt-section-kicker::after { display: none; }
         .pt-section-title {
-            color: var(--pt-text-0);
-            font-size: 1rem;
-            font-weight: 700;
-            letter-spacing: -0.02em;
-            margin-bottom: 0;
+            display: block; font-family: var(--font-display);
+            color: var(--text-0); font-size: 20px; font-weight: 500;
+            letter-spacing: -0.015em; line-height: 1.2; margin-bottom: 3px;
+        }
+        .pt-section-body {
+            display: block; font-family: var(--font-sans);
+            font-size: 14px; font-weight: 400; line-height: 1.5;
+            color: var(--text-1); max-width: 68ch;
+        }
+        .pt-section-body:empty { display: none; }
+
+        /* ═══ 05 · stat / info cards ═══════════════════════════════════ */
+
+        .pt-stat-card, .pt-stat-card-link {
+            display: block; padding: 16px 20px; border-radius: var(--r-lg);
+            background: var(--glass-tint);
+            border: 1px solid var(--glass-border);
+            box-shadow: var(--glass-shadow); min-height: auto;
+            position: relative; overflow: hidden;
+            animation: pt-slide-up 500ms var(--e-smooth) both;
+            transition: all var(--d-med) var(--e-smooth);
+        }
+        .pt-stat-card::before, .pt-stat-card-link::before {
+            content: ""; position: absolute; inset: 0;
+            border-radius: inherit; padding: 1px;
+            background: var(--glass-edge);
+            -webkit-mask: linear-gradient(#000,#000) content-box, linear-gradient(#000,#000);
+            -webkit-mask-composite: xor; mask-composite: exclude;
+            pointer-events: none;
+        }
+        .pt-stat-card-link { text-decoration: none !important; }
+        .pt-stat-card-link:hover {
+            border-color: rgba(201, 163, 71,0.25);
+            box-shadow: 0 12px 40px rgba(0,0,0,0.50), 0 0 30px rgba(201, 163, 71,0.12);
+            transform: translateY(-3px);
+        }
+        .pt-stat-label {
+            font-family: var(--font-sans); color: var(--text-2);
+            font-size: 11px; font-weight: 600; letter-spacing: 0.06em;
+            text-transform: uppercase; margin-bottom: 6px;
+        }
+        .pt-stat-value {
+            font-family: var(--font-display); color: var(--text-0);
+            font-size: 22px; font-weight: 600; letter-spacing: -0.02em;
+            line-height: 1.15;
         }
 
-        .pt-section-body {
-            display: none;
-        }
+        /* ═══ 06 · bordered containers (panels) — glass ════════════════ */
 
         div[data-testid="stVerticalBlockBorderWrapper"] {
-            border-radius: 18px;
-            border: 1px solid rgba(112, 230, 255, 0.10);
-            background:
-                linear-gradient(180deg, rgba(13, 23, 35, 0.90) 0%, rgba(7, 13, 22, 0.96) 100%);
-            box-shadow:
-                0 10px 26px rgba(0, 0, 0, 0.22),
-                inset 0 1px 0 rgba(255, 255, 255, 0.03);
+            border-radius: var(--r-lg);
+            background: var(--glass-tint);
+            /* blur-3 (48px) over a live WebGL scene was the single
+               biggest GPU tax on this page. With --glass-tint at 86%
+               opacity we don't need a giant kernel — 24px is plenty
+               and halves compositor cost per frame.                 */
+            backdrop-filter: var(--blur-2);
+            -webkit-backdrop-filter: var(--blur-2);
+            border: 1px solid var(--glass-border);
+            box-shadow: var(--glass-shadow);
+            position: relative; overflow: hidden;
+            transition: all var(--d-med) var(--e-smooth);
+            animation: pt-slide-up 600ms var(--e-smooth) both;
+        }
+        div[data-testid="stVerticalBlockBorderWrapper"]::before {
+            content: ""; position: absolute; inset: 0;
+            border-radius: inherit; padding: 1px;
+            background: var(--glass-edge);
+            -webkit-mask: linear-gradient(#000,#000) content-box, linear-gradient(#000,#000);
+            -webkit-mask-composite: xor; mask-composite: exclude;
+            pointer-events: none; z-index: 1;
+        }
+        div[data-testid="stVerticalBlockBorderWrapper"]::after {
+            content: ""; position: absolute; top: 0; left: 0; right: 0; height: 50%;
+            background: linear-gradient(180deg, rgba(255,255,255,0.025) 0%, transparent 100%);
+            pointer-events: none;
+        }
+        div[data-testid="stVerticalBlockBorderWrapper"]:hover {
+            border-color: rgba(201, 163, 71,0.18);
+            box-shadow: 0 12px 40px rgba(0,0,0,0.45), 0 0 24px rgba(201, 163, 71,0.06);
+            transform: translateY(-1px);
         }
 
+        /* ── Metrics ───────────────────────────────────────────────── */
         div[data-testid="stMetric"] {
-            background: linear-gradient(180deg, rgba(12, 22, 34, 0.95), rgba(8, 15, 25, 0.96));
-            border: 1px solid var(--pt-border);
-            border-radius: 18px;
-            padding: 0.85rem 0.95rem;
+            background: var(--glass-tint); border: 1px solid var(--glass-border);
+            border-radius: var(--r-md); padding: 14px 18px;
+            box-shadow: 0 4px 16px rgba(0,0,0,0.30);
+            transition: all var(--d-med) ease;
         }
-
+        div[data-testid="stMetric"]:hover {
+            border-color: rgba(232, 212, 168,0.18);
+            box-shadow: 0 6px 24px rgba(0,0,0,0.35), 0 0 14px rgba(232, 212, 168,0.06);
+            transform: translateY(-1px);
+        }
         div[data-testid="stMetricValue"] {
-            color: var(--pt-text-0);
+            font-family: var(--font-display); color: var(--text-0);
+            font-weight: 600; letter-spacing: -0.02em;
+        }
+        div[data-testid="stMetricLabel"] {
+            font-family: var(--font-sans); color: var(--text-2);
+            font-size: 11px; font-weight: 600; letter-spacing: 0.06em;
+            text-transform: uppercase;
         }
 
-        div[data-testid="stMetricLabel"] {
-            color: var(--pt-text-2);
-        }
+        /* ═══ 07 · buttons ═════════════════════════════════════════════ */
 
         div.stButton > button {
-            border-radius: 999px;
-            font-weight: 600;
-            padding-top: 0.62rem;
-            padding-bottom: 0.62rem;
-            border: 1px solid rgba(112, 230, 255, 0.18);
-            background: linear-gradient(135deg, rgba(12, 23, 37, 0.96), rgba(13, 35, 49, 0.94));
-            color: var(--pt-text-0);
-            box-shadow: 0 8px 18px rgba(0, 0, 0, 0.18);
+            border-radius: var(--r-md); font-family: var(--font-sans);
+            font-weight: 500; font-size: 13px; letter-spacing: -0.01em;
+            padding: 6px 16px; height: 34px;
+            border: 1px solid rgba(255,255,255,0.10);
+            background: var(--base-2); color: var(--text-0);
+            box-shadow: 0 2px 8px rgba(0,0,0,0.25), 0 0 0 1px rgba(255,255,255,0.03) inset;
+            transition: all var(--d-fast) var(--e-smooth);
+            position: relative; overflow: hidden;
+            white-space: nowrap; min-width: max-content;
         }
-
+        div.stButton > button::before {
+            content: ""; position: absolute; top: 0; left: -100%;
+            width: 60%; height: 100%;
+            background: linear-gradient(90deg, transparent, rgba(201, 163, 71,0.10), rgba(232, 212, 168,0.10), transparent);
+            transform: skewX(-20deg); pointer-events: none;
+        }
+        div.stButton > button:hover::before {
+            animation: pt-sweep 0.55s ease-out forwards;
+        }
+        div.stButton > button::after { display: none; }
         div.stButton > button:hover {
-            border-color: var(--pt-border-strong);
-            color: #ffffff;
-            box-shadow: 0 16px 34px rgba(4, 10, 18, 0.44);
+            background: var(--base-3); border-color: rgba(201, 163, 71,0.22);
+            transform: translateY(-1px);
+            box-shadow: 0 6px 20px rgba(0,0,0,0.35), 0 0 12px rgba(201, 163, 71,0.06);
+        }
+        div.stButton > button:focus-visible {
+            outline: none; box-shadow: var(--pt-focus-ring);
+        }
+        div.stButton > button:active {
+            background: #332d22;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.30) inset;
+            transform: translateY(0); transition: all 80ms ease;
         }
 
+        /* Primary — polished gold gradient with espresso text (gold bar) */
         div.stButton > button[kind="primary"] {
-            background: linear-gradient(135deg, rgba(255, 127, 63, 0.98), rgba(255, 184, 76, 0.95));
-            border-color: rgba(255, 204, 112, 0.48);
-            color: #08111b;
-            box-shadow: 0 18px 36px rgba(255, 135, 64, 0.28);
+            background: linear-gradient(135deg, #e8d4a8 0%, #c9a347 35%, #8a6f2a 70%, #c9a347 100%);
+            background-size: 200% auto;
+            border: 1px solid rgba(232, 212, 168, 0.55);
+            color: #2a2620; font-weight: 600;
+            text-shadow: 0 1px 0 rgba(255, 240, 200, 0.35);
+            box-shadow: 0 4px 16px rgba(201, 163, 71, 0.45),
+                        0 1px 2px rgba(0, 0, 0, 0.25),
+                        0 0 0 1px rgba(255, 240, 200, 0.28) inset;
         }
+        div.stButton > button[kind="primary"]::before {
+            background: linear-gradient(90deg, transparent, rgba(255, 240, 200, 0.28), rgba(255, 248, 220, 0.40), transparent);
+        }
+        div.stButton > button[kind="primary"]::after { display: none; }
+        div.stButton > button[kind="primary"]:hover {
+            background-position: 100% 0;
+            border-color: rgba(232, 212, 168, 0.85);
+            transform: translateY(-2px);
+            box-shadow: 0 8px 28px rgba(201, 163, 71, 0.55),
+                        0 2px 4px rgba(0, 0, 0, 0.22),
+                        0 0 0 1px rgba(255, 240, 200, 0.42) inset;
+        }
+        div.stButton > button[kind="primary"]:active {
+            background: linear-gradient(135deg, #8a6f2a 0%, #5e4a1c 100%);
+            color: #1a1712;
+            box-shadow: 0 1px 4px rgba(201, 163, 71, 0.35) inset;
+            transform: translateY(0);
+        }
+        div.stButton > button[kind="primary"]:focus-visible {
+            box-shadow: 0 0 0 3px rgba(201, 163, 71,0.40);
+        }
+        div.stButton > button:disabled, div.stButton > button[disabled] {
+            opacity: 0.30; transform: none !important;
+            cursor: not-allowed; box-shadow: none;
+        }
+
+        /* ═══ 08 · inputs ══════════════════════════════════════════════ */
 
         div[data-baseweb="select"] > div,
         div[data-baseweb="base-input"],
-        textarea,
-        input {
-            background: rgba(8, 15, 25, 0.88) !important;
-            color: var(--pt-text-0) !important;
-            border-color: rgba(112, 230, 255, 0.12) !important;
+        textarea, input {
+            background: var(--base-2) !important;
+            color: var(--text-0) !important;
+            border: 1px solid var(--glass-border) !important;
+            border-radius: var(--r-md) !important;
+            font-family: var(--font-sans) !important;
+            transition: all var(--d-fast) var(--e-smooth) !important;
+        }
+        div[data-baseweb="select"] > div:hover,
+        div[data-baseweb="base-input"]:hover,
+        textarea:hover, input:hover {
+            border-color: rgba(255,255,255,0.14) !important;
+            background: var(--base-3) !important;
+        }
+        div[data-baseweb="select"] > div:focus-within,
+        div[data-baseweb="base-input"]:focus-within,
+        textarea:focus, input:focus {
+            border-color: var(--cool) !important;
+            box-shadow: 0 0 0 3px var(--cool-dim), 0 0 20px rgba(232, 212, 168,0.08) !important;
+            background: var(--base-2) !important;
+        }
+        textarea::placeholder, input::placeholder {
+            color: var(--text-2) !important;
+        }
+        [data-testid="stNumberInput"] button {
+            background: var(--base-3) !important;
+            border-color: var(--glass-border) !important;
+            color: var(--text-1) !important;
+        }
+        [data-testid="stNumberInput"] button:hover {
+            background: #332d22 !important;
+            border-color: var(--hot) !important;
+            color: var(--hot) !important;
+        }
+        label, .stMarkdown, .stCaption, .stText,
+        .stSelectbox, .stTextArea, .stTextInput,
+        .stCheckbox, .stRadio, .stSlider {
+            color: var(--text-1); font-family: var(--font-sans);
+        }
+        [data-testid="stWidgetLabel"] label,
+        [data-testid="stWidgetLabel"] p {
+            color: var(--text-1) !important; font-family: var(--font-sans);
+            font-size: 13px; font-weight: 500;
+        }
+        [data-testid="stCheckbox"] [role="switch"][aria-checked="true"],
+        .stCheckbox [role="switch"][aria-checked="true"] {
+            background: var(--hot) !important; border-color: var(--hot) !important;
+            box-shadow: 0 0 12px rgba(201, 163, 71,0.35) !important;
         }
 
-        textarea::placeholder,
-        input::placeholder {
-            color: #6c8498 !important;
+        /* ── Selectbox full labels ─────────────────────────────────── */
+        .stSelectbox [data-baseweb="select"] { width: 100%; }
+        .stSelectbox [data-baseweb="select"] > div,
+        .stSelectbox [data-baseweb="select"] div[role="combobox"] {
+            overflow: visible !important; min-height: 2.75rem;
+            height: auto !important; align-items: flex-start !important;
+        }
+        .stSelectbox [data-baseweb="select"] span,
+        .stSelectbox [data-baseweb="select"] p,
+        .stSelectbox [data-baseweb="select"] div[data-testid="stMarkdownContainer"] {
+            white-space: normal !important; overflow: visible !important;
+            text-overflow: unset !important; word-break: break-word !important;
+            line-height: 1.45 !important;
+        }
+        .stSelectbox [data-baseweb="select"] [class*="ValueContainer"],
+        .stSelectbox [data-baseweb="select"] [class*="singleValue"],
+        .stSelectbox [data-baseweb="select"] [class*="SingleValue"] {
+            overflow: visible !important; text-overflow: unset !important;
+        }
+        .stSelectbox [data-baseweb="select"] button {
+            height: auto !important; min-height: 2.5rem !important;
+            white-space: normal !important;
+        }
+        [data-baseweb="popover"] { max-width: min(96vw, 52rem) !important; }
+        [data-baseweb="popover"] ul, [data-baseweb="menu"] ul {
+            min-width: min(100%, 42rem) !important;
+            background: var(--base-2) !important;
+            border: 1px solid rgba(255,255,255,0.10) !important;
+            border-radius: var(--r-md) !important;
+            box-shadow: 0 20px 60px rgba(0,0,0,0.60) !important;
+        }
+        [data-baseweb="popover"] li, [data-baseweb="menu"] li,
+        ul[role="listbox"] [role="option"] {
+            white-space: normal !important; word-break: break-word !important;
+            overflow: visible !important; text-overflow: unset !important;
+            line-height: 1.45 !important;
+            padding-top: 0.5rem !important; padding-bottom: 0.5rem !important;
+            min-height: unset !important;
+            color: var(--text-1) !important;
+            transition: all 120ms ease !important;
+        }
+        [data-baseweb="popover"] li:hover, [data-baseweb="menu"] li:hover,
+        ul[role="listbox"] [role="option"]:hover {
+            background: var(--hot-dim) !important;
+            color: var(--text-0) !important;
         }
 
-        label,
-        .stMarkdown,
-        .stCaption,
-        .stText,
-        .stSelectbox,
-        .stTextArea,
-        .stTextInput,
-        .stCheckbox,
-        .stRadio,
-        .stSlider {
-            color: var(--pt-text-1);
+        /* ── Code blocks ───────────────────────────────────────────── */
+        div[data-testid="stCodeBlock"], pre, code {
+            background: var(--base-0) !important; color: var(--text-0) !important;
+            border-radius: var(--r-md) !important;
+            border: 1px solid var(--glass-border);
+            font-family: var(--font-mono) !important;
         }
 
-        div[data-testid="stCodeBlock"],
-        pre,
-        code {
-            background: rgba(5, 10, 18, 0.96) !important;
-            color: #dff7ff !important;
-            border-radius: 18px !important;
-            border: 1px solid rgba(112, 230, 255, 0.10);
-        }
-
+        /* ── Expanders ─────────────────────────────────────────────── */
         div[data-testid="stExpander"] details {
-            background: rgba(9, 16, 27, 0.78);
-            border: 1px solid rgba(112, 230, 255, 0.10);
-            border-radius: 18px;
+            background: var(--glass-tint);
+            border: 1px solid var(--glass-border);
+            border-radius: var(--r-md);
+            transition: all var(--d-med) var(--e-smooth);
+            box-shadow: 0 4px 16px rgba(0,0,0,0.25);
         }
-
-        div[data-baseweb="tab-list"] {
-            gap: 0.35rem;
+        div[data-testid="stExpander"] details:hover {
+            border-color: rgba(255,255,255,0.12);
+            box-shadow: 0 6px 24px rgba(0,0,0,0.30);
         }
+        div[data-testid="stExpander"] details[open] {
+            border-color: rgba(232, 212, 168,0.22);
+            box-shadow: 0 8px 28px rgba(0,0,0,0.30), 0 0 20px rgba(232, 212, 168,0.06);
+        }
+        div[data-testid="stExpander"] details > div {
+            animation: pt-slide-up 300ms var(--e-smooth) !important;
+        }
+        div[data-testid="stExpander"] details summary {
+            font-family: var(--font-sans); font-weight: 500; font-size: 14px;
+            color: var(--text-1); transition: color var(--d-fast) ease;
+        }
+        div[data-testid="stExpander"] details summary:hover { color: var(--text-0); }
 
+        /* ═══ 09 · tabs ════════════════════════════════════════════════ */
+
+        div[data-baseweb="tab-list"] { gap: 0; border-bottom: 1px solid var(--glass-border); }
         button[data-baseweb="tab"] {
-            border-radius: 999px;
-            padding-left: 0.95rem;
-            padding-right: 0.95rem;
-            background: rgba(9, 16, 27, 0.88);
-            color: var(--pt-text-1);
-            border: 1px solid rgba(112, 230, 255, 0.10);
+            border-radius: 0; padding: 8px 16px;
+            font-family: var(--font-sans); font-size: 13px; font-weight: 500;
+            background: transparent; color: var(--text-2);
+            border: none; border-bottom: 2px solid transparent;
+            transition: all var(--d-fast) var(--e-smooth);
+            margin-bottom: -1px; position: relative; overflow: visible;
         }
-
+        button[data-baseweb="tab"]::before, button[data-baseweb="tab"]::after { display: none; }
+        button[data-baseweb="tab"]:hover {
+            color: var(--text-0); border-color: rgba(201, 163, 71,0.30);
+        }
         button[data-baseweb="tab"][aria-selected="true"] {
-            background: linear-gradient(135deg, rgba(17, 66, 86, 0.96), rgba(16, 103, 109, 0.92));
-            color: #f7fdff;
-            border-color: rgba(112, 230, 255, 0.24);
+            background: transparent; color: var(--hot); font-weight: 600;
+            border-bottom: 2px solid var(--hot);
+            box-shadow: 0 2px 10px rgba(201, 163, 71,0.25);
+            text-shadow: 0 0 10px rgba(201, 163, 71,0.18);
         }
+        div[data-baseweb="tab-highlight"], div[data-baseweb="tab-border"] { display: none !important; }
+
+        /* ═══ 10 · alerts / toasts / progress / spinner ═════════════ */
 
         [data-testid="stAlert"] {
-            border-radius: 14px;
-            border: 1px solid rgba(112, 230, 255, 0.12);
-            background: rgba(9, 16, 27, 0.88);
+            border-radius: var(--r-md); border: 1px solid var(--glass-border);
+            border-left: 3px solid var(--hot);
+            background: var(--glass-tint);
+            box-shadow: 0 4px 16px rgba(0,0,0,0.30);
+            animation: pt-slide-up 400ms var(--e-smooth) both;
+        }
+        [data-testid="stAlertContentInfo"]    { border-left-color: var(--cool); }
+        [data-testid="stAlertContentSuccess"] { border-left-color: var(--success); }
+        [data-testid="stAlertContentWarning"] { border-left-color: var(--warn); }
+        [data-testid="stAlertContentError"]   { border-left-color: var(--danger); }
+        [data-testid="stAlert"] [data-testid="stMarkdownContainer"] {
+            color: var(--text-1); font-family: var(--font-sans);
         }
 
         hr {
-            border-color: rgba(112, 230, 255, 0.10);
+            border: none; height: 1px;
+            background: linear-gradient(90deg,
+                transparent 0%, rgba(201, 163, 71,0.15) 20%,
+                rgba(232, 212, 168,0.15) 80%, transparent 100%);
+            margin: 14px 0;
         }
+
+        div[data-testid="stProgress"] > div > div {
+            background: linear-gradient(90deg, var(--hot) 0%, var(--cool) 50%, var(--hot) 100%) !important;
+            background-size: 200% auto;
+            animation: pt-progress-shimmer 2s linear infinite;
+            border-radius: var(--r-pill); box-shadow: 0 0 14px var(--hot-glow);
+        }
+        div[data-testid="stProgress"] {
+            border-radius: var(--r-pill); overflow: hidden;
+            background: var(--base-3) !important; height: 5px !important;
+        }
+        div[data-testid="stProgress"] > div { background: var(--base-3) !important; }
+
+        /* Spinner — neon orbiting dot */
+        div[data-testid="stSpinner"] > div > i,
+        [data-testid="stSpinner"] svg {
+            border-top-color: var(--hot) !important; color: var(--hot) !important;
+            filter: drop-shadow(0 0 8px var(--hot-glow));
+        }
+
+        [data-testid="stToast"] {
+            background: var(--glass-tint) !important;
+            border: 1px solid rgba(232, 212, 168,0.18) !important;
+            border-radius: var(--r-md) !important;
+            color: var(--text-0) !important;
+            box-shadow: 0 12px 40px rgba(0,0,0,0.50), 0 0 20px rgba(232, 212, 168,0.06) !important;
+            animation: pt-scale-in 300ms var(--e-spring) both;
+        }
+
+        /* ═══ 11 · scrollbar / selection / focus rings ═════════════ */
+
+        ::-webkit-scrollbar { width: 10px; height: 10px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb {
+            background: linear-gradient(180deg, var(--hot), var(--cool));
+            border-radius: var(--r-pill);
+            border: 2px solid transparent; background-clip: padding-box;
+        }
+        ::-webkit-scrollbar-thumb:hover { filter: brightness(1.2); }
+        * { scrollbar-width: thin; scrollbar-color: var(--hot) transparent; }
+
+        ::selection { background: rgba(201, 163, 71,0.30); color: var(--text-0); }
+
+        /* ═══ 12 · app structure ════════════════════════════════════ */
 
         .pt-top-strip {
-            display: flex;
-            align-items: center;
-            gap: 0.55rem;
-            flex-wrap: wrap;
-            margin: 0.75rem 0 0.15rem;
+            display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+            margin: 6px 0 2px; animation: pt-fade-in 500ms ease 200ms both;
         }
-
         .pt-spec-pill {
-            padding: 0.38rem 0.72rem;
-            border-radius: 999px;
-            border: 1px solid rgba(112, 230, 255, 0.12);
-            background: rgba(7, 13, 22, 0.82);
-            color: var(--pt-text-2);
-            font-size: 0.8rem;
+            padding: 3px 10px; border-radius: var(--r-sm);
+            border: 1px solid var(--glass-border);
+            background: var(--base-2); color: var(--text-2);
+            font-family: var(--font-mono); font-size: 11px; font-weight: 500;
+            box-shadow: 0 1px 4px rgba(0,0,0,0.20);
+            transition: all var(--d-fast) ease;
+        }
+        .pt-spec-pill:hover { border-color: rgba(255,255,255,0.14); color: var(--text-1); }
+
+        /* pt-app-shell is a zero-content DOM marker Streamlit still
+           wraps in an stElementContainer + row-gap slot. Hide the
+           wrapper entirely so the columns row becomes the true first
+           child of the main block — eliminates ~16-24px of dead air
+           above the left rail and right library.                   */
+        .pt-app-shell { display: none !important; }
+        html body [data-testid="stElementContainer"]:has(> .pt-app-shell) {
+            display: none !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            height: 0 !important;
+        }
+        /* Zero any residual top offset on the true first child of
+           the main block container so panels sit flush against the
+           104px top padding (56 + 44 + 4). */
+        html body [data-testid="stMainBlockContainer"]
+            > [data-testid="stVerticalBlock"] > :first-child {
+            margin-top: 0 !important;
+            padding-top: 0 !important;
         }
 
-        .pt-app-shell {
-            margin-top: 0.55rem;
+        .pt-rail-title, .pt-panel-title {
+            font-family: var(--font-sans); font-size: 11px; font-weight: 600;
+            letter-spacing: 0.06em; text-transform: uppercase;
+            color: var(--hot); margin-bottom: 8px;
+            opacity: 0.80; transition: opacity var(--d-med) ease;
         }
-
-        .pt-rail-title,
-        .pt-panel-title {
-            font-size: 0.78rem;
-            letter-spacing: 0.08em;
-            text-transform: uppercase;
-            color: var(--pt-text-2);
-            margin-bottom: 0.65rem;
-            font-weight: 800;
-        }
+        .pt-rail-title:hover, .pt-panel-title:hover { opacity: 1; }
 
         .pt-feature-note {
-            color: var(--pt-text-2);
-            font-size: 0.82rem;
-            line-height: 1.45;
-            margin: 0.45rem 0 0.8rem;
+            color: var(--text-2); font-family: var(--font-sans);
+            font-size: 12px; line-height: 1.45; margin: 4px 0 8px;
         }
 
         .pt-mini-card {
-            border-radius: 16px;
-            border: 1px solid rgba(112, 230, 255, 0.12);
-            background: linear-gradient(180deg, rgba(9, 17, 29, 0.94), rgba(5, 10, 18, 0.96));
-            padding: 0.72rem;
-            margin-bottom: 0.7rem;
+            border-radius: var(--r-md);
+            background: var(--glass-tint);
+            border: 1px solid var(--glass-border);
+            padding: 10px 14px; margin-bottom: 6px;
+            transition: all var(--d-med) var(--e-smooth);
+            box-shadow: 0 2px 8px rgba(0,0,0,0.20);
+            position: relative; overflow: hidden;
         }
-
+        .pt-mini-card::before {
+            content: ""; position: absolute; inset: 0;
+            border-radius: inherit; padding: 1px;
+            background: var(--glass-edge);
+            -webkit-mask: linear-gradient(#000,#000) content-box, linear-gradient(#000,#000);
+            -webkit-mask-composite: xor; mask-composite: exclude;
+            pointer-events: none; opacity: 0;
+            transition: opacity var(--d-med) ease;
+        }
+        .pt-mini-card:hover {
+            border-color: rgba(201, 163, 71,0.18);
+            box-shadow: 0 6px 24px rgba(0,0,0,0.30), 0 0 16px rgba(201, 163, 71,0.05);
+            transform: translateY(-2px);
+        }
+        .pt-mini-card:hover::before { opacity: 1; }
         .pt-mini-title {
-            color: var(--pt-text-0);
-            font-size: 0.9rem;
-            font-weight: 750;
-            letter-spacing: -0.02em;
-            margin-bottom: 0.16rem;
+            font-family: var(--font-display); color: var(--text-0);
+            font-size: 14px; font-weight: 500; letter-spacing: -0.01em; margin-bottom: 2px;
         }
-
         .pt-mini-meta {
-            color: var(--pt-text-2);
-            font-size: 0.74rem;
-            line-height: 1.35;
+            color: var(--text-2); font-family: var(--font-sans);
+            font-size: 12px; line-height: 1.35;
         }
 
         .pt-video-soon {
-            min-height: 520px;
-            border-radius: 30px;
-            border: 1px solid rgba(112, 230, 255, 0.16);
-            background:
-                radial-gradient(circle at 20% 20%, rgba(112, 230, 255, 0.18), transparent 28%),
-                radial-gradient(circle at 82% 38%, rgba(255, 180, 84, 0.12), transparent 26%),
-                linear-gradient(135deg, rgba(9, 16, 28, 0.96), rgba(6, 12, 22, 0.98));
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            text-align: center;
-            padding: 2.4rem;
-            box-shadow: 0 22px 52px rgba(0, 0, 0, 0.30);
+            min-height: 520px; border-radius: var(--r-xl);
+            background: var(--glass-tint);
+            border: 1px solid var(--glass-border);
+            display: flex; align-items: center; justify-content: center;
+            text-align: center; padding: 40px;
+            box-shadow: var(--glass-shadow);
+            animation: pt-slide-up 700ms var(--e-smooth) 200ms both;
         }
-
         .pt-video-title {
-            color: var(--pt-text-0);
-            font-size: clamp(2rem, 5vw, 4.2rem);
-            font-weight: 850;
-            letter-spacing: -0.07em;
-            margin-bottom: 0.45rem;
+            font-family: var(--font-display); color: var(--text-0);
+            font-size: clamp(28px, 5.5vw, 56px); font-weight: 600;
+            letter-spacing: -0.03em; line-height: 1.1; margin-bottom: 10px;
+        }
+        .pt-video-body {
+            color: var(--text-1); font-family: var(--font-sans);
+            font-size: 15px; line-height: 1.55; max-width: 480px; margin: 0 auto;
         }
 
-        .pt-video-body {
-            color: var(--pt-text-2);
-            font-size: 1rem;
-            max-width: 520px;
-            margin: 0 auto;
+        .pt-rail-divider {
+            border: none; height: 1px;
+            background: linear-gradient(90deg,
+                transparent 0%, rgba(201, 163, 71,0.12) 30%,
+                rgba(232, 212, 168,0.12) 70%, transparent 100%);
+            margin: 6px 0;
         }
+
+        /* ── Rail tightening — :has() strategy preserved ───────────── */
+        div[data-testid="stVerticalBlockBorderWrapper"]:has(.pt-rail-title)
+            [data-testid="stVerticalBlock"] { gap: 10px !important; }
+        div[data-testid="stVerticalBlockBorderWrapper"]:has(.pt-rail-title)
+            [data-testid="stCaptionContainer"],
+        div[data-testid="stVerticalBlockBorderWrapper"]:has(.pt-rail-title)
+            .stCaption {
+            margin-top: 0 !important; margin-bottom: 2px !important; line-height: 1.35 !important;
+        }
+        div[data-testid="stVerticalBlockBorderWrapper"]:has(.pt-rail-title)
+            [data-testid="stWidgetLabel"],
+        div[data-testid="stVerticalBlockBorderWrapper"]:has(.pt-rail-title)
+            label[data-testid="stWidgetLabel"] {
+            margin-bottom: 2px !important; padding-bottom: 0 !important;
+        }
+        div[data-testid="stVerticalBlockBorderWrapper"]:has(.pt-rail-title)
+            [data-testid="stToggle"] { padding-top: 0; padding-bottom: 0; }
+        div[data-testid="stVerticalBlockBorderWrapper"]:has(.pt-rail-title)
+            [data-testid="stSelectbox"],
+        div[data-testid="stVerticalBlockBorderWrapper"]:has(.pt-rail-title)
+            .stSelectbox { margin-bottom: 0 !important; }
+        div[data-testid="stVerticalBlockBorderWrapper"]:has(.pt-rail-title)
+            .pt-rail-title { margin-bottom: 8px !important; }
+
+        /* ═══ 13 · images / video / audio ═══════════════════════════ */
+
+        div[data-testid="stVerticalBlockBorderWrapper"] img {
+            transition: all var(--d-med) var(--e-smooth); border-radius: var(--r-md);
+        }
+        [data-testid="stImage"] img {
+            border-radius: var(--r-md);
+            box-shadow: 0 6px 24px rgba(0,0,0,0.35);
+            border: 1px solid var(--glass-border);
+            transition: all var(--d-med) var(--e-smooth);
+        }
+        [data-testid="stImage"] img:hover {
+            border-color: rgba(201, 163, 71,0.18);
+            box-shadow: 0 10px 36px rgba(0,0,0,0.45), 0 0 20px rgba(201, 163, 71,0.08);
+            transform: scale(1.005);
+        }
+        video {
+            border-radius: var(--r-lg);
+            box-shadow: 0 10px 40px rgba(0,0,0,0.45);
+            border: 1px solid var(--glass-border) !important;
+            transition: all var(--d-med) var(--e-smooth) !important;
+        }
+        video:hover {
+            border-color: rgba(232, 212, 168,0.18) !important;
+            box-shadow: 0 14px 52px rgba(0,0,0,0.55), 0 0 24px rgba(232, 212, 168,0.08) !important;
+        }
+        [data-testid="stAudio"] audio { border-radius: var(--r-md); filter: none; }
+
+        /* ═══ 14 · segmented / file uploader / slider / checkbox ════ */
+
+        div[data-testid="stSegmentedControl"] button {
+            border-radius: var(--r-sm) !important;
+            font-family: var(--font-sans) !important;
+            font-weight: 500 !important; font-size: 13px;
+            background: transparent !important; border: 1px solid transparent !important;
+            box-shadow: none !important; color: var(--text-2) !important;
+            transition: all var(--d-fast) var(--e-smooth) !important;
+        }
+        div[data-testid="stSegmentedControl"] button:hover {
+            color: var(--text-0) !important; background: rgba(255,255,255,0.05) !important;
+            border-color: var(--glass-border) !important;
+        }
+        div[data-testid="stSegmentedControl"] button[aria-pressed="true"],
+        div[data-testid="stSegmentedControl"] button[aria-checked="true"] {
+            background: var(--hot-dim) !important;
+            color: var(--hot) !important; font-weight: 600 !important;
+            border-color: rgba(201, 163, 71,0.22) !important;
+        }
+
+        [data-testid="stFileUploader"] { border-radius: var(--r-lg); }
+        [data-testid="stFileUploader"] section {
+            background: var(--base-2) !important;
+            border: 1.5px dashed rgba(255,255,255,0.10) !important;
+            border-radius: var(--r-lg) !important; padding: 16px !important;
+            transition: all var(--d-med) var(--e-smooth);
+        }
+        [data-testid="stFileUploader"] section:hover {
+            border-color: var(--hot) !important;
+            background: var(--hot-dim) !important;
+            box-shadow: 0 0 20px rgba(201, 163, 71,0.08);
+        }
+        [data-testid="stFileUploader"] section:focus-within {
+            border-color: var(--cool) !important;
+            box-shadow: var(--pt-focus-ring);
+        }
+        [data-testid="stFileUploader"] section button {
+            background: var(--base-3) !important; border: 1px solid rgba(255,255,255,0.10) !important;
+            color: var(--text-0) !important; font-family: var(--font-sans) !important;
+        }
+
+        .stCheckbox label span {
+            color: var(--text-1) !important; font-family: var(--font-sans) !important;
+        }
+
+        div[data-testid="stSlider"] div[data-baseweb="slider"] div[role="slider"] {
+            background: var(--hot) !important;
+            border: 2px solid rgba(255,255,255,0.25) !important;
+            box-shadow: 0 0 0 3px rgba(201, 163, 71,0.30), 0 2px 8px rgba(201, 163, 71,0.40) !important;
+            transition: all var(--d-fast) ease !important;
+        }
+        div[data-testid="stSlider"] div[data-baseweb="slider"] div[role="slider"]:hover {
+            box-shadow: 0 0 0 5px rgba(201, 163, 71,0.35), 0 4px 14px rgba(201, 163, 71,0.50) !important;
+        }
+        div[data-testid="stSlider"] div[data-baseweb="slider"] > div:nth-child(2) > div:first-child,
+        div[data-testid="stSlider"] div[data-baseweb="slider"] > div:first-child > div:first-child {
+            background: linear-gradient(90deg, var(--hot), var(--cool)) !important;
+            box-shadow: 0 0 10px rgba(201, 163, 71,0.20);
+        }
+        div[data-testid="stSlider"] div[data-baseweb="slider"] > div {
+            background: var(--base-3) !important;
+        }
+
+        .stCaption, [data-testid="stCaptionContainer"] {
+            font-family: var(--font-sans) !important; font-size: 12px !important;
+            line-height: 1.4 !important; color: var(--text-2) !important;
+            margin-top: 0; margin-bottom: 2px;
+        }
+
+        /* ═══ 15 · links ═══════════════════════════════════════════ */
+
+        a:not(.pt-nav-btn):not(.pt-ws-btn):not(.pt-pt-btn):not(.pt-calm-pill):not(.pt-brand-pill):not(.pt-library-pill):not(.pt-stat-card-link) {
+            color: var(--cool); text-decoration: none;
+            transition: all var(--d-fast) ease;
+        }
+        a:not(.pt-nav-btn):not(.pt-ws-btn):not(.pt-pt-btn):not(.pt-calm-pill):not(.pt-brand-pill):not(.pt-library-pill):not(.pt-stat-card-link):hover {
+            color: var(--hot);
+            text-shadow: 0 0 12px rgba(201, 163, 71,0.30);
+        }
+
+        /* ═══ 16 · boot sequence ═══════════════════════════════════ */
+
+        .pt-boot {
+            position: fixed; inset: 0; z-index: 10000;
+            background: var(--base-0);
+            /* Hidden by default — JS adds .pt-boot-show only on the very
+               first tab session (sessionStorage flag absent). Without
+               this default-hidden rule, a link-driven navigation like
+               ?mode=Video would flash the overlay before JS could
+               remove it, because link navigations are full page loads
+               that reset every Python-side gate. */
+            display: none;
+            align-items: center; justify-content: center;
+            animation: pt-boot-dismiss 450ms ease 2500ms forwards;
+            pointer-events: none;
+        }
+        .pt-boot.pt-boot-show { display: flex; }
+        .pt-boot-shard {
+            position: absolute; width: 3px; height: 60px;
+            background: linear-gradient(180deg, var(--hot), var(--cool));
+            border-radius: 2px; opacity: 0;
+            animation: pt-boot-shard-in 1000ms var(--e-smooth) forwards;
+            filter: blur(0.5px);
+            box-shadow: 0 0 12px var(--hot-glow), 0 0 24px var(--cool-glow);
+        }
+        .pt-boot-mark {
+            font-family: var(--font-display); font-size: clamp(20px, 4vw, 36px);
+            font-weight: 600; letter-spacing: -0.02em; z-index: 1;
+            opacity: 0; animation: pt-boot-fade-in 220ms ease-out forwards;
+            display: flex; align-items: center; justify-content: center;
+            width: 100%; height: 100%;
+        }
+        @keyframes pt-boot-fade-in {
+            from { opacity: 0; }
+            to   { opacity: 1; }
+        }
+        .pt-boot-mark .vz-signature {
+            width: min(1080px, 86vw);
+            aspect-ratio: 1000 / 360;
+            height: auto;
+            filter: drop-shadow(0 0 32px rgba(201, 163, 71,0.28))
+                    drop-shadow(0 0 64px rgba(232, 212, 168,0.16));
+        }
+        /* ═══ Signature choreography — eye → beam reveal → wordmark ══
+           Three simultaneous motions during the handoff: eye blooms and
+           fades, a horizontal beam sweeps across the stage, iris glow
+           washes outward, and the wordmark emerges through the beam.
+           Plays globally on every .vz-signature instance.            */
+
+        @keyframes vz-sig-lid-in {
+            0%   { stroke-dashoffset: 1400; opacity: 0; }
+            100% { stroke-dashoffset: 0;    opacity: 1; }
+        }
+        @keyframes vz-sig-fade-up {
+            from { opacity: 0; }
+            to   { opacity: 1; }
+        }
+        @keyframes vz-sig-v-settle {
+            0%   { opacity: 0; transform: scale(0.6); }
+            100% { opacity: 1; transform: scale(1); }
+        }
+        @keyframes vz-sig-v-breathe {
+            0%, 100% { transform: scale(1); }
+            50%      { transform: scale(1.04); }
+        }
+        @keyframes vz-sig-ring-spin {
+            to { transform: rotate(360deg); }
+        }
+
+        /* Eye group — blooms outward and fades as the beam arrives */
+        @keyframes vz-sig-eye-bloom {
+            0%   { opacity: 1; transform: scale(1); }
+            100% { opacity: 0; transform: scale(1.22); }
+        }
+        /* Iris glow — separately swells into a full-stage wash */
+        @keyframes vz-sig-iris-wash {
+            0%   { opacity: 0.9;  transform: scale(1); }
+            40%  { opacity: 0.65; transform: scale(2.2); }
+            100% { opacity: 0;    transform: scale(3.4); }
+        }
+        /* Beam — horizontal shaft grows out from the V centre */
+        @keyframes vz-sig-beam-sweep {
+            0%   { opacity: 0;   transform: scaleX(0);    }
+            20%  { opacity: 1;   transform: scaleX(0.25); }
+            55%  { opacity: 1;   transform: scaleX(1);    }
+            100% { opacity: 0;   transform: scaleX(1);    }
+        }
+        /* Wordmark — emerges through the beam's wake with upward drift */
+        @keyframes vz-sig-wordmark-in {
+            0%   { opacity: 0; transform: translateY(18px) scale(0.88); }
+            60%  { opacity: 1; transform: translateY(0)    scale(1.02); }
+            100% { opacity: 1; transform: translateY(0)    scale(1); }
+        }
+
+        .vz-signature { overflow: visible; }
+
+        /* Eye group — forms, holds, blooms away */
+        .vz-signature .vz-sig-eye-wrap {
+            transform-box: fill-box;
+            transform-origin: center;
+            animation: vz-sig-eye-bloom 420ms cubic-bezier(0.4,0,0.6,1) 1200ms forwards;
+        }
+
+        .vz-signature .vz-sig-lid {
+            stroke-dasharray: 1400;
+            stroke-dashoffset: 1400;
+            opacity: 0;
+            animation: vz-sig-lid-in 520ms ease-out 40ms forwards;
+        }
+        /* Iris glow — has its own wash animation layered OVER eye-bloom,
+           so during the transition it dramatically swells + fades while
+           the rest of the eye group just scales up and fades. */
+        .vz-signature .vz-sig-iris-glow {
+            opacity: 0;
+            transform-box: fill-box;
+            transform-origin: center;
+            animation: vz-sig-fade-up  420ms ease-out 160ms  forwards,
+                       vz-sig-iris-wash 500ms ease-out 1220ms forwards;
+        }
+        .vz-signature .vz-sig-iris-ring {
+            opacity: 0;
+            transform-box: fill-box;
+            transform-origin: center;
+            animation: vz-sig-fade-up   420ms ease-out 240ms forwards,
+                       vz-sig-ring-spin 12s  linear    240ms infinite;
+        }
+        .vz-signature .vz-sig-iris-inner {
+            opacity: 0;
+            animation: vz-sig-fade-up 420ms ease-out 280ms forwards;
+        }
+        .vz-signature .vz-sig-v-wrap {
+            opacity: 0;
+            transform-box: fill-box;
+            transform-origin: center;
+            animation: vz-sig-v-settle   380ms cubic-bezier(0.22,0.8,0.3,1.05) 360ms forwards,
+                       vz-sig-v-breathe  3s ease-in-out 900ms infinite;
+        }
+
+        /* Beam — horizontal shaft of light grows out from V centre */
+        .vz-signature .vz-sig-beam {
+            transform-box: fill-box;
+            transform-origin: center;
+            animation: vz-sig-beam-sweep 700ms cubic-bezier(0.2,0.6,0.25,1) 1250ms forwards;
+        }
+
+        /* Wordmark — emerges through the beam */
+        .vz-signature .vz-sig-wordmark-wrap {
+            opacity: 0;
+            transform-box: fill-box;
+            transform-origin: center;
+            animation: vz-sig-wordmark-in 550ms cubic-bezier(0.2,0.9,0.3,1) 1450ms forwards;
+        }
+
+        /* ═══ 17 · command palette (Cmd+K) ═════════════════════════ */
+
+        .pt-cmdk-overlay {
+            position: fixed; inset: 0; z-index: 9998;
+            background: rgba(15, 13, 8,0.70); backdrop-filter: var(--blur-2);
+            display: flex; align-items: flex-start; justify-content: center;
+            padding-top: 18vh;
+            animation: pt-fade-in 200ms ease both;
+        }
+        .pt-cmdk-overlay.pt-cmdk-closing {
+            animation: pt-cmdk-out 200ms ease forwards;
+        }
+        .pt-cmdk-box {
+            width: min(560px, 90vw); border-radius: var(--r-xl);
+            background: var(--glass-tint); border: 1px solid var(--glass-border);
+            box-shadow: 0 32px 80px rgba(0,0,0,0.70), 0 0 60px rgba(201, 163, 71,0.06);
+            backdrop-filter: var(--blur-3); overflow: hidden;
+            animation: pt-cmdk-in 250ms var(--e-spring) both;
+            position: relative;
+        }
+        .pt-cmdk-box::before {
+            content: ""; position: absolute; inset: 0;
+            border-radius: inherit; padding: 1px;
+            background: var(--glass-edge);
+            -webkit-mask: linear-gradient(#000,#000) content-box, linear-gradient(#000,#000);
+            -webkit-mask-composite: xor; mask-composite: exclude;
+            pointer-events: none;
+        }
+        .pt-cmdk-input {
+            width: 100%; padding: 20px 24px; border: none;
+            background: transparent !important; color: var(--text-0) !important;
+            font-family: var(--font-display) !important; font-size: 18px !important;
+            font-weight: 400; letter-spacing: -0.01em;
+            outline: none !important;
+            border-bottom: 1px solid var(--glass-border) !important;
+            border-radius: 0 !important;
+        }
+        .pt-cmdk-input::placeholder { color: var(--text-2) !important; }
+        .pt-cmdk-list { padding: 8px; max-height: 320px; overflow-y: auto; }
+        .pt-cmdk-item {
+            padding: 12px 16px; border-radius: var(--r-md);
+            font-family: var(--font-sans); font-size: 14px; color: var(--text-1);
+            cursor: pointer; transition: all 120ms ease; display: flex;
+            align-items: center; gap: 12px;
+        }
+        .pt-cmdk-item:hover, .pt-cmdk-item.pt-cmdk-active {
+            background: var(--hot-dim); color: var(--text-0);
+        }
+        .pt-cmdk-item-icon {
+            width: 20px; height: 20px; border-radius: 6px;
+            background: var(--duo-soft); display: flex;
+            align-items: center; justify-content: center;
+            font-size: 11px; flex-shrink: 0;
+        }
+        .pt-cmdk-kbd {
+            margin-left: auto; font-family: var(--font-mono);
+            font-size: 11px; color: var(--text-2);
+            background: rgba(255,255,255,0.05); padding: 2px 6px;
+            border-radius: 4px; border: 1px solid rgba(255,255,255,0.08);
+        }
+
+        /* ═══ 18 · generation orb ══════════════════════════════════ */
+
+        .pt-gen-orb {
+            width: 160px; height: 160px; border-radius: 50%;
+            position: relative; margin: 40px auto;
+            background: radial-gradient(circle at 35% 35%,
+                rgba(201, 163, 71,0.6) 0%, rgba(232, 212, 168,0.3) 60%, transparent 80%);
+            filter: blur(0.5px);
+            box-shadow: 0 0 60px var(--hot-glow), 0 0 120px var(--cool-glow);
+            animation: pt-orb-breathe 4s ease-in-out infinite;
+        }
+        .pt-gen-orb::before {
+            content: ""; position: absolute; inset: -15px;
+            border: 1px solid rgba(201, 163, 71,0.25);
+            border-radius: 50%;
+            animation: pt-ring1 20s linear infinite;
+        }
+        .pt-gen-orb::after {
+            content: ""; position: absolute; inset: -30px;
+            border: 1px solid rgba(232, 212, 168,0.18);
+            border-radius: 50%;
+            animation: pt-ring2 13s linear infinite;
+        }
+        .pt-gen-orb[data-state="generating"] {
+            animation: pt-orb-generate 0.9s ease-in-out infinite;
+            box-shadow: 0 0 80px var(--hot-glow), 0 0 160px var(--cool-glow);
+        }
+        .pt-gen-orb[data-state="complete"] {
+            animation: pt-orb-complete 800ms ease-out forwards;
+        }
+
+        /* ═══ 19 · cursor ══════════════════════════════════════════ */
+
+        #pt-cursor {
+            position: fixed; pointer-events: none; z-index: 9999;
+            width: 32px; height: 32px; border-radius: 50%;
+            background: radial-gradient(circle,
+                rgba(201, 163, 71,0.6) 0%, rgba(232, 212, 168,0.25) 50%, transparent 75%);
+            mix-blend-mode: screen;
+            transform: translate(-50%, -50%);
+            transition: width 200ms var(--e-smooth), height 200ms var(--e-smooth),
+                        opacity 200ms ease;
+            opacity: 0;
+        }
+        #pt-cursor.pt-cursor-visible { opacity: 1; }
+        #pt-cursor.pt-magnet-active { width: 48px; height: 48px; }
+        #pt-cursor-dot {
+            position: fixed; pointer-events: none; z-index: 10000;
+            width: 5px; height: 5px; border-radius: 50%;
+            background: #fff;
+            transform: translate(-50%, -50%);
+            box-shadow: 0 0 6px rgba(255,255,255,0.5);
+            opacity: 0; transition: opacity 200ms ease;
+        }
+        #pt-cursor-dot.pt-cursor-visible { opacity: 1; }
+
+        .pt-trail {
+            position: fixed; pointer-events: none; z-index: 9998;
+            width: 4px; height: 4px; border-radius: 50%;
+            background: rgba(201, 163, 71,0.5);
+            transform: translate(-50%, -50%);
+            /* Perf: fading is driven imperatively via the pool
+               recycler in the cursor script, so no CSS keyframes
+               here. Using opacity transition keeps it GPU-only. */
+            will-change: opacity;
+        }
+
+        /* ═══ 20 · calm mode + reduced motion ═════════════════════ */
+
+        /* Calm mode — freeze the signature animation and hide the
+           fancy cursor.  (The old Unicorn Studio WebGL scene that
+           used to be toggled here has been removed entirely.)      */
+        body.pt-calm-on .pt-wordmark { animation: none !important; }
+        body.pt-calm-on .pt-topbar::after,
+        body.pt-calm-on .pt-product-type-bar::after { opacity: 0.15 !important; }
+        body.pt-calm-on .pt-boot { display: none !important; }
+        body.pt-calm-on #pt-cursor,
+        body.pt-calm-on #pt-cursor-dot,
+        body.pt-calm-on .pt-trail { display: none !important; }
+        body.pt-calm-on * { animation-play-state: paused !important; }
+
+        /* Tab-hidden throttle — when the page is in a background
+           tab, pause every CSS animation so the compositor doesn't
+           keep ticking at 60fps for nothing.                       */
+        body.pt-tab-hidden * { animation-play-state: paused !important; }
+
+        /* Calm mode — signature snaps to the final wordmark only. */
+        body.pt-calm-on .vz-mark animate,
+        body.pt-calm-on .vz-mark animateTransform,
+        body.pt-calm-on .vz-wordmark animate,
+        body.pt-calm-on .vz-signature animate { display: none; }
+        body.pt-calm-on .vz-signature .vz-sig-eye-wrap,
+        body.pt-calm-on .vz-signature .vz-sig-beam {
+            opacity: 0 !important; animation: none !important;
+        }
+        body.pt-calm-on .vz-signature .vz-sig-wordmark-wrap {
+            opacity: 1 !important; animation: none !important; transform: none !important;
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after {
+                animation-duration: 0.001ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: 80ms !important;
+            }
+            #pt-cursor, #pt-cursor-dot, .pt-trail { display: none !important; }
+            .pt-boot { display: none !important; }
+            .vz-signature .vz-sig-eye-wrap,
+            .vz-signature .vz-sig-beam {
+                opacity: 0 !important; animation: none !important;
+            }
+            .vz-signature .vz-sig-wordmark-wrap {
+                opacity: 1 !important; animation: none !important; transform: none !important;
+            }
+        }
+        """
+        + wide_left_rail_css
+        + postcard_preview_css
+        + """
         </style>
+        <div class="pt-grain"></div>
+        """
+        + (
+            '<div id="pt-cursor"></div><div id="pt-cursor-dot"></div>'
+            if bool(st.session_state.get("fancy_cursor", False))
+            else ""
+        )
+        + """
         """,
         unsafe_allow_html=True,
     )
 
+    # ── Boot sequence ───────────────────────────────────────────
+    # The boot overlay plays on (a) first arrival to a tab and
+    # (b) any hard refresh (Cmd-R / F5). It is *suppressed* when
+    # the previous in-tab action was a left-click on an internal
+    # <a href> link — i.e. the mode/workspace tabs that do full-
+    # page navigations. Four layers cooperate:
+    #
+    #   1. Python-side st.session_state gate: avoids re-emitting
+    #      the HTML on Streamlit widget reruns inside a session.
+    #   2. CSS default `display: none` on .pt-boot: prevents any
+    #      flash on full page reloads before JS decides.
+    #   3. JS click delegate: marks a per-tab sessionStorage
+    #      suppression flag synchronously before the browser
+    #      navigates away on an internal link click.
+    #   4. JS boot gate: on each page load, if the suppression
+    #      flag is set, it's consumed and the overlay is removed
+    #      immediately; otherwise the boot plays and is dismissed.
+    #
+    # A refresh never sets the suppression flag (nothing was
+    # clicked), so the boot always replays on refresh.
+    if not bool(st.session_state.get("calm_mode", False)) \
+            and not st.session_state.get("_boot_injected", False):
+        st.session_state["_boot_injected"] = True
+        boot_signature = signature_animation(size=96)
+        # Step 1 — render the overlay HTML in the main document.
+        # (CSS only — <script> tags inside st.markdown are inserted
+        # via innerHTML and do not execute, so the controller JS
+        # is injected separately below via components.v1.html.)
+        st.markdown(
+            f'<div class="pt-boot" id="pt-boot">'
+            f'<div class="pt-boot-mark">{boot_signature}</div>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+        # Step 2 — inject the boot controller via a zero-height
+        # component iframe. Components iframes execute <script>
+        # tags and are same-origin with the Streamlit app, so we
+        # can reach into window.parent to manipulate the boot
+        # overlay and read/write the parent's sessionStorage.
+        st.components.v1.html(
+            """
+<script>
+(function(){
+    // Reach across the iframe boundary into the parent Streamlit
+    // document. Components iframes are same-origin in Streamlit
+    // so this works without any postMessage dance.
+    var W, D, S;
+    try {
+        W = window.parent;
+        D = W.document;
+        S = W.sessionStorage;
+    } catch(e) { return; }
+    if (!D || !S) return;
+
+    function runBoot(){
+        var b = D.getElementById("pt-boot");
+        if (!b) return false;
+
+        // Relocate to <body> so Streamlit's container transforms
+        // can't break position:fixed centering.
+        try {
+            if (b.parentNode !== D.body) { D.body.appendChild(b); }
+        } catch(e) {}
+
+        // Suppression model — flag is set by the click delegate
+        // below when a same-tab internal <a href> link is clicked.
+        // If the flag is present, this page load is the result of
+        // a link-click navigation, so we skip the boot and consume
+        // the flag. Otherwise (first arrival OR refresh), we play.
+        var suppress = false;
+        try {
+            if (S.getItem("vz_boot_suppress") === "1") {
+                suppress = true;
+                S.removeItem("vz_boot_suppress");
+            }
+        } catch(e) {}
+
+        if (suppress) {
+            try { b.remove(); } catch(e) {}
+            return true;
+        }
+
+        b.classList.add("pt-boot-show");
+        W.setTimeout(function(){ try { b.remove(); } catch(e) {} }, 3000);
+        return true;
+    }
+
+    // The overlay HTML may not be in the parent DOM yet when this
+    // iframe's script runs — Streamlit streams markdown deltas in
+    // order but the timing isn't guaranteed. Retry briefly until
+    // the node shows up (or give up after ~2s).
+    if (!runBoot()) {
+        var tries = 0;
+        var iv = W.setInterval(function(){
+            if (runBoot() || ++tries > 40) { W.clearInterval(iv); }
+        }, 50);
+    }
+
+    // Click delegate — installed once per parent window. Marks
+    // the suppression flag synchronously before the browser
+    // navigates on any plain left-click of a same-tab internal
+    // link. Modified/middle/right clicks are ignored so opening
+    // in a new tab doesn't accidentally suppress the current
+    // tab's next load.
+    if (!W.__vzNavSuppressInit) {
+        W.__vzNavSuppressInit = true;
+        D.addEventListener("click", function(ev){
+            if (ev.defaultPrevented) return;
+            if (ev.button !== 0) return;
+            if (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
+            var el = ev.target;
+            while (el && el !== D) {
+                if (el.tagName === "A" && el.getAttribute && el.getAttribute("href")) {
+                    var h = el.getAttribute("href");
+                    var tgt = el.getAttribute("target") || "";
+                    var sameTab = (tgt === "" || tgt === "_self");
+                    var internal = (h.charAt(0) === "?" || h.charAt(0) === "#"
+                                    || h.charAt(0) === "/"
+                                    || (el.host && el.host === W.location.host));
+                    if (sameTab && internal) {
+                        try { S.setItem("vz_boot_suppress", "1"); } catch(e) {}
+                    }
+                    break;
+                }
+                el = el.parentNode;
+            }
+        }, true);
+    }
+})();
+</script>
+            """,
+            height=0,
+            width=0,
+        )
+
+    # ── Tab-hidden CSS-animation throttle ───────────────────────
+    # Tags <body> with `pt-tab-hidden` when the tab loses focus so
+    # the CSS animation-play-state rule can freeze keyframes while
+    # the user is elsewhere.  (Paired with the `body.pt-tab-hidden`
+    # rule in the global stylesheet.)  Idempotent across reruns.
+    st.components.v1.html(
+        """
+<script>
+(function(){
+    var W, D;
+    try { W = window.parent; D = W.document; } catch(e) { return; }
+    if (!D || !D.body) return;
+    if (W.__vzVisibilityBound) return;
+    W.__vzVisibilityBound = true;
+    D.addEventListener('visibilitychange', function(){
+        try {
+            if (D.hidden) D.body.classList.add('pt-tab-hidden');
+            else          D.body.classList.remove('pt-tab-hidden');
+        } catch(e) {}
+    });
+})();
+</script>
+        """,
+        height=0,
+        width=0,
+    )
+
+    # ── Magnetic cursor + trail script ──
+    # Perf: this script runs a requestAnimationFrame loop that reads
+    # getBoundingClientRect every frame (a synchronous layout query)
+    # AND spawns+destroys DOM nodes for the particle trail every ~3
+    # mousemoves. On a heavy Streamlit page with 1000+ DOM nodes
+    # that adds up quickly. Gate it behind an explicit opt-in
+    # session-state flag `fancy_cursor` (default OFF) so the normal
+    # experience is native-cursor fast.
+    _fancy_cursor = bool(st.session_state.get("fancy_cursor", False))
+    if _fancy_cursor and not bool(st.session_state.get("calm_mode", False)):
+        st.markdown(
+            """<script>
+            (function(){
+                if(window.__ptCursorInit) return;
+                window.__ptCursorInit = true;
+                var glow = document.getElementById('pt-cursor');
+                var dot = document.getElementById('pt-cursor-dot');
+                if(!glow || !dot) return;
+                var mx=0, my=0, gx=0, gy=0;
+                var magnet = null;
+                var trailing = 0;
+                // Recycle a fixed pool of trail nodes instead of
+                // spawning + destroying one per frame — this was the
+                // #2 perf hit on mousemove. Each idle node is parked
+                // with opacity 0 and reused when its slot cycles.
+                var TRAIL_POOL_SIZE = 10;
+                var TRAIL_LIFE_MS   = 450;
+                var TRAIL_SPAWN_EVERY = 6; // was 3 — halve spawn rate
+                var pool = [];
+                var poolIdx = 0;
+                for (var i = 0; i < TRAIL_POOL_SIZE; i++) {
+                    var n = document.createElement('div');
+                    n.className = 'pt-trail';
+                    n.style.opacity = '0';
+                    document.body.appendChild(n);
+                    pool.push({ el: n, until: 0 });
+                }
+                function spawnTrail(x, y){
+                    var slot = pool[poolIdx];
+                    poolIdx = (poolIdx + 1) % TRAIL_POOL_SIZE;
+                    slot.el.style.transition = 'none';
+                    slot.el.style.opacity = '1';
+                    slot.el.style.left = x + 'px';
+                    slot.el.style.top  = y + 'px';
+                    // Force reflow then fade out via CSS transition —
+                    // letting the GPU animate instead of setTimeout
+                    // churning style writes.
+                    void slot.el.offsetWidth;
+                    slot.el.style.transition = 'opacity ' + TRAIL_LIFE_MS + 'ms ease-out';
+                    slot.el.style.opacity = '0';
+                }
+                // Coalesce mousemove via rAF — fires at display rate
+                // max, not mouse polling rate (can be 500+ Hz).
+                var pendingMove = false;
+                document.addEventListener('mousemove', function(e){
+                    mx = e.clientX; my = e.clientY;
+                    if (pendingMove) return;
+                    pendingMove = true;
+                    requestAnimationFrame(function(){
+                        pendingMove = false;
+                        dot.style.left = mx + 'px';
+                        dot.style.top  = my + 'px';
+                        dot.classList.add('pt-cursor-visible');
+                        glow.classList.add('pt-cursor-visible');
+                        if (trailing++ % TRAIL_SPAWN_EVERY === 0) spawnTrail(mx, my);
+                    });
+                }, { passive: true });
+                document.addEventListener('mouseleave', function(){
+                    glow.classList.remove('pt-cursor-visible');
+                    dot.classList.remove('pt-cursor-visible');
+                });
+                var interactives = 'button,a,input,select,textarea,[role="button"]';
+                document.addEventListener('mouseover', function(e){
+                    var t = e.target.closest(interactives);
+                    if(t){
+                        magnet = t;
+                        glow.classList.add('pt-magnet-active');
+                    }
+                });
+                document.addEventListener('mouseout', function(e){
+                    var t = e.target.closest(interactives);
+                    if(t){
+                        magnet = null;
+                        glow.classList.remove('pt-magnet-active');
+                    }
+                });
+                function frame(){
+                    var tx=mx, ty=my;
+                    if(magnet){
+                        var r=magnet.getBoundingClientRect();
+                        tx=r.left+r.width/2; ty=r.top+r.height/2;
+                    }
+                    gx+=(tx-gx)*0.15; gy+=(ty-gy)*0.15;
+                    glow.style.left=gx+'px'; glow.style.top=gy+'px';
+                    requestAnimationFrame(frame);
+                }
+                frame();
+            })();
+            </script>""",
+            unsafe_allow_html=True,
+        )
+
+    # ── Command palette (Cmd+K) script ──
+    st.markdown(
+        """<script>
+        (function(){
+            if(window.__ptCmdkInit) return;
+            window.__ptCmdkInit = true;
+            var open = false;
+            var overlay = null;
+            var items = [
+                {label:'Jump to Image mode', icon:'I', action:'?mode=Image'},
+                {label:'Jump to Video mode', icon:'V', action:'?mode=Video'},
+                {label:'Jump to Audio mode', icon:'A', action:'?mode=Audio'},
+                {label:'Toggle Calm mode', icon:'C', action:function(){
+                    var p=new URLSearchParams(location.search);
+                    p.set('calm', p.get('calm')==='1'?'0':'1');
+                    location.search=p.toString();
+                }},
+            ];
+            var activeIdx = 0;
+            function show(){
+                if(open) return;
+                open = true; activeIdx = 0;
+                overlay = document.createElement('div');
+                overlay.className = 'pt-cmdk-overlay';
+                overlay.innerHTML =
+                    '<div class="pt-cmdk-box">' +
+                    '<input class="pt-cmdk-input" placeholder="What do you want to make today?" autofocus />' +
+                    '<div class="pt-cmdk-list">' +
+                    items.map(function(it,i){
+                        return '<div class="pt-cmdk-item'+(i===0?' pt-cmdk-active':'')+'" data-idx="'+i+'">' +
+                            '<span class="pt-cmdk-item-icon">'+it.icon+'</span>' +
+                            '<span>'+it.label+'</span>' +
+                            '</div>';
+                    }).join('') +
+                    '</div></div>';
+                document.body.appendChild(overlay);
+                overlay.querySelector('.pt-cmdk-input').focus();
+                overlay.addEventListener('click', function(e){
+                    if(e.target === overlay) dismiss();
+                    var item = e.target.closest('.pt-cmdk-item');
+                    if(item) activate(parseInt(item.dataset.idx));
+                });
+            }
+            function dismiss(){
+                if(!open || !overlay) return;
+                overlay.classList.add('pt-cmdk-closing');
+                setTimeout(function(){ if(overlay){overlay.remove(); overlay=null;} }, 200);
+                open = false;
+            }
+            function activate(idx){
+                var it = items[idx];
+                if(!it) return;
+                dismiss();
+                if(typeof it.action === 'function') it.action();
+                else location.href = it.action;
+            }
+            document.addEventListener('keydown', function(e){
+                if((e.metaKey||e.ctrlKey) && e.key==='k'){
+                    e.preventDefault();
+                    if(open) dismiss(); else show();
+                }
+                if(!open) return;
+                if(e.key==='Escape') dismiss();
+                if(e.key==='ArrowDown'){
+                    e.preventDefault();
+                    activeIdx = (activeIdx+1) % items.length;
+                    updateActive();
+                }
+                if(e.key==='ArrowUp'){
+                    e.preventDefault();
+                    activeIdx = (activeIdx-1+items.length) % items.length;
+                    updateActive();
+                }
+                if(e.key==='Enter'){
+                    e.preventDefault();
+                    activate(activeIdx);
+                }
+            });
+            function updateActive(){
+                if(!overlay) return;
+                var els = overlay.querySelectorAll('.pt-cmdk-item');
+                els.forEach(function(el,i){
+                    el.classList.toggle('pt-cmdk-active', i===activeIdx);
+                });
+            }
+        })();
+        </script>""",
+        unsafe_allow_html=True,
+    )
+
+    # ── Calm mode secondary stylesheet ──
+    if bool(st.session_state.get("calm_mode", False)):
+        st.markdown(
+            "<style>"
+            "body.pt-calm-on * { animation: none !important; }"
+            "*, *::before, *::after { transition-duration: 80ms !important; }"
+            "#pt-cursor, #pt-cursor-dot, .pt-trail { display:none !important; }"
+            ".pt-boot { display:none !important; }"
+            "</style>",
+            unsafe_allow_html=True,
+        )
+
 
 def render_section_heading(kicker: str, title: str, body: str) -> None:
+    kicker_html = f'<div class="pt-section-kicker">{escape(kicker)}</div>' if kicker else ""
+    title_html = f'<div class="pt-section-title">{escape(title)}</div>' if title else ""
+    body_html = f'<div class="pt-section-body">{escape(body)}</div>' if body else ""
     st.markdown(
         f"""
         <div class="pt-section-heading">
-            <div class="pt-section-title">{escape(title)}</div>
+            {kicker_html}
+            {title_html}
+            {body_html}
         </div>
         """,
         unsafe_allow_html=True,
@@ -574,73 +3015,315 @@ def render_section_heading(kicker: str, title: str, body: str) -> None:
 
 
 def render_app_header() -> None:
+    params = st.query_params
+    calm_param = params.get("calm")
+    if calm_param is not None:
+        if calm_param in ("1", "true", "on"):
+            st.session_state.calm_mode = True
+        elif calm_param in ("0", "false", "off"):
+            st.session_state.calm_mode = False
+    mode_param = params.get("mode")
+    if mode_param in ("Image", "Video", "Audio"):
+        st.session_state.media_mode = mode_param
+        if mode_param == "Image":
+            st.session_state.show_video_gallery = False
+        if mode_param == "Video" and not params.get("ws"):
+            st.session_state.workspace_page = FRONT_ARTWORK_WORKSPACE
+    ws_param = params.get("ws")
+    ws_map = {
+        "postcard_back": POSTCARD_BACK_WORKSPACE,
+        "qr": QR_INTEGRATION_WORKSPACE,
+        "png": PNG_CONVERTER_WORKSPACE,
+        "front": FRONT_ARTWORK_WORKSPACE,
+        "ar": AR_WORKSPACE,
+    }
+    if ws_param in ws_map:
+        st.session_state.workspace_page = ws_map[ws_param]
+        st.session_state.show_design_gallery = False
+
+    pt_param = params.get("pt")
+    if pt_param in ("Postcard", "Sticker", "Screen print"):
+        st.session_state.product_type = pt_param
+
+    if is_screen_print_product(st.session_state.get("product_type")):
+        if st.session_state.workspace_page in (
+            POSTCARD_BACK_WORKSPACE,
+            PNG_CONVERTER_WORKSPACE,
+        ):
+            st.session_state.workspace_page = FRONT_ARTWORK_WORKSPACE
+    elif is_sticker_product(st.session_state.get("product_type")):
+        if st.session_state.get("generation_mode") == "From Library":
+            st.session_state.generation_mode = "New"
+    else:
+        if st.session_state.get("generation_mode") in ("From Library", "Redesign"):
+            st.session_state.generation_mode = "New"
+
+    mode = st.session_state.media_mode
+    img_cls = "pt-nav-active" if mode == "Image" else ""
+    vid_cls = "pt-nav-active" if mode == "Video" else ""
+    aud_cls = "pt-nav-active" if mode == "Audio" else ""
+
+    ws = st.session_state.get("workspace_page", FRONT_ARTWORK_WORKSPACE)
+    ar_cls = "pt-ws-active" if ws == AR_WORKSPACE else ""
+
+    # AR setup lives in the middle of the top bar and is always available —
+    # clicking it jumps the user into Image mode so the AR workspace can
+    # render. Front artwork is now the implicit default for Image mode and
+    # no longer has its own button; Postcard back, QR integration, and PNG
+    # converter have all been consolidated into the AR setup flow.
+    ws_links = (
+        '<div class="pt-topbar-center">'
+        f'<a href="?mode=Image&amp;ws=ar" target="_self" class="pt-ws-btn pt-ws-ar-hero {ar_cls}">AR setup</a>'
+        '</div>'
+    )
+
+    current_pt = st.session_state.get("product_type", "Postcard")
+    pc_cls = "pt-pt-active" if current_pt == "Postcard" else ""
+    st_cls = "pt-pt-active" if current_pt == "Sticker" else ""
+    sp_cls = "pt-pt-active" if current_pt == "Screen print" else ""
+    pt_bar = (
+        '<div class="pt-product-type-bar">'
+        f'<a href="?mode={mode}&amp;pt=Postcard" target="_self" class="pt-pt-btn {pc_cls}">Postcard</a>'
+        f'<a href="?mode={mode}&amp;pt=Sticker" target="_self" class="pt-pt-btn {st_cls}">Sticker</a>'
+        f'<a href="?mode={mode}&amp;pt=Screen print" target="_self" class="pt-pt-btn {sp_cls}">Screen print</a>'
+        '</div>'
+    )
+
+    brand_lockup_html = lockup(size=16)
+
     st.markdown(
-        f"""
-        <div class="pt-hero">
-            <div class="pt-hero-title">{escape(DISPLAY_TITLE)}</div>
-        </div>
-        """,
+        '<div class="pt-topbar">'
+        '<div class="pt-topbar-left">'
+        f'<a href="?mode=Image" target="_self" class="pt-nav-btn {img_cls}">Image</a>'
+        f'<a href="?mode=Video" target="_self" class="pt-nav-btn {vid_cls}">Video</a>'
+        f'<a href="?mode=Audio" target="_self" class="pt-nav-btn {aud_cls}">Audio</a>'
+        '</div>'
+        f'{ws_links}'
+        '<div class="pt-topbar-right">'
+        f'<a href="?mode={mode or "Image"}" target="_self" class="vz-lockup" '
+        f'title="Vizualize — home">{brand_lockup_html}</a>'
+        '</div>'
+        '</div>'
+        f'{pt_bar}',
         unsafe_allow_html=True,
     )
 
-    media_columns = st.columns([0.9, 0.9, 4.2], gap="medium")
-    if media_columns[0].button(
-        "Image",
-        type="primary" if st.session_state.media_mode == "Image" else "secondary",
-        width="stretch",
-    ):
-        st.session_state.media_mode = "Image"
-    if media_columns[1].button(
-        "Video",
-        type="primary" if st.session_state.media_mode == "Video" else "secondary",
-        width="stretch",
-    ):
-        st.session_state.media_mode = "Video"
 
+@st.dialog("Library · Published postcards", width="large")
+def _render_library_dialog() -> None:
+    """Modal dialog listing every postcard published to the AR gallery.
 
-def render_top_action_bar() -> None:
-    workspace_columns = st.columns([1, 1], gap="medium")
-    if workspace_columns[0].button(
-        "Front artwork",
-        type="secondary",
-        width="stretch",
-    ):
-        st.session_state.workspace_page = FRONT_ARTWORK_WORKSPACE
-    if workspace_columns[1].button(
-        "Postcard back",
-        type="secondary",
-        width="stretch",
-    ):
-        st.session_state.workspace_page = POSTCARD_BACK_WORKSPACE
+    Reads the shared ``gallery.json`` manifest plus each slug's finalized
+    print-pair directory so users can preview the baked front/back TIFFs
+    and jump to the live gallery URL.  Triggered by the footer Library
+    pill (``?library=1``) and closed when the user clicks outside.
+    """
+    manifest = eightwall_publish.load_gallery_manifest()
+    public_url = eightwall_publish.gallery_public_url()
 
-    if st.session_state.workspace_page != FRONT_ARTWORK_WORKSPACE:
+    header_cols = st.columns([2, 1], gap="medium")
+    with header_cols[0]:
+        if public_url:
+            st.markdown(f"**Live gallery:** [{public_url}]({public_url})")
+            if "pages.dev" in public_url:
+                st.caption(
+                    "Tip: attach `vizualizeronline.com` in Cloudflare and set "
+                    "`AR_PUBLIC_DOMAIN` in `.env` to regenerate every QR."
+                )
+        else:
+            st.info(
+                "Gallery not deployed yet. Toggle **Deploy to Cloudflare** in "
+                "Step 2 and publish to get a live URL."
+            )
+        st.caption(
+            f"{len(manifest)} postcard(s) registered · "
+            f"folder `{eightwall_publish.GALLERY_DIR}`"
+        )
+
+    with header_cols[1]:
+        qr_path = eightwall_publish.gallery_qr_path()
+        if public_url and not qr_path.exists():
+            try:
+                eightwall_publish.generate_qr_png(public_url, qr_path)
+            except Exception:
+                pass
+        if qr_path.exists():
+            st.image(
+                load_preview_image(qr_path),
+                caption="Gallery QR",
+                width="stretch",
+            )
+            st.download_button(
+                "Download QR",
+                data=qr_path.read_bytes(),
+                file_name="vizualizer-ar-qr.png",
+                mime="image/png",
+                key="library_dl_gallery_qr",
+                width="stretch",
+            )
+
+    st.markdown("---")
+
+    if not manifest:
+        st.caption(
+            "No postcards published yet — finish Step 2 and press Publish."
+        )
         return
 
-    action_columns = st.columns([1.15, 1, 1, 1], gap="medium")
-    gallery_label = (
-        "Hide design gallery"
-        if st.session_state.show_design_gallery
-        else "Open design gallery"
-    )
-    if action_columns[0].button(
-        gallery_label,
-        type="secondary",
-        width="stretch",
-    ):
-        st.session_state.show_design_gallery = not st.session_state.show_design_gallery
+    # Newest-first: the gallery manifest is append-only, so reversing it
+    # surfaces the most-recently-registered entries at the top.  In-place
+    # overwrites (same slug) keep their original position — that's the
+    # only mild quirk, and matches the user's expectation that "this last
+    # publish is at the top" after a fresh Publish.
+    sorted_entries = list(reversed(manifest))
 
-    mode_buttons = [
-        ("New", "New design"),
-        ("Create Variations", "Variation"),
-        ("Edit Existing", "Edit an existing design"),
-    ]
-    for column, (mode_value, mode_label) in zip(action_columns[1:], mode_buttons):
-        if column.button(
-            mode_label,
-            type="secondary",
-            width="stretch",
-        ):
-            st.session_state.generation_mode = mode_value
+    for entry in sorted_entries:
+        slug = entry.get("slug", "")
+        title = entry.get("title", slug)
+        aspect = (entry.get("aspect_w", 1), entry.get("aspect_h", 1))
+        has_alpha = entry.get("overlay_has_alpha", False)
+        scan_url = f"{public_url.rstrip('/')}/#{slug}" if public_url else ""
+        with st.container(border=True):
+            head = st.columns([3, 1], gap="medium")
+            with head[0]:
+                st.markdown(f"**{escape(title)}**")
+                st.caption(
+                    f"`{slug}` · "
+                    f"{aspect[0]:.2f} × {aspect[1]:.2f} · "
+                    f"alpha {'yes' if has_alpha else 'no'}"
+                )
+                if scan_url:
+                    st.markdown(
+                        f'<a href="{scan_url}" target="_blank" rel="noopener" '
+                        f'style="display:inline-flex; align-items:center; gap:6px; '
+                        f'padding:3px 10px; margin-top:2px; '
+                        f'border-radius:999px; text-decoration:none !important; '
+                        f'border: 1px solid rgba(201,163,71,0.35); '
+                        f'color: var(--hot) !important; '
+                        f'font-family: SFMono-Regular, Menlo, monospace; '
+                        f'font-size: 11.5px;">'
+                        f'<span aria-hidden="true" style="width:6px; height:6px; '
+                        f'border-radius:50%; background: var(--hot); '
+                        f'box-shadow: 0 0 6px var(--hot-glow);"></span>'
+                        f'Open live</a>',
+                        unsafe_allow_html=True,
+                    )
+            with head[1]:
+                if st.button(
+                    "Remove",
+                    key=f"library_remove_{slug}",
+                    help="Unregister this postcard from the gallery.",
+                ):
+                    try:
+                        eightwall_publish.remove_experience_from_gallery(slug)
+                        st.success(f"Removed '{title}'.")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Could not remove: {exc}")
+
+            finalized_dir = eightwall_publish.finalized_pair_dir_for(slug)
+            front_tiff = finalized_dir / eightwall_publish.FINALIZED_FRONT_FILENAME
+            back_tiff = finalized_dir / eightwall_publish.FINALIZED_BACK_FILENAME
+            if front_tiff.exists() or back_tiff.exists():
+                pair_cols = st.columns(2, gap="medium")
+                with pair_cols[0]:
+                    if front_tiff.exists():
+                        st.image(
+                            load_preview_image(front_tiff),
+                            caption="Finalized front",
+                            width="stretch",
+                        )
+                        st.download_button(
+                            "Front TIFF",
+                            data=front_tiff.read_bytes(),
+                            file_name=f"{slug}_{eightwall_publish.FINALIZED_FRONT_FILENAME}",
+                            mime="image/tiff",
+                            key=f"library_dl_front_{slug}",
+                            width="stretch",
+                        )
+                with pair_cols[1]:
+                    if back_tiff.exists():
+                        st.image(
+                            load_preview_image(back_tiff),
+                            caption="Finalized back",
+                            width="stretch",
+                        )
+                        st.download_button(
+                            "Back TIFF",
+                            data=back_tiff.read_bytes(),
+                            file_name=f"{slug}_{eightwall_publish.FINALIZED_BACK_FILENAME}",
+                            mime="image/tiff",
+                            key=f"library_dl_back_{slug}",
+                            width="stretch",
+                        )
+
+
+def render_app_footer() -> None:
+    """Sticky-ish footer mirroring the top bar layout.
+
+    Hosts the Brand Lab link and Calm mode toggle that used to live in the
+    top bar's right cluster — keeps the header clean and groups the
+    app-level utilities at the bottom of the page.
+    """
+    params = st.query_params
+    mode = st.session_state.get("media_mode", "Image")
+    ws_param = params.get("ws")
+    ws_map_valid = {"postcard_back", "qr", "png", "front", "ar"}
+
+    calm_on = bool(st.session_state.get("calm_mode", False))
+    calm_cls = "is-on" if calm_on else ""
+    calm_label = "Calm on" if calm_on else "Calm mode"
+    calm_target = "0" if calm_on else "1"
+    calm_href_params: list[str] = []
+    if mode:
+        calm_href_params.append(f"mode={mode}")
+    if ws_param in ws_map_valid:
+        calm_href_params.append(f"ws={ws_param}")
+    if st.session_state.get("product_type"):
+        calm_href_params.append(f"pt={st.session_state.product_type}")
+    calm_href_params.append(f"calm={calm_target}")
+    calm_href = "?" + "&amp;".join(calm_href_params)
+
+    brand_lab_href_params: list[str] = []
+    if mode:
+        brand_lab_href_params.append(f"mode={mode}")
+    if ws_param in ws_map_valid:
+        brand_lab_href_params.append(f"ws={ws_param}")
+    if st.session_state.get("product_type"):
+        brand_lab_href_params.append(f"pt={st.session_state.product_type}")
+    brand_lab_href_params.append("page=brand-lab")
+    brand_lab_href = "?" + "&amp;".join(brand_lab_href_params)
+
+    library_href_params: list[str] = []
+    if mode:
+        library_href_params.append(f"mode={mode}")
+    if ws_param in ws_map_valid:
+        library_href_params.append(f"ws={ws_param}")
+    if st.session_state.get("product_type"):
+        library_href_params.append(f"pt={st.session_state.product_type}")
+    library_href_params.append("library=1")
+    library_href = "?" + "&amp;".join(library_href_params)
+
+    brand_lockup_html = lockup(size=14)
+
+    st.markdown(
+        '<div class="pt-footer">'
+        '<div class="pt-footer-left">'
+        f'<span class="pt-footer-mark">{brand_lockup_html}</span>'
+        '<span class="pt-footer-tag">Vizualize</span>'
+        '</div>'
+        '<div class="pt-footer-center"></div>'
+        '<div class="pt-footer-right">'
+        f'<a href="{library_href}" target="_self" class="pt-library-pill" '
+        f'title="Library — every published postcard">Library</a>'
+        f'<a href="{brand_lab_href}" target="_self" class="pt-brand-pill" '
+        f'title="Brand Lab — preview all Vizualize marks">Brand</a>'
+        f'<a href="{calm_href}" target="_self" class="pt-calm-pill {calm_cls}" '
+        f'title="Toggle ambient motion">{calm_label}</a>'
+        '</div>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
 
 
 def render_video_workspace_coming_soon() -> None:
@@ -660,6 +3343,7 @@ def render_video_workspace_coming_soon() -> None:
     )
 
 
+@st.cache_data(ttl=120, show_spinner=False)
 def build_video_source_items() -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
@@ -670,6 +3354,35 @@ def build_video_source_items() -> list[dict[str, Any]]:
             continue
         seen_paths.add(source_path)
         items.append({**item, "video_source_group": "Final slogan exports"})
+
+    for rec in load_recent_image_records(
+        output_dir=(OUTPUTS_DIR, SCREEN_PRINT_OUTPUTS_DIR, STICKER_OUTPUTS_DIR, LEGACY_OUTPUTS_DIR),
+        history_limit=48,
+        image_limit=96,
+        design_surface="front_artwork",
+    ):
+        if rec.get("image_kind") != "final":
+            continue
+        source_path = str(Path(rec["image_path"]).resolve())
+        if source_path in seen_paths:
+            continue
+        seen_paths.add(source_path)
+        folder_name = rec.get("generation_folder_name", Path(source_path).parent.name)
+        items.append(
+            {
+                "id": f"video_recent_final:{source_path}",
+                "kind": "recent_front_export",
+                "label": rec.get("label", folder_name),
+                "source_path": source_path,
+                "folder_name": folder_name,
+                "folder_path": rec.get("generation_folder_path", str(Path(source_path).parent)),
+                "metadata_path": rec.get("metadata_path", ""),
+                "postcard_code": sanitize_filename_base(rec.get("file_base", "") or folder_name),
+                "title": folder_name,
+                "display_prompt_summary": rec.get("prompt_summary", ""),
+                "video_source_group": "Recent front exports",
+            }
+        )
 
     _, library_postcards = list_final_postcard_designs()
     for postcard in library_postcards:
@@ -697,34 +3410,143 @@ def build_video_source_items() -> list[dict[str, Any]]:
     return items
 
 
-def load_recent_video_runs(limit: int | None = 8) -> list[dict[str, Any]]:
-    runs = load_recent_generation_history(output_dir=OUTPUTS_VIDEO_DIR, limit=limit)
-    return [
-        run
-        for run in runs
-        if run.get("design_surface") == "video_animation"
-        and run.get("output_paths")
-    ]
+@st.cache_data(ttl=120, show_spinner=False)
+def load_all_video_runs() -> list[dict[str, Any]]:
+    """Scan every video output directory for ``*_metadata.json`` files and
+    return the parsed metadata records, newest first.
+
+    Each record corresponds to one AR animation/video run.  We include runs
+    across Postcard, Sticker, and Screen print product surfaces.
+    """
+    roots: list[Path] = []
+    scan_roots = (
+        OUTPUTS_VIDEO_DIR,
+        OUTPUTS_VIDEO_STICKER_DIR,
+        OUTPUTS_VIDEO_SCREEN_PRINT_DIR,
+        LEGACY_OUTPUTS_VIDEO_DIR,
+    )
+    for root in scan_roots:
+        if root is None:
+            continue
+        try:
+            if root.exists():
+                roots.append(root)
+        except OSError:
+            continue
+
+    runs: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+
+    for root in roots:
+        for meta_path in root.rglob("*_metadata.json"):
+            try:
+                if not meta_path.is_file():
+                    continue
+            except OSError:
+                continue
+            resolved = str(meta_path.resolve())
+            if resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+            try:
+                payload = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            surface = str(payload.get("design_surface", "")).strip().lower()
+            if surface and not surface.startswith("video"):
+                continue
+            # Keep surface-less entries only if they at least expose a video
+            # output path — avoids pulling in unrelated metadata files.
+            if not surface:
+                outputs = payload.get("output_paths") or []
+                if not (isinstance(outputs, list) and any(
+                    str(p).lower().endswith((".mp4", ".mov", ".webm")) for p in outputs
+                )):
+                    continue
+            payload.setdefault("metadata_path", resolved)
+            runs.append(payload)
+
+    def _sort_key(entry: dict[str, Any]) -> str:
+        return str(entry.get("timestamp") or entry.get("generation_folder_name") or "")
+
+    runs.sort(key=_sort_key, reverse=True)
+    return runs
 
 
-def get_selected_video_run(video_runs: list[dict[str, Any]]) -> dict[str, Any] | None:
-    selected_metadata_path = st.session_state.get("video_selected_animation_metadata_path", "")
-    if selected_metadata_path:
-        for run in video_runs:
-            if run.get("metadata_path") == selected_metadata_path:
-                return run
+def get_selected_video_run(runs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the run currently selected in the video workspace (for the
+    edit / extend panel), or ``None`` if nothing is selected.
+    """
+    target = str(st.session_state.get("video_selected_animation_metadata_path", "") or "").strip()
+    if not target:
+        return None
+    target_norm = str(Path(target).resolve()) if target else ""
+    for run in runs:
+        meta_path = str(run.get("metadata_path", "") or "")
+        if not meta_path:
+            continue
+        try:
+            meta_resolved = str(Path(meta_path).resolve())
+        except OSError:
+            meta_resolved = meta_path
+        if meta_resolved == target_norm or meta_path == target:
+            return run
+    return None
 
-    latest_run = st.session_state.latest_video_run
-    if latest_run and latest_run.get("metadata"):
-        return latest_run["metadata"]
 
-    return video_runs[0] if video_runs else None
+@st.fragment(run_every=2)
+def _video_generation_monitor() -> None:
+    """Auto-refreshing fragment that polls background video generation status."""
+    try:
+        sid = _get_session_id()
+        task = get_task_status(sid)
+        if task is None:
+            return
+        if task["status"] == "running":
+            progress_val = max(0.0, min(1.0, task["progress"]))
+            st.progress(progress_val, text=task["message"] or "Generating...")
+        elif task["status"] == "completed":
+            result = task["result"]
+            if result:
+                st.session_state.latest_video_run = result
+                st.session_state.status_message = "AR animation saved."
+                st.session_state.status_level = "success"
+                vid_path = result.get("video_path", "")
+                if vid_path and Path(vid_path).exists():
+                    st.video(vid_path)
+            clear_task(sid)
+            st.rerun()
+        elif task["status"] == "failed":
+            st.error(f"Video generation failed: {task['error']}")
+            clear_task(sid)
+    except Exception as exc:
+        st.warning(f"Could not update generation status: {exc}")
 
 
-def render_video_workspace(api_key: str, gemini_api_key: str) -> None:
+def render_video_workspace(
+    api_key: str,
+    gemini_api_key: str,
+    xai_api_key: str = "",
+    kling_access_key: str = "",
+    kling_secret_key: str = "",
+    fal_key: str = "",
+) -> None:
     video_sources = build_video_source_items()
-    video_runs = load_recent_video_runs(limit=12)
-    if st.session_state.get("video_asset_type") not in {"Postcard", "Sticker"}:
+    all_video_runs = load_all_video_runs()
+    video_runs = all_video_runs
+    _product_type = st.session_state.get("product_type", "Postcard")
+    _vid_out = video_output_dir_for_product(_product_type)
+    if _product_type == "Postcard":
+        st.session_state.video_asset_type = "Postcard"
+    elif _product_type == "Sticker":
+        st.session_state.video_asset_type = "Sticker"
+    elif is_screen_print_product(_product_type):
+        st.session_state.video_asset_type = "Screen print"
+    else:
+        st.session_state.video_asset_type = "Postcard"
+    if st.session_state.get("video_asset_type") not in {"Postcard", "Sticker", "Screen print"}:
         st.session_state.video_asset_type = "Postcard"
     model_details = get_video_model_by_label(st.session_state.video_model_label)
     video_size_options = get_video_size_options_for_model(model_details)
@@ -738,16 +3560,17 @@ def render_video_workspace(api_key: str, gemini_api_key: str) -> None:
     chroma_hex = CHROMA_KEY_OPTIONS[st.session_state.video_chroma_key_color]
     source_lookup = {item["id"]: item for item in video_sources}
 
-    video_layout = st.columns([0.82, 1.78, 0.9], gap="large")
+    selected_source: dict[str, Any] | None = None
+    stage_preview: Image.Image | None = None
+    composed_prompt = ""
+    source_label = "selected source"
+
+    video_layout = st.columns([1.08, 2.36, 0.72], gap="large")
+
+    # ── LEFT COLUMN: setup + source + prompt + generate ─────────────────────
     with video_layout[0]:
         with st.container(border=True):
             st.markdown('<div class="pt-rail-title">Animation setup</div>', unsafe_allow_html=True)
-            st.segmented_control(
-                "Asset",
-                options=["Postcard", "Sticker"],
-                key="video_asset_type",
-                width="stretch",
-            )
             st.selectbox(
                 "Model",
                 options=get_video_model_labels(),
@@ -762,47 +3585,46 @@ def render_video_workspace(api_key: str, gemini_api_key: str) -> None:
                 st.session_state.video_resolution = resolution_options[0]
             resolved_output_size = resolve_video_output_size(model_details, st.session_state.video_resolution)
             st.session_state.video_output_size = resolved_output_size
-            st.caption(f"{model_details['provider']} | {model_details['note']}")
+            duration_options = get_video_duration_options_for_model(model_details)
+            prev_duration = int(st.session_state.video_duration_seconds)
+            prev_model_label = st.session_state.get("video_model_label_prev", "")
+            current_model_label = st.session_state.video_model_label
+            model_changed = bool(prev_model_label) and prev_model_label != current_model_label
+            st.session_state.video_model_label_prev = current_model_label
+            if model_changed:
+                st.session_state.video_duration_seconds = max(duration_options)
+            elif prev_duration not in duration_options:
+                st.session_state.video_duration_seconds = max(duration_options)
+            _duration_help = (
+                "Grok Video supports up to 15s per generation. After it's ready, extend by 8 or 10s from the Extend tab."
+                if model_details.get("provider") == "xAI"
+                else None
+            )
             st.selectbox(
-                "Duration",
-                options=VIDEO_DURATION_OPTIONS,
+                "Duration (seconds)",
+                options=duration_options,
                 key="video_duration_seconds",
-                help="OpenAI Sora jobs support fixed duration values.",
+                help=_duration_help,
             )
-            st.selectbox(
-                "Motion",
-                options=VIDEO_MOTION_OPTIONS,
-                key="video_motion_intensity",
-                help="Controls how energetic the animation prompt should be.",
-            )
-            st.selectbox(
-                "Camera motion",
-                options=VIDEO_CAMERA_MOTION_OPTIONS,
-                key="video_camera_motion",
-                help="Controls the camera movement direction in the prompt.",
-            )
+            st.selectbox("Motion", options=VIDEO_MOTION_OPTIONS, key="video_motion_intensity")
+            st.markdown('<hr class="pt-rail-divider">', unsafe_allow_html=True)
             st.selectbox(
                 "Chroma key color",
                 options=list(CHROMA_KEY_OPTIONS.keys()),
                 key="video_chroma_key_color",
-                help="Pick the key color that is safest for the selected artwork.",
             )
-            st.selectbox(
-                "Resolution",
-                options=resolution_options,
-                key="video_resolution",
-                help="Only resolutions supported by the selected model are shown.",
-            )
+            st.selectbox("Resolution", options=resolution_options, key="video_resolution")
             st.caption(f"Output stage size: `{st.session_state.video_output_size}`")
             st.toggle("Loop mode", key="video_loop_mode")
             st.toggle("AR safe framing", key="video_ar_safe_framing")
-            st.toggle(
-                "Intense AR Animation",
-                key="video_intense_ar_animation",
-                help="Allows a bigger AR moment with more action emerging outside the postcard or sticker.",
-            )
-
-            if model_details["provider"] == "Google" and not model_details["enabled"]:
+            st.toggle("Intense AR animation", key="video_intense_ar_animation")
+            st.toggle("Interactive breakout mode", key="video_interactive_breakout")
+            if st.session_state.video_interactive_breakout:
+                st.caption(
+                    "Subject pops out of the artwork in a cool interactive "
+                    "experience. Best with Grok, 15s, High motion."
+                )
+            if not model_details["enabled"]:
                 st.warning(
                     "This provider is visible in the tool, but generation wiring is not enabled for it yet."
                 )
@@ -810,23 +3632,31 @@ def render_video_workspace(api_key: str, gemini_api_key: str) -> None:
                 st.warning("GEMINI_API_KEY is missing.")
             elif model_details["provider"] == "OpenAI" and not api_key:
                 st.warning("OPENAI_API_KEY is missing.")
+            elif model_details["provider"] == "xAI" and not xai_api_key:
+                st.warning("XAI_API_KEY is missing.")
+            elif model_details["provider"] == "Kling" and (not kling_access_key or not kling_secret_key):
+                st.warning("KLING_ACCESS_KEY and KLING_SECRET_KEY are required.")
+            elif model_details["provider"] == "fal" and not fal_key:
+                st.warning("FAL_KEY is required for Seedance 2.0.")
 
-    with video_layout[1]:
         with st.container(border=True):
-            render_section_heading("Video", "AR animation generator", "")
-            selected_source: dict[str, Any] | None = None
-            stage_preview: Image.Image | None = None
-            source_label = "selected source"
-
             if st.session_state.video_asset_type == "Sticker":
                 uploaded_sticker = st.file_uploader(
                     "Upload sticker artwork",
                     type=sorted(extension.lstrip(".") for extension in REFERENCE_IMAGE_EXTENSIONS),
                     key="video_sticker_upload",
-                    help="Use a transparent PNG when possible so the real sticker shape is preserved on the chroma stage.",
+                    help="Upload a sticker image. Enable background removal below if the image has a solid background.",
+                )
+                st.toggle(
+                    "Remove background",
+                    key="sticker_remove_bg",
+                    help="Strip the white or solid background so only the sticker shape sits on the chroma stage.",
                 )
                 if uploaded_sticker:
                     sticker_image = Image.open(uploaded_sticker)
+                    if st.session_state.sticker_remove_bg:
+                        with st.spinner("Removing background..."):
+                            sticker_image = remove_sticker_background(sticker_image)
                     sticker_title = Path(uploaded_sticker.name).stem
                     source_label = uploaded_sticker.name
                     selected_source = {
@@ -846,13 +3676,58 @@ def render_video_workspace(api_key: str, gemini_api_key: str) -> None:
                 else:
                     st.info("Upload a sticker artwork image to preview and generate animation.")
             else:
-                if not video_sources:
-                    st.info("Add front postcard designs before generating AR animation references, or switch to Sticker and upload artwork.")
+                _tw, _th = artwork_target_pixels(_product_type)
+                if is_screen_print_product(_product_type):
+                    _upload_label = "Upload screen print artwork"
+                elif is_sticker_product(_product_type):
+                    _upload_label = "Upload sticker artwork"
                 else:
+                    _upload_label = "Upload postcard artwork"
+                uploaded_postcard_file = st.file_uploader(
+                    _upload_label,
+                    type=sorted(ext.lstrip(".") for ext in REFERENCE_IMAGE_EXTENSIONS),
+                    key="video_postcard_upload",
+                    help="Upload any image file to use as the AR animation source.",
+                )
+                if uploaded_postcard_file:
+                    uploaded_image = Image.open(uploaded_postcard_file)
+                    upload_title = Path(uploaded_postcard_file.name).stem
+                    source_label = uploaded_postcard_file.name
+                    selected_source = {
+                        "id": f"uploaded_postcard:{sanitize_filename_base(upload_title)}",
+                        "kind": "uploaded",
+                        "label": uploaded_postcard_file.name,
+                        "title": upload_title,
+                        "postcard_code": sanitize_filename_base(upload_title),
+                        "video_asset_type": str(st.session_state.video_asset_type).lower(),
+                        "video_source_group": "Uploaded file",
+                        "display_prompt_summary": upload_title,
+                    }
+                    try:
+                        if uploaded_image.size != (_tw, _th):
+                            uploaded_image = uploaded_image.resize(
+                                (_tw, _th), Image.Resampling.LANCZOS
+                            )
+                        stage_preview = create_ar_stage_reference(
+                            uploaded_image,
+                            chroma_hex,
+                            stage_size=parse_video_size(st.session_state.video_output_size),
+                        )
+                    except Exception as exc:
+                        st.error(f"Could not process uploaded image: {exc}")
+                        selected_source = None
+                        stage_preview = None
+                elif video_sources:
                     if st.session_state.video_source_id not in source_lookup:
                         st.session_state.video_source_id = video_sources[0]["id"]
+                    if is_screen_print_product(_product_type):
+                        _src_title = "Artwork source"
+                    elif is_sticker_product(_product_type):
+                        _src_title = "Sticker source"
+                    else:
+                        _src_title = "Postcard source"
                     st.selectbox(
-                        "Postcard source",
+                        _src_title,
                         options=list(source_lookup.keys()),
                         key="video_source_id",
                         format_func=lambda item_id: (
@@ -861,7 +3736,7 @@ def render_video_workspace(api_key: str, gemini_api_key: str) -> None:
                         ),
                     )
                     selected_source = source_lookup[st.session_state.video_source_id]
-                    source_label = selected_source.get("label", "selected postcard")
+                    source_label = selected_source.get("label", "selected artwork")
                     try:
                         selected_image = load_qr_front_source_image(selected_source)
                         stage_preview = create_ar_stage_reference(
@@ -873,17 +3748,20 @@ def render_video_workspace(api_key: str, gemini_api_key: str) -> None:
                         st.error(f"Could not load the selected video source: {exc}")
                         selected_source = None
                         stage_preview = None
+                else:
+                    st.info("Upload an image above or generate front artwork to get started.")
 
             composed_prompt = build_ar_video_prompt(
                 st.session_state.video_prompt,
                 st.session_state.video_chroma_key_color,
                 source_label,
                 motion_intensity=st.session_state.video_motion_intensity,
-                camera_motion=st.session_state.video_camera_motion,
                 loop_mode=bool(st.session_state.video_loop_mode),
                 ar_safe_framing=bool(st.session_state.video_ar_safe_framing),
                 asset_type=st.session_state.video_asset_type,
                 intense_ar_animation=bool(st.session_state.video_intense_ar_animation),
+                provider=model_details.get("provider", ""),
+                interactive_breakout=bool(st.session_state.video_interactive_breakout),
             )
             render_video_director_prompt_builder(
                 api_key,
@@ -892,11 +3770,12 @@ def render_video_workspace(api_key: str, gemini_api_key: str) -> None:
                     "asset_type": st.session_state.video_asset_type,
                     "source_label": source_label,
                     "motion_intensity": st.session_state.video_motion_intensity,
-                    "camera_motion": st.session_state.video_camera_motion,
+                    "camera_motion": "None",
                     "chroma_key_color": st.session_state.video_chroma_key_color,
                     "loop_mode": bool(st.session_state.video_loop_mode),
                     "ar_safe_framing": bool(st.session_state.video_ar_safe_framing),
                     "intense_ar_animation": bool(st.session_state.video_intense_ar_animation),
+                    "interactive_breakout": bool(st.session_state.video_interactive_breakout),
                 },
             )
             apply_pending_field_update("video_prompt")
@@ -906,18 +3785,21 @@ def render_video_workspace(api_key: str, gemini_api_key: str) -> None:
                 height=130,
                 placeholder="Example: Make the character wave, water splash forward, and small details come alive.",
             )
+            _vid_ctx = "video_animation_seedance" if model_details.get("provider") == "fal" else "video_animation"
+            render_prepare_prompt_controls("video_prompt", api_key, context=_vid_ctx)
             render_voice_input_controls("video_prompt", "Video prompt", api_key)
-            if stage_preview:
-                st.image(stage_preview, caption="AR stage preview with chroma-key sides", width="stretch")
-            with st.expander("Prompt sent to video model", expanded=False):
+            with st.expander("Prompt", expanded=False):
                 st.code(composed_prompt, language="text")
 
             generate_disabled = (
                 not model_details["enabled"]
                 or selected_source is None
                 or stage_preview is None
+                or is_running(_get_session_id())
                 or (model_details["provider"] == "OpenAI" and not api_key)
                 or (model_details["provider"] == "Google" and not gemini_api_key)
+                or (model_details["provider"] == "xAI" and not xai_api_key)
+                or (model_details["provider"] == "fal" and not fal_key)
             )
             if st.button(
                 "Generate AR animation",
@@ -925,87 +3807,138 @@ def render_video_workspace(api_key: str, gemini_api_key: str) -> None:
                 width="stretch",
                 disabled=generate_disabled,
             ):
-                generation_started_at = time.time()
-                with st.status("Generating AR animation...", expanded=False) as status_box:
-                    progress_bar = st.progress(3, text="0%")
-
-                    def update_video_progress(message: str) -> None:
-                        _ = message
-                        elapsed_seconds = int(time.time() - generation_started_at)
-                        estimated_seconds = max(240, int(st.session_state.video_duration_seconds) * 45)
-                        progress_value = min(95, 8 + int((elapsed_seconds / estimated_seconds) * 82))
-                        progress_bar.progress(
-                            progress_value,
-                            text=f"{progress_value}%",
-                        )
-
-                    try:
-                        with openai_status_updates(update_video_progress):
-                            if model_details["provider"] == "Google":
-                                run_google_veo_generation(
-                                    gemini_api_key=gemini_api_key,
-                                    model_details=model_details,
-                                    selected_source=selected_source,
-                                    stage_reference=stage_preview,
-                                    prompt=composed_prompt,
-                                    duration_seconds=int(st.session_state.video_duration_seconds),
-                                    output_size=st.session_state.video_output_size,
-                                    chroma_key_name=st.session_state.video_chroma_key_color,
-                                    chroma_key_hex=chroma_hex,
-                                    motion_intensity=st.session_state.video_motion_intensity,
-                                    camera_motion=st.session_state.video_camera_motion,
-                                    resolution_label=st.session_state.video_resolution,
-                                    loop_mode=bool(st.session_state.video_loop_mode),
-                                    ar_safe_framing=bool(st.session_state.video_ar_safe_framing),
-                                    asset_type=st.session_state.video_asset_type,
-                                    intense_ar_animation=bool(st.session_state.video_intense_ar_animation),
-                                )
-                            else:
-                                run_openai_video_generation(
-                                    api_key=api_key,
-                                    model_details=model_details,
-                                    selected_source=selected_source,
-                                    stage_reference=stage_preview,
-                                    prompt=composed_prompt,
-                                    duration_seconds=int(st.session_state.video_duration_seconds),
-                                    output_size=st.session_state.video_output_size,
-                                    chroma_key_name=st.session_state.video_chroma_key_color,
-                                    chroma_key_hex=chroma_hex,
-                                    motion_intensity=st.session_state.video_motion_intensity,
-                                    camera_motion=st.session_state.video_camera_motion,
-                                    resolution_label=st.session_state.video_resolution,
-                                    loop_mode=bool(st.session_state.video_loop_mode),
-                                    ar_safe_framing=bool(st.session_state.video_ar_safe_framing),
-                                    asset_type=st.session_state.video_asset_type,
-                                    intense_ar_animation=bool(st.session_state.video_intense_ar_animation),
-                                )
-                        progress_bar.progress(100, text="100%")
-                        status_box.update(label="AR animation saved", state="complete", expanded=False)
-                        st.rerun()
-                    except Exception as exc:
-                        progress_bar.progress(100, text="Failed")
-                        status_box.update(label="Video generation failed", state="error", expanded=True)
-                        st.session_state.status_message = f"Video generation failed: {exc}"
-                        st.session_state.status_level = "error"
-                        st.error(st.session_state.status_message)
-
-            selected_video_run = get_selected_video_run(video_runs)
-            if selected_video_run:
-                render_video_edit_extend_panel(
-                    selected_video_run,
-                    api_key=api_key,
-                    gemini_api_key=gemini_api_key,
+                _gen_kwargs: dict[str, Any] = dict(
+                    model_details=model_details,
+                    selected_source=selected_source,
+                    stage_reference=stage_preview,
+                    prompt=composed_prompt,
+                    duration_seconds=int(st.session_state.video_duration_seconds),
+                    output_size=st.session_state.video_output_size,
+                    chroma_key_name=st.session_state.video_chroma_key_color,
+                    chroma_key_hex=chroma_hex,
+                    motion_intensity=st.session_state.video_motion_intensity,
+                    resolution_label=st.session_state.video_resolution,
+                    loop_mode=bool(st.session_state.video_loop_mode),
+                    ar_safe_framing=bool(st.session_state.video_ar_safe_framing),
+                    asset_type=st.session_state.video_asset_type,
+                    intense_ar_animation=bool(st.session_state.video_intense_ar_animation),
+                    interactive_breakout=bool(st.session_state.video_interactive_breakout),
+                    update_session_state=False,
+                    video_output_dir=_vid_out,
                 )
+                if model_details["provider"] == "Google":
+                    _gen_kwargs["gemini_api_key"] = gemini_api_key
+                    _target_fn = run_google_veo_generation
+                elif model_details["provider"] == "xAI":
+                    _gen_kwargs["xai_api_key"] = xai_api_key
+                    _target_fn = run_xai_grok_video_generation
+                elif model_details["provider"] == "Kling":
+                    _gen_kwargs["kling_access_key"] = kling_access_key
+                    _gen_kwargs["kling_secret_key"] = kling_secret_key
+                    _target_fn = run_kling_video_generation
+                elif model_details["provider"] == "fal":
+                    _gen_kwargs["fal_key"] = fal_key
+                    _target_fn = run_seedance_video_generation
+                else:
+                    _gen_kwargs["api_key"] = api_key
+                    _target_fn = run_openai_video_generation
 
+                _extra_steps: list[dict[str, Any]] = []
+
+                sid = _get_session_id()
+
+                def _threaded_gen(
+                    target_fn: Any = _target_fn,
+                    gen_kwargs: dict[str, Any] = _gen_kwargs,
+                    session_id: str = sid,
+                ) -> dict[str, Any]:
+                    def _status_cb(msg: str) -> None:
+                        update_task_progress(session_id, msg)
+                    with openai_status_updates(_status_cb):
+                        return target_fn(**gen_kwargs)
+
+                start_video_generation(
+                    session_id=sid,
+                    target_fn=_threaded_gen,
+                    kwargs={},
+                    extra_steps=_extra_steps,
+                )
+                st.rerun()
+
+    # ── MIDDLE COLUMN: previews + output + edit/extend ──────────────────────
+    with video_layout[1]:
+        with st.container(border=True):
+            if st.session_state.show_video_gallery:
+                render_video_full_gallery(all_video_runs)
+            else:
+                render_section_heading("Video", "AR animation generator", "")
+
+                if stage_preview:
+                    st.image(stage_preview, caption="AR stage preview with chroma-key sides", width="stretch")
+
+                _video_generation_monitor()
+
+                if st.session_state.latest_video_run:
+                    render_latest_video_run(st.session_state.latest_video_run)
+                elif not is_running(_get_session_id()):
+                    st.info("Generated animation previews and files will appear here.")
+
+                selected_video_run = get_selected_video_run(all_video_runs)
+                if selected_video_run:
+                    render_video_edit_extend_panel(
+                        selected_video_run,
+                        api_key=api_key,
+                        gemini_api_key=gemini_api_key,
+                        xai_api_key=xai_api_key,
+                    )
+
+    # ── RIGHT COLUMN: gallery / history ─────────────────────────────────────
     with video_layout[2]:
         with st.container(border=True):
-            st.markdown('<div class="pt-panel-title">Video output</div>', unsafe_allow_html=True)
-            st.caption(f"Folder: `{OUTPUTS_VIDEO_DIR.resolve()}`")
-            if st.session_state.latest_video_run:
-                render_latest_video_run(st.session_state.latest_video_run)
-            else:
-                st.info("Generated animation previews and files will appear here.")
-            render_recent_video_runs(video_runs)
+            st.markdown('<div class="pt-panel-title">Video history</div>', unsafe_allow_html=True)
+            _vg_btn = (
+                "Close full gallery" if st.session_state.show_video_gallery else "Open full gallery"
+            )
+            if st.button(_vg_btn, key="video_open_full_gallery", width="stretch"):
+                st.session_state.show_video_gallery = not st.session_state.show_video_gallery
+                st.rerun()
+            st.caption(f"Folder: `{_vid_out.resolve()}`")
+
+            saved_video_runs = [r for r in all_video_runs if r.get("bookmarked")]
+            vid_tabs = st.tabs(["Recent", f"Saved ({len(saved_video_runs)})"])
+            with vid_tabs[0]:
+                render_recent_video_runs(video_runs, key_prefix="vid_recent", limit=10)
+            with vid_tabs[1]:
+                render_recent_video_runs(saved_video_runs, key_prefix="vid_saved", limit=20)
+
+
+def _normalize_openai_video_status(video_job: Any) -> str:
+    """OpenAI SDK may return status as str or enum; normalize for comparisons."""
+    raw = getattr(video_job, "status", None)
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw.strip().lower()
+    val = getattr(raw, "value", None)
+    if val is not None:
+        return str(val).strip().lower()
+    return str(raw).strip().lower()
+
+
+def _openai_video_job_error_message(video_job: Any) -> str:
+    err = getattr(video_job, "error", None)
+    if err is None:
+        return ""
+    if isinstance(err, dict):
+        return str(err.get("message") or err.get("code") or err)
+    msg = getattr(err, "message", None)
+    code = getattr(err, "code", None)
+    parts = [p for p in (code, msg) if p is not None]
+    return " ".join(str(p) for p in parts) if parts else str(err)
+
+
+_OPENAI_VIDEO_DONE_STATUSES = frozenset({"completed", "succeeded", "complete"})
+_OPENAI_VIDEO_FAILED_STATUSES = frozenset({"failed", "cancelled", "canceled", "expired"})
 
 
 def run_openai_video_generation(
@@ -1019,13 +3952,17 @@ def run_openai_video_generation(
     chroma_key_name: str,
     chroma_key_hex: str,
     motion_intensity: str,
-    camera_motion: str,
     resolution_label: str,
     loop_mode: bool,
     ar_safe_framing: bool,
     asset_type: str,
     intense_ar_animation: bool,
-) -> None:
+    export_paths: Any | None = None,
+    metadata_overrides: dict[str, Any] | None = None,
+    update_session_state: bool = True,
+    video_output_dir: Path | None = None,
+    **_kwargs: Any,
+) -> dict[str, Any]:
     client = build_openai_client(api_key)
     base_name = "_".join(
         part
@@ -1036,12 +3973,21 @@ def run_openai_video_generation(
         ]
         if part
     ) or "ar_postcard_animation"
-    paths = build_video_export_paths(base_name)
+    _vout = video_output_dir if video_output_dir is not None else OUTPUTS_VIDEO_DIR
+    paths = export_paths or build_video_export_paths(base_name, output_dir=_vout)
     emit_openai_status("Saving AR stage reference...")
     stage_reference.save(paths.stage_reference_path, format="PNG")
+    # Sora API only allows 4 / 8 / 12 second clips (SDK VideoSeconds). Clamp stale UI values.
+    _sora_sec = int(duration_seconds)
+    if str(model_details.get("api_model", "")).startswith("sora-2"):
+        _sora_ok = (4, 8, 12)
+        if _sora_sec not in _sora_ok:
+            _lte = [x for x in _sora_ok if x <= _sora_sec]
+            _sora_sec = max(_lte) if _lte else 12
+            duration_seconds = _sora_sec
     emit_openai_status(
-        f"Creating {model_details['label']} video job at {output_size}. "
-        "This can take a few minutes."
+        f"Creating {model_details['label']} video job at {output_size}, {duration_seconds}s. "
+        "Submitting to the API (first call may block up to ~5 minutes) — still working…"
     )
     video_job = call_openai_with_retry(
         "Sora video job creation",
@@ -1049,7 +3995,7 @@ def run_openai_video_generation(
             model=model_details["api_model"],
             prompt=prompt,
             input_reference=paths.stage_reference_path,
-            seconds=duration_seconds,
+            seconds=str(duration_seconds),
             size=output_size,
             timeout=300,
         ),
@@ -1060,15 +4006,21 @@ def run_openai_video_generation(
     if not video_id:
         raise RuntimeError("Sora video job did not return a video id.")
 
-    status = getattr(video_job, "status", "created") or "created"
+    status_norm = _normalize_openai_video_status(video_job) or "queued"
     started_at = time.time()
-    while status not in {"completed", "succeeded"}:
+    while status_norm not in _OPENAI_VIDEO_DONE_STATUSES:
         elapsed = format_elapsed_time(time.time() - started_at)
+        prog = getattr(video_job, "progress", None)
+        prog_part = f" ~{prog}%" if isinstance(prog, int) else ""
         emit_openai_status(
-            f"Sora job `{video_id}` status: {status}. Still working... ({elapsed})"
+            f"Sora job `{video_id}` status: {status_norm}{prog_part}. Still working... ({elapsed})"
         )
-        if status in {"failed", "cancelled", "canceled", "expired"}:
-            raise RuntimeError(f"Sora video job ended with status `{status}`.")
+        if status_norm in _OPENAI_VIDEO_FAILED_STATUSES:
+            err_msg = _openai_video_job_error_message(video_job)
+            raise RuntimeError(
+                f"Sora video job ended with status `{status_norm}`."
+                + (f" {err_msg}" if err_msg else "")
+            )
         if time.time() - started_at > 1800:
             raise RuntimeError(
                 "Sora video job is still running after 30 minutes. Try checking the OpenAI dashboard or generating a shorter/lower-resolution clip."
@@ -1079,7 +4031,7 @@ def run_openai_video_generation(
             lambda: client.videos.retrieve(video_id, timeout=120),
             max_attempts=3,
         )
-        status = getattr(video_job, "status", "") or status
+        status_norm = _normalize_openai_video_status(video_job) or status_norm
 
     emit_openai_status(f"Sora job `{video_id}` completed. Downloading video...")
     content = call_openai_with_retry(
@@ -1106,10 +4058,10 @@ def run_openai_video_generation(
         "provider": model_details["provider"],
         "api_model": model_details["api_model"],
         "video_id": video_id,
-        "video_status": status or "completed",
+        "video_status": status_norm or "completed",
         "duration_seconds": duration_seconds,
         "motion_intensity": motion_intensity,
-        "camera_motion": camera_motion,
+        "camera_motion": "None",
         "resolution_label": resolution_label,
         "output_size": output_size,
         "chroma_key_name": chroma_key_name,
@@ -1117,6 +4069,7 @@ def run_openai_video_generation(
         "loop_mode": loop_mode,
         "ar_safe_framing": ar_safe_framing,
         "asset_type": asset_type,
+        "product_type": asset_type,
         "intense_ar_animation": intense_ar_animation,
         "prompt": prompt,
         "selected_source": selected_source,
@@ -1133,8 +4086,10 @@ def run_openai_video_generation(
             ]
         ),
     }
+    if metadata_overrides:
+        metadata_payload.update(metadata_overrides)
     save_generation_metadata(paths.metadata_path, metadata_payload)
-    st.session_state.latest_video_run = {
+    result = {
         "generation_folder_path": str(paths.generation_dir.resolve()),
         "video_path": str(paths.video_path.resolve()),
         "thumbnail_path": str(paths.thumbnail_path.resolve()),
@@ -1142,8 +4097,11 @@ def run_openai_video_generation(
         "metadata_path": str(paths.metadata_path.resolve()),
         "metadata": metadata_payload,
     }
-    st.session_state.status_message = f"Saved AR animation into {paths.generation_dir.resolve()}."
-    st.session_state.status_level = "success"
+    if update_session_state:
+        st.session_state.latest_video_run = result
+        st.session_state.status_message = f"Saved AR animation into {paths.generation_dir.resolve()}."
+        st.session_state.status_level = "success"
+    return result
 
 
 def run_google_veo_generation(
@@ -1157,13 +4115,17 @@ def run_google_veo_generation(
     chroma_key_name: str,
     chroma_key_hex: str,
     motion_intensity: str,
-    camera_motion: str,
     resolution_label: str,
     loop_mode: bool,
     ar_safe_framing: bool,
     asset_type: str,
     intense_ar_animation: bool,
-) -> None:
+    export_paths: Any | None = None,
+    metadata_overrides: dict[str, Any] | None = None,
+    update_session_state: bool = True,
+    video_output_dir: Path | None = None,
+    **_kwargs: Any,
+) -> dict[str, Any]:
     try:
         from google import genai
         from google.genai import types
@@ -1182,33 +4144,12 @@ def run_google_veo_generation(
         ]
         if part
     ) or "veo_ar_postcard_animation"
-    paths = build_video_export_paths(base_name)
+    _vout = video_output_dir if video_output_dir is not None else OUTPUTS_VIDEO_DIR
+    paths = export_paths or build_video_export_paths(base_name, output_dir=_vout)
 
-    emit_openai_status("Saving AR stage reference for Veo...")
-    stage_reference.save(paths.stage_reference_path, format="PNG")
-
-    client = genai.Client(api_key=gemini_api_key)
-    resolution_value = "4k" if resolution_label == "4K" else resolution_label
-    config = types.GenerateVideosConfig(
-        number_of_videos=1,
-        duration_seconds=duration_seconds,
-        aspect_ratio="16:9",
-        resolution=resolution_value,
-    )
-    stage_image = types.Image.from_file(location=str(paths.stage_reference_path))
-
-    emit_openai_status(
-        f"Creating {model_details['label']} job at {resolution_label}. "
-        "This can take a few minutes."
-    )
-    operation = client.models.generate_videos(
-        model=model_details["api_model"],
-        prompt=prompt,
-        image=stage_image,
-        config=config,
-    )
-
-    operation_name = getattr(operation, "name", "") or getattr(operation, "id", "")
+    # Write metadata immediately — before saving the stage reference or making any
+    # API call — so the folder always has a record even if Streamlit interrupts
+    # the script mid-run (which would leave an orphaned folder with no metadata).
     pending_metadata_payload = {
         "timestamp": paths.timestamp,
         "design_surface": "video_animation",
@@ -1219,11 +4160,10 @@ def run_google_veo_generation(
         "model_label": model_details["label"],
         "provider": model_details["provider"],
         "api_model": model_details["api_model"],
-        "operation_name": operation_name,
         "video_status": "running",
         "duration_seconds": duration_seconds,
         "motion_intensity": motion_intensity,
-        "camera_motion": camera_motion,
+        "camera_motion": "None",
         "resolution_label": resolution_label,
         "output_size": output_size,
         "chroma_key_name": chroma_key_name,
@@ -1231,6 +4171,7 @@ def run_google_veo_generation(
         "loop_mode": loop_mode,
         "ar_safe_framing": ar_safe_framing,
         "asset_type": asset_type,
+        "product_type": asset_type,
         "intense_ar_animation": intense_ar_animation,
         "prompt": prompt,
         "selected_source": selected_source,
@@ -1245,52 +4186,75 @@ def run_google_veo_generation(
             ]
         ),
     }
+    if metadata_overrides:
+        pending_metadata_payload.update(metadata_overrides)
     save_generation_metadata(paths.metadata_path, pending_metadata_payload)
 
-    started_at = time.time()
-    while not getattr(operation, "done", False):
-        elapsed = format_elapsed_time(time.time() - started_at)
-        operation_label = f"`{operation_name}`" if operation_name else "Veo"
-        emit_openai_status(f"{model_details['label']} job {operation_label} is still working... ({elapsed})")
-        if time.time() - started_at > 1800:
-            raise RuntimeError(
-                "Veo job is still running after 30 minutes. Try checking Google AI Studio, "
-                "or generate a shorter/lower-resolution clip."
-            )
-        time.sleep(10)
-        operation = client.operations.get(operation)
+    try:
+        emit_openai_status("Saving AR stage reference for Veo...")
+        stage_reference.save(paths.stage_reference_path, format="PNG")
 
-    if getattr(operation, "error", None):
-        raise RuntimeError(f"Veo generation failed: {operation.error}")
+        client = genai.Client(api_key=gemini_api_key)
+        resolution_value = "4k" if resolution_label == "4K" else resolution_label
+        veo_aspect = str(_kwargs.get("veo_aspect_ratio", "16:9"))
+        config = types.GenerateVideosConfig(
+            number_of_videos=1,
+            duration_seconds=duration_seconds,
+            aspect_ratio=veo_aspect,
+            resolution=resolution_value,
+        )
+        stage_image = types.Image.from_file(location=str(paths.stage_reference_path))
 
-    generated_videos = getattr(getattr(operation, "response", None), "generated_videos", None) or []
-    if not generated_videos:
-        raise RuntimeError("Veo finished, but did not return a generated video.")
+        emit_openai_status(
+            f"Creating {model_details['label']} job at {resolution_label}. "
+            "This can take a few minutes."
+        )
+        operation = _run_google_video_operation_with_retry(
+            create_operation=lambda: client.models.generate_videos(
+                model=model_details["api_model"],
+                prompt=prompt,
+                image=stage_image,
+                config=config,
+            ),
+            poll_operation=lambda current_operation: client.operations.get(current_operation),
+            model_label=model_details["label"],
+            action_label=f"{model_details['label']} job",
+            metadata_payload=pending_metadata_payload,
+            metadata_path=paths.metadata_path,
+        )
 
-    emit_openai_status(f"{model_details['label']} job completed. Downloading video...")
-    generated_video = generated_videos[0]
-    client.files.download(file=generated_video.video)
-    generated_video.video.save(str(paths.video_path))
-    stage_reference.save(paths.thumbnail_path, format="PNG")
+        generated_videos = getattr(getattr(operation, "response", None), "generated_videos", None) or []
+        if not generated_videos:
+            raise RuntimeError("Veo finished, but did not return a generated video.")
 
-    metadata_payload = {
-        **pending_metadata_payload,
-        "video_status": "completed",
-        "google_video_reference": generated_video.video.model_dump(exclude_none=True)
-        if hasattr(generated_video.video, "model_dump")
-        else {},
-        "output_paths": [str(paths.video_path.resolve())],
-        "contained_files": sorted(
-            [
-                paths.stage_reference_path.name,
-                paths.video_path.name,
-                paths.thumbnail_path.name,
-                paths.metadata_path.name,
-            ]
-        ),
-    }
-    save_generation_metadata(paths.metadata_path, metadata_payload)
-    st.session_state.latest_video_run = {
+        emit_openai_status(f"{model_details['label']} job completed. Downloading video...")
+        generated_video = generated_videos[0]
+        client.files.download(file=generated_video.video)
+        generated_video.video.save(str(paths.video_path))
+        stage_reference.save(paths.thumbnail_path, format="PNG")
+
+        metadata_payload = {
+            **pending_metadata_payload,
+            "video_status": "completed",
+            "google_video_reference": generated_video.video.model_dump(exclude_none=True)
+            if hasattr(generated_video.video, "model_dump")
+            else {},
+            "output_paths": [str(paths.video_path.resolve())],
+            "contained_files": sorted(
+                [
+                    paths.stage_reference_path.name,
+                    paths.video_path.name,
+                    paths.thumbnail_path.name,
+                    paths.metadata_path.name,
+                ]
+            ),
+        }
+        save_generation_metadata(paths.metadata_path, metadata_payload)
+    except Exception as exc:
+        _mark_video_metadata_failed(paths.metadata_path, pending_metadata_payload, exc)
+        raise
+
+    result = {
         "generation_folder_path": str(paths.generation_dir.resolve()),
         "video_path": str(paths.video_path.resolve()),
         "thumbnail_path": str(paths.thumbnail_path.resolve()),
@@ -1298,8 +4262,1044 @@ def run_google_veo_generation(
         "metadata_path": str(paths.metadata_path.resolve()),
         "metadata": metadata_payload,
     }
-    st.session_state.status_message = f"Saved AR animation into {paths.generation_dir.resolve()}."
-    st.session_state.status_level = "success"
+    if update_session_state:
+        st.session_state.latest_video_run = result
+        st.session_state.status_message = f"Saved AR animation into {paths.generation_dir.resolve()}."
+        st.session_state.status_level = "success"
+    return result
+
+
+def _xai_http_error_detail(resp: Any) -> str:
+    """Extract a readable message from an xAI HTTP error response."""
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict):
+                code = err.get("code", "")
+                msg = err.get("message", "")
+                if code or msg:
+                    combined = f"{code}: {msg}".strip(": ").strip()
+                    return combined[:2000]
+            for key in ("detail", "message", "msg"):
+                val = data.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()[:2000]
+            return json.dumps(data, ensure_ascii=False)[:2000]
+    except Exception:
+        pass
+    text = (getattr(resp, "text", None) or "").strip()
+    return text[:2000] if text else "(empty response body)"
+
+
+def _raise_xai_http(resp: Any, context: str) -> None:
+    code = getattr(resp, "status_code", "?")
+    detail = _xai_http_error_detail(resp)
+    raise RuntimeError(f"{context} (HTTP {code}): {detail}")
+
+
+# HTTP status codes from xAI that are safe/useful to retry. 400 is included because
+# xAI's poll endpoint briefly returns 400 while the job is spinning up.
+_XAI_RETRYABLE_STATUS_CODES: tuple[int, ...] = (400, 408, 409, 425, 429, 500, 502, 503, 504)
+
+
+def _xai_request_with_retry(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    json_payload: dict[str, Any] | None = None,
+    timeout: int | float = 60,
+    max_attempts: int = 4,
+    context: str = "xAI request",
+    retryable_status: tuple[int, ...] = _XAI_RETRYABLE_STATUS_CODES,
+) -> Any:
+    """Issue an HTTP request to xAI with retries for transient failures.
+
+    Retries on DNS resolution / connection / timeout errors and on transient HTTP
+    status codes (e.g. 429, 502, 503, 504). On exhausted retries for a network
+    error, raises ``RuntimeError`` with context so the user sees a clean message
+    instead of a raw ``NameResolutionError``. HTTP responses that are not retried
+    are returned to the caller, which is responsible for deciding whether to call
+    ``_raise_xai_http``.
+    """
+    import requests as _requests
+
+    last_exc: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            resp = _requests.request(
+                method.upper(),
+                url,
+                headers=headers,
+                json=json_payload,
+                timeout=timeout,
+            )
+        except (
+            _requests.exceptions.ConnectionError,
+            _requests.exceptions.Timeout,
+            _requests.exceptions.ChunkedEncodingError,
+        ) as exc:
+            last_exc = exc
+            if attempt >= max_attempts:
+                raise RuntimeError(
+                    f"{context} could not reach api.x.ai after {max_attempts} attempts. "
+                    f"Last error: {exc}. Check your internet/DNS and try again."
+                ) from exc
+            sleep_s = min(2 ** (attempt - 1), 8)
+            try:
+                emit_openai_status(
+                    f"{context}: network error (attempt {attempt}/{max_attempts}) — "
+                    f"{exc.__class__.__name__}. Retrying in {sleep_s}s..."
+                )
+            except Exception:
+                pass
+            time.sleep(sleep_s)
+            continue
+
+        if resp.ok:
+            return resp
+        if resp.status_code in retryable_status and attempt < max_attempts:
+            sleep_s = min(2 ** (attempt - 1), 15)
+            try:
+                emit_openai_status(
+                    f"{context}: HTTP {resp.status_code} (attempt {attempt}/{max_attempts}). "
+                    f"Retrying in {sleep_s}s..."
+                )
+            except Exception:
+                pass
+            time.sleep(sleep_s)
+            continue
+        return resp
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError(f"{context} failed before any attempt could start.")
+
+
+def _xai_download_with_retry(
+    url: str,
+    *,
+    timeout: int | float = 300,
+    max_attempts: int = 4,
+    context: str = "xAI video download",
+) -> Any:
+    """Download a (typically binary) URL from xAI with retries on connection errors."""
+    import requests as _requests
+
+    last_exc: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            resp = _requests.get(url, timeout=timeout)
+        except (
+            _requests.exceptions.ConnectionError,
+            _requests.exceptions.Timeout,
+            _requests.exceptions.ChunkedEncodingError,
+        ) as exc:
+            last_exc = exc
+            if attempt >= max_attempts:
+                raise RuntimeError(
+                    f"{context} could not complete after {max_attempts} attempts. "
+                    f"Last error: {exc}."
+                ) from exc
+            sleep_s = min(2 ** (attempt - 1), 8)
+            try:
+                emit_openai_status(
+                    f"{context}: network error (attempt {attempt}/{max_attempts}). "
+                    f"Retrying in {sleep_s}s..."
+                )
+            except Exception:
+                pass
+            time.sleep(sleep_s)
+            continue
+
+        if resp.ok:
+            return resp
+        if resp.status_code in (408, 429, 500, 502, 503, 504) and attempt < max_attempts:
+            sleep_s = min(2 ** (attempt - 1), 15)
+            try:
+                emit_openai_status(
+                    f"{context}: HTTP {resp.status_code} (attempt {attempt}/{max_attempts}). "
+                    f"Retrying in {sleep_s}s..."
+                )
+            except Exception:
+                pass
+            time.sleep(sleep_s)
+            continue
+        return resp
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError(f"{context} failed before any attempt could start.")
+
+
+def _poll_xai_video(
+    xai_api_key: str,
+    request_id: str,
+    model_label: str,
+    metadata_payload: dict[str, Any],
+    metadata_path: Path,
+    timeout_seconds: int = 900,
+    poll_interval: int = 5,
+) -> dict[str, Any]:
+    """Poll the xAI videos endpoint until the job completes or times out."""
+    headers = {
+        "Authorization": f"Bearer {xai_api_key}",
+        "Accept": "application/json",
+    }
+    poll_url = f"https://api.x.ai/v1/videos/{request_id}"
+    started_at = time.time()
+    first_poll = True
+    while True:
+        elapsed = format_elapsed_time(time.time() - started_at)
+        if first_poll:
+            first_poll = False
+            time.sleep(1.0)
+
+        resp = _xai_request_with_retry(
+            "GET",
+            poll_url,
+            headers=headers,
+            timeout=60,
+            max_attempts=5,
+            context=f"xAI video status poll for `{request_id}`",
+        )
+        if not resp.ok:
+            _raise_xai_http(resp, f"xAI video status poll for `{request_id}`")
+
+        try:
+            data = resp.json()
+        except Exception as exc:
+            raise RuntimeError(
+                f"xAI returned non-JSON while polling video `{request_id}`: {exc}"
+            ) from exc
+
+        status = data.get("status", "pending")
+
+        if status == "done":
+            return data
+        if status == "failed":
+            err = data.get("error")
+            if isinstance(err, dict):
+                code = err.get("code", "")
+                msg = err.get("message", "")
+                raise RuntimeError(
+                    f"Grok Video generation failed [{code}]: {msg}".strip()
+                    if (code or msg)
+                    else "Grok Video generation failed."
+                )
+            raise RuntimeError("Grok Video generation failed (no error details from API).")
+        if status == "expired":
+            raise RuntimeError("Grok Video job expired; start a new generation.")
+        if time.time() - started_at > timeout_seconds:
+            raise RuntimeError(f"{model_label} job still running after {timeout_seconds // 60} minutes.")
+
+        emit_openai_status(f"{model_label} job `{request_id}` status: {status}. Still working... ({elapsed})")
+        metadata_payload["video_status"] = status
+        save_generation_metadata(metadata_path, metadata_payload)
+        time.sleep(poll_interval)
+
+
+def run_xai_grok_video_generation(
+    xai_api_key: str,
+    model_details: dict[str, Any],
+    selected_source: dict[str, Any],
+    stage_reference: Image.Image,
+    prompt: str,
+    duration_seconds: int,
+    output_size: str,
+    chroma_key_name: str,
+    chroma_key_hex: str,
+    motion_intensity: str,
+    resolution_label: str,
+    loop_mode: bool,
+    ar_safe_framing: bool,
+    asset_type: str,
+    intense_ar_animation: bool,
+    export_paths: Any | None = None,
+    metadata_overrides: dict[str, Any] | None = None,
+    update_session_state: bool = True,
+    video_output_dir: Path | None = None,
+    **_kwargs: Any,
+) -> dict[str, Any]:
+    base_name = "_".join(
+        part
+        for part in [
+            selected_source.get("postcard_code", ""),
+            selected_source.get("title", ""),
+            "grok_ar_animation",
+        ]
+        if part
+    ) or "grok_ar_postcard_animation"
+    _vout = video_output_dir if video_output_dir is not None else OUTPUTS_VIDEO_DIR
+    paths = export_paths or build_video_export_paths(base_name, output_dir=_vout)
+
+    grok_prompt = prompt
+    if len(grok_prompt) > XAI_PROMPT_CHAR_LIMIT:
+        grok_prompt = grok_prompt[:XAI_PROMPT_CHAR_LIMIT]
+
+    pending_metadata_payload = {
+        "timestamp": paths.timestamp,
+        "design_surface": "video_animation",
+        "generation_mode": "video_ar_animation",
+        "generation_folder_name": paths.folder_name,
+        "generation_folder_path": str(paths.generation_dir.resolve()),
+        "file_base": paths.file_base,
+        "model_label": model_details["label"],
+        "provider": model_details["provider"],
+        "api_model": model_details["api_model"],
+        "video_status": "running",
+        "duration_seconds": duration_seconds,
+        "motion_intensity": motion_intensity,
+        "camera_motion": "None",
+        "resolution_label": resolution_label,
+        "output_size": output_size,
+        "chroma_key_name": chroma_key_name,
+        "chroma_key_hex": chroma_key_hex,
+        "loop_mode": loop_mode,
+        "ar_safe_framing": ar_safe_framing,
+        "asset_type": asset_type,
+        "product_type": asset_type,
+        "intense_ar_animation": intense_ar_animation,
+        "prompt": grok_prompt,
+        "selected_source": selected_source,
+        "stage_reference_path": str(paths.stage_reference_path.resolve()),
+        "output_paths": [],
+        "thumbnail_path": str(paths.thumbnail_path.resolve()),
+        "metadata_path": str(paths.metadata_path.resolve()),
+        "contained_files": sorted(
+            [
+                paths.stage_reference_path.name,
+                paths.metadata_path.name,
+            ]
+        ),
+    }
+    if metadata_overrides:
+        pending_metadata_payload.update(metadata_overrides)
+    save_generation_metadata(paths.metadata_path, pending_metadata_payload)
+
+    try:
+        emit_openai_status("Saving AR stage reference for Grok Video...")
+        stage_reference.save(paths.stage_reference_path, format="PNG")
+
+        buffer = BytesIO()
+        stage_reference.save(buffer, format="PNG")
+        image_b64 = base64.b64encode(buffer.getvalue()).decode("ascii")
+        image_data_uri = f"data:image/png;base64,{image_b64}"
+
+        clamped_duration = max(1, min(duration_seconds, 15))
+        emit_openai_status(
+            f"Creating {model_details['label']} job at {resolution_label} for {clamped_duration}s. "
+            "This can take a few minutes."
+        )
+
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {xai_api_key}",
+        }
+        xai_aspect = str(_kwargs.get("xai_aspect_ratio", "16:9"))
+        payload = {
+            "model": model_details["api_model"],
+            "prompt": grok_prompt,
+            "image": {"url": image_data_uri},
+            "duration": clamped_duration,
+            "aspect_ratio": xai_aspect,
+            "resolution": resolution_label.lower(),
+        }
+        resp = _xai_request_with_retry(
+            "POST",
+            "https://api.x.ai/v1/videos/generations",
+            headers=headers,
+            json_payload=payload,
+            timeout=120,
+            context="xAI video generation (POST /v1/videos/generations)",
+        )
+        if not resp.ok:
+            _raise_xai_http(resp, "xAI video generation (POST /v1/videos/generations)")
+        request_id = resp.json().get("request_id")
+        if not request_id:
+            raise RuntimeError("xAI did not return a request_id.")
+
+        pending_metadata_payload["xai_request_id"] = request_id
+        save_generation_metadata(paths.metadata_path, pending_metadata_payload)
+
+        data = _poll_xai_video(
+            xai_api_key=xai_api_key,
+            request_id=request_id,
+            model_label=model_details["label"],
+            metadata_payload=pending_metadata_payload,
+            metadata_path=paths.metadata_path,
+        )
+
+        video_url = data.get("video", {}).get("url", "")
+        video_duration = data.get("video", {}).get("duration")
+        if not video_url:
+            raise RuntimeError("Grok Video finished but did not return a video URL.")
+
+        emit_openai_status(f"{model_details['label']} job completed. Downloading video...")
+        video_response = _xai_download_with_retry(
+            video_url,
+            timeout=300,
+            context="Download video from xAI URL",
+        )
+        if not video_response.ok:
+            _raise_xai_http(video_response, "Download video from xAI URL")
+        paths.video_path.write_bytes(video_response.content)
+        stage_reference.save(paths.thumbnail_path, format="PNG")
+
+        metadata_payload = {
+            **pending_metadata_payload,
+            "video_status": "completed",
+            "xai_video_url": video_url,
+            "xai_video_duration": video_duration,
+            "ar_stabilized": ar_safe_framing,
+            "output_paths": [str(paths.video_path.resolve())],
+            "contained_files": sorted(
+                [
+                    paths.stage_reference_path.name,
+                    paths.video_path.name,
+                    paths.thumbnail_path.name,
+                    paths.metadata_path.name,
+                ]
+            ),
+        }
+        save_generation_metadata(paths.metadata_path, metadata_payload)
+    except Exception as exc:
+        _mark_video_metadata_failed(paths.metadata_path, pending_metadata_payload, exc)
+        raise
+
+    result = {
+        "generation_folder_path": str(paths.generation_dir.resolve()),
+        "video_path": str(paths.video_path.resolve()),
+        "thumbnail_path": str(paths.thumbnail_path.resolve()),
+        "stage_reference_path": str(paths.stage_reference_path.resolve()),
+        "metadata_path": str(paths.metadata_path.resolve()),
+        "metadata": metadata_payload,
+    }
+    if update_session_state:
+        st.session_state.latest_video_run = result
+        st.session_state.status_message = f"Saved AR animation into {paths.generation_dir.resolve()}."
+        st.session_state.status_level = "success"
+    return result
+
+
+def _generate_kling_jwt(access_key: str, secret_key: str) -> str:
+    """Generate a short-lived JWT token for Kling API authentication."""
+    import time as _time
+    import jwt as _jwt
+
+    headers = {"alg": "HS256", "typ": "JWT"}
+    payload = {
+        "iss": access_key,
+        "exp": int(_time.time()) + 1800,
+        "nbf": int(_time.time()) - 5,
+    }
+    return _jwt.encode(payload, secret_key, headers=headers)
+
+
+KLING_API_BASE = "https://api-singapore.klingai.com"
+
+
+def _poll_kling_video(
+    access_key: str,
+    secret_key: str,
+    task_id: str,
+    model_label: str,
+    metadata_payload: dict[str, Any],
+    metadata_path: Path,
+    max_wait: int = 600,
+    interval: int = 8,
+) -> dict[str, Any]:
+    """Poll Kling image2video task until succeed/fail or timeout."""
+    import requests as _requests
+    import time as _time
+
+    deadline = _time.time() + max_wait
+    while _time.time() < deadline:
+        token = _generate_kling_jwt(access_key, secret_key)
+        resp = _requests.get(
+            f"{KLING_API_BASE}/v1/videos/image2video/{task_id}",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=30,
+        )
+        if not resp.ok:
+            raise RuntimeError(
+                f"Kling poll failed (HTTP {resp.status_code}): {resp.text[:300]}"
+            )
+        body = resp.json()
+        data = body.get("data", body)
+        status = data.get("task_status", "")
+
+        if status == "succeed":
+            return data
+        if status in ("failed", "error"):
+            msg = data.get("task_status_msg", "Unknown error")
+            raise RuntimeError(f"{model_label} generation failed: {msg}")
+
+        emit_openai_status(f"{model_label}: {status}... waiting")
+        _time.sleep(interval)
+
+    raise RuntimeError(f"{model_label} timed out after {max_wait}s.")
+
+
+def run_kling_video_generation(
+    kling_access_key: str,
+    kling_secret_key: str,
+    model_details: dict[str, Any],
+    selected_source: dict[str, Any],
+    stage_reference: "Image.Image",
+    prompt: str,
+    duration_seconds: int = 5,
+    output_size: str = "1280x720",
+    chroma_key_name: str = "Super light gray",
+    chroma_key_hex: str = "#ebebeb",
+    motion_intensity: str = "Medium",
+    resolution_label: str = "720p",
+    loop_mode: bool = False,
+    ar_safe_framing: bool = True,
+    asset_type: str = "Postcard",
+    intense_ar_animation: bool = False,
+    metadata_overrides: dict[str, Any] | None = None,
+    export_paths: "VideoExportPaths | None" = None,
+    update_session_state: bool = True,
+    video_output_dir: Path | None = None,
+    **_kwargs: Any,
+) -> dict[str, Any]:
+    import requests as _requests
+
+    base_name = "_".join(
+        part
+        for part in [
+            selected_source.get("postcard_code", ""),
+            selected_source.get("title", ""),
+            "kling_ar_animation",
+        ]
+        if part
+    ) or "kling_ar_postcard_animation"
+    _vout = video_output_dir if video_output_dir is not None else OUTPUTS_VIDEO_DIR
+    paths = export_paths or build_video_export_paths(base_name, output_dir=_vout)
+
+    kling_prompt = prompt
+    if len(kling_prompt) > 500:
+        kling_prompt = kling_prompt[:497] + "..."
+
+    pending_metadata_payload = {
+        "timestamp": paths.timestamp,
+        "design_surface": "video_animation",
+        "generation_mode": "video_ar_animation",
+        "generation_folder_name": paths.folder_name,
+        "generation_folder_path": str(paths.generation_dir.resolve()),
+        "file_base": paths.file_base,
+        "model_label": model_details["label"],
+        "provider": model_details["provider"],
+        "api_model": model_details["api_model"],
+        "video_status": "running",
+        "duration_seconds": duration_seconds,
+        "motion_intensity": motion_intensity,
+        "camera_motion": "None",
+        "resolution_label": resolution_label,
+        "output_size": output_size,
+        "chroma_key_name": chroma_key_name,
+        "chroma_key_hex": chroma_key_hex,
+        "loop_mode": loop_mode,
+        "ar_safe_framing": ar_safe_framing,
+        "asset_type": asset_type,
+        "product_type": asset_type,
+        "intense_ar_animation": intense_ar_animation,
+        "prompt": kling_prompt,
+        "selected_source": selected_source,
+        "stage_reference_path": str(paths.stage_reference_path.resolve()),
+        "output_paths": [],
+        "thumbnail_path": str(paths.thumbnail_path.resolve()),
+        "metadata_path": str(paths.metadata_path.resolve()),
+        "contained_files": sorted(
+            [paths.stage_reference_path.name, paths.metadata_path.name]
+        ),
+    }
+    if metadata_overrides:
+        pending_metadata_payload.update(metadata_overrides)
+    save_generation_metadata(paths.metadata_path, pending_metadata_payload)
+
+    try:
+        emit_openai_status("Saving AR stage reference for Kling Video...")
+        stage_reference.save(paths.stage_reference_path, format="PNG")
+
+        buffer = BytesIO()
+        stage_reference.save(buffer, format="PNG")
+        image_b64 = base64.b64encode(buffer.getvalue()).decode("ascii")
+
+        kling_mode = model_details.get("kling_mode", "pro")
+        clamped_duration = 5 if duration_seconds <= 7 else 10
+
+        w, h = output_size.split("x") if "x" in output_size else ("1280", "720")
+        aspect = "16:9"
+        ratio = int(w) / int(h) if int(h) else 1.78
+        if abs(ratio - 1.0) < 0.1:
+            aspect = "1:1"
+        elif ratio < 1.0:
+            aspect = "9:16"
+
+        emit_openai_status(
+            f"Creating {model_details['label']} job ({kling_mode}, {aspect}, {clamped_duration}s)..."
+        )
+
+        token = _generate_kling_jwt(kling_access_key, kling_secret_key)
+        payload = {
+            "model_name": model_details["api_model"],
+            "mode": kling_mode,
+            "image": image_b64,
+            "prompt": kling_prompt,
+            "negative_prompt": "camera movement, zoom, pan, dolly, Ken Burns, scale change, reframe, shake, drift, blurry, low quality, watermark, text overlay",
+            "duration": clamped_duration,
+            "aspect_ratio": aspect,
+            "cfg_scale": 0.9,
+        }
+        resp = _requests.post(
+            f"{KLING_API_BASE}/v1/videos/image2video",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+            json=payload,
+            timeout=60,
+        )
+        if not resp.ok:
+            raise RuntimeError(
+                f"Kling API error (HTTP {resp.status_code}): {resp.text[:400]}"
+            )
+        resp_body = resp.json()
+        task_id = (resp_body.get("data", {}).get("task_id")
+                   or resp_body.get("task_id", ""))
+        if not task_id:
+            raise RuntimeError(f"Kling did not return a task_id: {resp_body}")
+
+        pending_metadata_payload["kling_task_id"] = task_id
+        save_generation_metadata(paths.metadata_path, pending_metadata_payload)
+
+        data = _poll_kling_video(
+            access_key=kling_access_key,
+            secret_key=kling_secret_key,
+            task_id=task_id,
+            model_label=model_details["label"],
+            metadata_payload=pending_metadata_payload,
+            metadata_path=paths.metadata_path,
+        )
+
+        videos = data.get("task_result", {}).get("videos", [])
+        video_url = videos[0].get("url", "") if videos else ""
+        video_duration = videos[0].get("duration", clamped_duration) if videos else clamped_duration
+        if not video_url:
+            raise RuntimeError("Kling finished but did not return a video URL.")
+
+        emit_openai_status(f"{model_details['label']} completed. Downloading video...")
+        video_response = _requests.get(video_url, timeout=300)
+        if not video_response.ok:
+            raise RuntimeError(f"Failed to download Kling video (HTTP {video_response.status_code})")
+        paths.video_path.write_bytes(video_response.content)
+        stage_reference.save(paths.thumbnail_path, format="PNG")
+
+        metadata_payload = {
+            **pending_metadata_payload,
+            "video_status": "completed",
+            "kling_video_url": video_url,
+            "kling_video_duration": video_duration,
+            "ar_stabilized": ar_safe_framing,
+            "output_paths": [str(paths.video_path.resolve())],
+            "contained_files": sorted(
+                [
+                    paths.stage_reference_path.name,
+                    paths.video_path.name,
+                    paths.thumbnail_path.name,
+                    paths.metadata_path.name,
+                ]
+            ),
+        }
+        save_generation_metadata(paths.metadata_path, metadata_payload)
+    except Exception as exc:
+        _mark_video_metadata_failed(paths.metadata_path, pending_metadata_payload, exc)
+        raise
+
+    result = {
+        "generation_folder_path": str(paths.generation_dir.resolve()),
+        "video_path": str(paths.video_path.resolve()),
+        "thumbnail_path": str(paths.thumbnail_path.resolve()),
+        "stage_reference_path": str(paths.stage_reference_path.resolve()),
+        "metadata_path": str(paths.metadata_path.resolve()),
+        "metadata": metadata_payload,
+    }
+    if update_session_state:
+        st.session_state.latest_video_run = result
+        st.session_state.status_message = f"Saved AR animation into {paths.generation_dir.resolve()}."
+        st.session_state.status_level = "success"
+    return result
+
+
+def run_seedance_video_generation(
+    fal_key: str,
+    model_details: dict[str, Any],
+    selected_source: dict[str, Any],
+    stage_reference: "Image.Image",
+    prompt: str,
+    duration_seconds: int = 5,
+    output_size: str = "1280x720",
+    chroma_key_name: str = "Super light gray",
+    chroma_key_hex: str = "#ebebeb",
+    motion_intensity: str = "Medium",
+    resolution_label: str = "720p",
+    loop_mode: bool = False,
+    ar_safe_framing: bool = True,
+    asset_type: str = "Postcard",
+    intense_ar_animation: bool = False,
+    metadata_overrides: dict[str, Any] | None = None,
+    export_paths: Any | None = None,
+    update_session_state: bool = True,
+    video_output_dir: Path | None = None,
+    **_kwargs: Any,
+) -> dict[str, Any]:
+    import fal_client as _fal
+
+    base_name = "_".join(
+        part
+        for part in [
+            selected_source.get("postcard_code", ""),
+            selected_source.get("title", ""),
+            "seedance_ar_animation",
+        ]
+        if part
+    ) or "seedance_ar_postcard_animation"
+    _vout = video_output_dir if video_output_dir is not None else OUTPUTS_VIDEO_DIR
+    paths = export_paths or build_video_export_paths(base_name, output_dir=_vout)
+
+    pending_metadata_payload = {
+        "timestamp": paths.timestamp,
+        "design_surface": "video_animation",
+        "generation_mode": "video_ar_animation",
+        "generation_folder_name": paths.folder_name,
+        "generation_folder_path": str(paths.generation_dir.resolve()),
+        "file_base": paths.file_base,
+        "model_label": model_details["label"],
+        "provider": model_details["provider"],
+        "api_model": model_details["api_model"],
+        "video_status": "running",
+        "duration_seconds": duration_seconds,
+        "motion_intensity": motion_intensity,
+        "camera_motion": "None",
+        "resolution_label": resolution_label,
+        "output_size": output_size,
+        "chroma_key_name": chroma_key_name,
+        "chroma_key_hex": chroma_key_hex,
+        "loop_mode": loop_mode,
+        "ar_safe_framing": ar_safe_framing,
+        "asset_type": asset_type,
+        "product_type": asset_type,
+        "intense_ar_animation": intense_ar_animation,
+        "prompt": prompt,
+        "selected_source": selected_source,
+        "stage_reference_path": str(paths.stage_reference_path.resolve()),
+        "output_paths": [],
+        "thumbnail_path": str(paths.thumbnail_path.resolve()),
+        "metadata_path": str(paths.metadata_path.resolve()),
+        "contained_files": sorted(
+            [paths.stage_reference_path.name, paths.metadata_path.name]
+        ),
+    }
+    if metadata_overrides:
+        pending_metadata_payload.update(metadata_overrides)
+    save_generation_metadata(paths.metadata_path, pending_metadata_payload)
+
+    try:
+        emit_openai_status("Saving AR stage reference for Seedance...")
+        stage_reference.save(paths.stage_reference_path, format="PNG")
+
+        os.environ["FAL_KEY"] = fal_key
+        emit_openai_status("Uploading stage reference to fal.ai CDN...")
+        image_url = _fal.upload_file(str(paths.stage_reference_path))
+
+        fal_resolution = resolution_label.lower()
+        if fal_resolution not in ("480p", "720p"):
+            fal_resolution = "720p"
+
+        emit_openai_status(
+            f"Creating Seedance 2.0 job at {fal_resolution}. "
+            "This can take a few minutes."
+        )
+
+        fal_aspect = str(_kwargs.get("seedance_aspect_ratio", "auto"))
+
+        def _on_queue_update(update: Any) -> None:
+            if hasattr(update, "logs"):
+                for log_entry in update.logs:
+                    msg = log_entry.get("message", "") if isinstance(log_entry, dict) else str(log_entry)
+                    if msg:
+                        emit_openai_status(f"Seedance: {msg}")
+
+        result_payload = _fal.subscribe(
+            model_details["api_model"],
+            arguments={
+                "prompt": prompt[:2000],
+                "image_url": image_url,
+                "resolution": fal_resolution,
+                "duration": str(duration_seconds),
+                "aspect_ratio": fal_aspect,
+                "generate_audio": False,
+            },
+            with_logs=True,
+            on_queue_update=_on_queue_update,
+        )
+
+        video_data = result_payload.get("video") if isinstance(result_payload, dict) else getattr(result_payload, "video", None)
+        if isinstance(video_data, dict):
+            video_url = video_data.get("url", "")
+        else:
+            video_url = getattr(video_data, "url", "") if video_data else ""
+
+        if not video_url:
+            raise RuntimeError("Seedance 2.0 finished but did not return a video URL.")
+
+        emit_openai_status("Downloading Seedance video...")
+        import requests as _requests
+        dl_resp = _requests.get(video_url, timeout=300)
+        dl_resp.raise_for_status()
+        paths.video_path.write_bytes(dl_resp.content)
+        stage_reference.save(paths.thumbnail_path, format="PNG")
+
+        metadata_payload = {
+            **pending_metadata_payload,
+            "video_status": "completed",
+            "seedance_video_url": video_url,
+            "seedance_seed": result_payload.get("seed") if isinstance(result_payload, dict) else getattr(result_payload, "seed", None),
+            "output_paths": [str(paths.video_path.resolve())],
+            "contained_files": sorted(
+                [
+                    paths.stage_reference_path.name,
+                    paths.video_path.name,
+                    paths.thumbnail_path.name,
+                    paths.metadata_path.name,
+                ]
+            ),
+        }
+        save_generation_metadata(paths.metadata_path, metadata_payload)
+    except Exception as exc:
+        _mark_video_metadata_failed(paths.metadata_path, pending_metadata_payload, exc)
+        raise
+
+    result = {
+        "generation_folder_path": str(paths.generation_dir.resolve()),
+        "video_path": str(paths.video_path.resolve()),
+        "thumbnail_path": str(paths.thumbnail_path.resolve()),
+        "stage_reference_path": str(paths.stage_reference_path.resolve()),
+        "metadata_path": str(paths.metadata_path.resolve()),
+        "metadata": metadata_payload,
+    }
+    if update_session_state:
+        st.session_state.latest_video_run = result
+        st.session_state.status_message = f"Saved AR animation into {paths.generation_dir.resolve()}."
+        st.session_state.status_level = "success"
+    return result
+
+
+def _compose_xai_extension_prompt(source_run: dict[str, Any], user_prompt: str) -> str:
+    """Wrap the user's extend instructions with the same AR-stage rules used at generation.
+
+    xAI's ``/v1/videos/extensions`` continues from the last frame of the source video using
+    only a text prompt (no image, no stage reference). Without the original AR tracking lock
+    and chroma-key containment rules, Grok tends to abandon the sticker/postcard frame and
+    fill the whole canvas. This helper re-applies those rules from the original run's saved
+    metadata and adds a continuation preamble so the extension visually matches the input.
+    """
+    asset_type = str(source_run.get("asset_type") or source_run.get("product_type") or "Postcard")
+    chroma_name = str(source_run.get("chroma_key_name") or "Super light gray")
+    motion_intensity = str(source_run.get("motion_intensity") or "Medium")
+    ar_safe_framing = bool(source_run.get("ar_safe_framing", True))
+    loop_mode = bool(source_run.get("loop_mode", False))
+    intense_ar_animation = bool(source_run.get("intense_ar_animation", False))
+    interactive_breakout = bool(source_run.get("interactive_breakout", False))
+
+    selected_source = source_run.get("selected_source") or {}
+    if isinstance(selected_source, dict):
+        source_label = (
+            selected_source.get("label")
+            or selected_source.get("title")
+            or source_run.get("generation_folder_name")
+            or "original animation"
+        )
+    else:
+        source_label = source_run.get("generation_folder_name") or "original animation"
+
+    direction = (user_prompt or "").strip() or "Continue the existing animation naturally."
+
+    framed_prompt = build_ar_video_prompt(
+        direction,
+        chroma_name=chroma_name,
+        source_label=str(source_label),
+        motion_intensity=motion_intensity,
+        loop_mode=loop_mode,
+        ar_safe_framing=ar_safe_framing,
+        asset_type=asset_type,
+        intense_ar_animation=intense_ar_animation,
+        provider="xAI",
+        interactive_breakout=interactive_breakout,
+    )
+
+    at_lower = asset_type.lower()
+    if at_lower == "sticker":
+        asset_label = "sticker silhouette"
+    elif "screen" in at_lower and "print" in at_lower:
+        asset_label = "screen print plate"
+    else:
+        asset_label = "postcard rectangle"
+
+    chroma_lower = chroma_name.lower()
+    continuation_preamble = (
+        "CONTINUATION SHOT — this is a seamless continuation of the input video, not a new shot. "
+        "Pick up exactly where the input's last frame ends, preserving the same composition, framing, "
+        "subject identity, color grade, and lighting. "
+        f"KEEP THE {asset_label.upper()} LOCKED: same on-screen position, size, rotation, crop, and aspect "
+        "ratio as the incoming footage. Do NOT reframe, zoom, pan, dolly, tilt, rotate, re-center, or make "
+        "the scene fullscreen. Do NOT replace the bordered composition with a full-canvas video. "
+        f"OUTSIDE THE {asset_label.upper()}: the area surrounding the artwork MUST remain the exact same "
+        f"flat solid {chroma_lower} chroma-key background as the input video — identical hue, identical "
+        "brightness, no shadows, no gradients, no new scene elements bleeding in. "
+        "Only effects, subjects, or characters that were already breaking out in the input may continue to "
+        f"spill into the {chroma_lower} area; otherwise the outside stays perfectly flat. "
+        "No scene change, no new background, no camera move, no identity drift, no text or watermarks. "
+        "=== Animation direction for the extension: === "
+    )
+
+    composed = continuation_preamble + framed_prompt
+    if len(composed) > XAI_PROMPT_CHAR_LIMIT:
+        composed = composed[:XAI_PROMPT_CHAR_LIMIT]
+    return composed
+
+
+def run_xai_grok_extension_generation(
+    xai_api_key: str,
+    source_run: dict[str, Any],
+    prompt: str,
+    extension_seconds: int,
+) -> None:
+    xai_video_url = source_run.get("xai_video_url", "")
+    if not xai_video_url:
+        raise RuntimeError("Cannot extend: no saved xAI video URL from the original generation.")
+
+    action = "extend"
+    paths = build_video_export_paths(
+        _build_video_followup_base_name(source_run, action),
+        output_dir=_video_output_dir_from_saved_metadata(source_run),
+    )
+    raw_user_prompt = (prompt or "").strip()
+    composed_extension_prompt = _compose_xai_extension_prompt(source_run, raw_user_prompt)
+    metadata_payload = _build_video_followup_metadata(
+        source_run, paths, action, composed_extension_prompt, extension_seconds,
+        provider="xAI",
+        model_label=source_run.get("model_label", "Grok Video"),
+        api_model=source_run.get("api_model", "grok-imagine-video"),
+    )
+    metadata_payload["user_prompt"] = raw_user_prompt
+    metadata_payload["composed_prompt"] = composed_extension_prompt
+    # Carry forward the stage rules we applied so the gallery/metadata stays truthful.
+    for _inherit_key in (
+        "asset_type",
+        "product_type",
+        "chroma_key_name",
+        "chroma_key_hex",
+        "motion_intensity",
+        "ar_safe_framing",
+        "loop_mode",
+        "intense_ar_animation",
+        "interactive_breakout",
+    ):
+        if _inherit_key in source_run and _inherit_key not in metadata_payload:
+            metadata_payload[_inherit_key] = source_run.get(_inherit_key)
+    save_generation_metadata(paths.metadata_path, metadata_payload)
+
+    try:
+        clamped_duration = max(2, min(extension_seconds, 10))
+        emit_openai_status(f"Extending Grok Video by {clamped_duration}s...")
+
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {xai_api_key}",
+        }
+        payload = {
+            "model": source_run.get("api_model", "grok-imagine-video"),
+            "prompt": composed_extension_prompt,
+            "duration": clamped_duration,
+            "video": {"url": xai_video_url},
+        }
+        resp = _xai_request_with_retry(
+            "POST",
+            "https://api.x.ai/v1/videos/extensions",
+            headers=headers,
+            json_payload=payload,
+            timeout=120,
+            context="xAI video extension (POST /v1/videos/extensions)",
+        )
+        if not resp.ok:
+            _raise_xai_http(resp, "xAI video extension (POST /v1/videos/extensions)")
+        request_id = resp.json().get("request_id")
+        if not request_id:
+            raise RuntimeError("xAI did not return a request_id for extension.")
+
+        metadata_payload["xai_request_id"] = request_id
+        save_generation_metadata(paths.metadata_path, metadata_payload)
+
+        data = _poll_xai_video(
+            xai_api_key=xai_api_key,
+            request_id=request_id,
+            model_label=source_run.get("model_label", "Grok Video"),
+            metadata_payload=metadata_payload,
+            metadata_path=paths.metadata_path,
+        )
+
+        video_url = data.get("video", {}).get("url", "")
+        video_duration = data.get("video", {}).get("duration")
+        if not video_url:
+            raise RuntimeError("Grok Video extension finished but did not return a video URL.")
+
+        emit_openai_status("Downloading extended video...")
+        video_response = _xai_download_with_retry(
+            video_url,
+            timeout=300,
+            context="Download extended video from xAI URL",
+        )
+        if not video_response.ok:
+            _raise_xai_http(video_response, "Download extended video from xAI URL")
+        paths.video_path.write_bytes(video_response.content)
+
+        stage_ref_path = source_run.get("stage_reference_path", "")
+        if stage_ref_path and Path(stage_ref_path).exists():
+            Image.open(stage_ref_path).save(paths.thumbnail_path, format="PNG")
+
+        metadata_payload.update(
+            {
+                "video_status": "completed",
+                "xai_video_url": video_url,
+                "xai_video_duration": video_duration,
+                "output_paths": [str(paths.video_path.resolve())],
+                "thumbnail_path": str(paths.thumbnail_path.resolve()),
+                "contained_files": sorted(
+                    [
+                        paths.video_path.name,
+                        paths.thumbnail_path.name,
+                        paths.metadata_path.name,
+                    ]
+                ),
+            }
+        )
+        save_generation_metadata(paths.metadata_path, metadata_payload)
+    except Exception as exc:
+        _mark_video_metadata_failed(paths.metadata_path, metadata_payload, exc)
+        raise
+
+    st.session_state.latest_video_run = {
+        "generation_folder_path": str(paths.generation_dir.resolve()),
+        "video_path": str(paths.video_path.resolve()),
+        "thumbnail_path": str(paths.thumbnail_path.resolve()),
+        "metadata_path": str(paths.metadata_path.resolve()),
+        "metadata": metadata_payload,
+    }
+    st.session_state.video_selected_animation_metadata_path = str(paths.metadata_path.resolve())
 
 
 def _build_video_followup_base_name(source_run: dict[str, Any], action: str) -> str:
@@ -1311,6 +5311,25 @@ def _build_video_followup_base_name(source_run: dict[str, Any], action: str) -> 
         ]
         if part
     ) or f"video_{action}"
+
+
+def _mark_video_metadata_failed(
+    metadata_path: Path,
+    metadata_payload: dict[str, Any],
+    error: Exception | None = None,
+) -> None:
+    """Best-effort update of a 'running' metadata record to 'failed'.
+
+    Called from except/finally blocks so it swallows its own errors to avoid
+    masking the original exception.
+    """
+    try:
+        updated = {**metadata_payload, "video_status": "failed"}
+        if error is not None:
+            updated["error_detail"] = str(error)[:600]
+        save_generation_metadata(metadata_path, updated)
+    except Exception:
+        pass
 
 
 def _build_video_followup_metadata(
@@ -1345,6 +5364,7 @@ def _build_video_followup_metadata(
         "loop_mode": source_run.get("loop_mode"),
         "ar_safe_framing": source_run.get("ar_safe_framing"),
         "asset_type": source_run.get("asset_type"),
+        "product_type": source_run.get("product_type") or source_run.get("asset_type"),
         "intense_ar_animation": source_run.get("intense_ar_animation"),
         "prompt": prompt,
         "source_video_metadata_path": source_run.get("metadata_path", ""),
@@ -1368,17 +5388,25 @@ def _poll_openai_followup_video(
     if not video_id:
         raise RuntimeError("Sora follow-up job did not return a video id.")
 
-    status = getattr(video_job, "status", "created") or "created"
+    status_norm = _normalize_openai_video_status(video_job) or "queued"
     metadata_payload["video_id"] = video_id
-    metadata_payload["video_status"] = status
+    metadata_payload["video_status"] = status_norm
     save_generation_metadata(paths.metadata_path, metadata_payload)
 
     started_at = time.time()
-    while status not in {"completed", "succeeded"}:
+    while status_norm not in _OPENAI_VIDEO_DONE_STATUSES:
         elapsed = format_elapsed_time(time.time() - started_at)
-        emit_openai_status(f"Sora follow-up job `{video_id}` status: {status}. Still working... ({elapsed})")
-        if status in {"failed", "cancelled", "canceled", "expired"}:
-            raise RuntimeError(f"Sora follow-up video job ended with status `{status}`.")
+        prog = getattr(video_job, "progress", None)
+        prog_part = f" ~{prog}%" if isinstance(prog, int) else ""
+        emit_openai_status(
+            f"Sora follow-up job `{video_id}` status: {status_norm}{prog_part}. Still working... ({elapsed})"
+        )
+        if status_norm in _OPENAI_VIDEO_FAILED_STATUSES:
+            err_msg = _openai_video_job_error_message(video_job)
+            raise RuntimeError(
+                f"Sora follow-up video job ended with status `{status_norm}`."
+                + (f" {err_msg}" if err_msg else "")
+            )
         if time.time() - started_at > 1800:
             raise RuntimeError("Sora follow-up job is still running after 30 minutes.")
         time.sleep(5)
@@ -1387,8 +5415,8 @@ def _poll_openai_followup_video(
             lambda: client.videos.retrieve(video_id, timeout=120),
             max_attempts=3,
         )
-        status = getattr(video_job, "status", "") or status
-        metadata_payload["video_status"] = status
+        status_norm = _normalize_openai_video_status(video_job) or status_norm
+        metadata_payload["video_status"] = status_norm
         save_generation_metadata(paths.metadata_path, metadata_payload)
 
     emit_openai_status("Downloading follow-up video...")
@@ -1408,7 +5436,7 @@ def _poll_openai_followup_video(
 
     metadata_payload.update(
         {
-            "video_status": status or "completed",
+            "video_status": status_norm or "completed",
             "output_paths": [str(paths.video_path.resolve())],
             "thumbnail_path": str(paths.thumbnail_path.resolve()),
             "contained_files": sorted(
@@ -1451,7 +5479,10 @@ def run_openai_video_followup_generation(
         raise RuntimeError("Sora video remix needs a saved OpenAI video id.")
 
     client = build_openai_client(api_key)
-    paths = build_video_export_paths(_build_video_followup_base_name(source_run, action))
+    paths = build_video_export_paths(
+        _build_video_followup_base_name(source_run, action),
+        output_dir=_video_output_dir_from_saved_metadata(source_run),
+    )
     metadata_payload = _build_video_followup_metadata(
         source_run=source_run,
         paths=paths,
@@ -1464,31 +5495,35 @@ def run_openai_video_followup_generation(
     )
     save_generation_metadata(paths.metadata_path, metadata_payload)
 
-    if action == "extend":
-        emit_openai_status(f"Extending Sora video by {extension_seconds} seconds...")
-        video_job = call_openai_with_retry(
-            "Sora video extension",
-            lambda: client.videos.extend(
-                video={"id": video_id},
-                prompt=prompt,
-                seconds=extension_seconds,
-                timeout=300,
-            ),
-            max_attempts=2,
-        )
-    else:
-        emit_openai_status("Remixing Sora video...")
-        video_job = call_openai_with_retry(
-            "Sora video remix",
-            lambda: client.videos.remix(
-                video_id=video_id,
-                prompt=prompt,
-                timeout=300,
-            ),
-            max_attempts=2,
-        )
+    try:
+        if action == "extend":
+            emit_openai_status(f"Extending Sora video by {extension_seconds} seconds...")
+            video_job = call_openai_with_retry(
+                "Sora video extension",
+                lambda: client.videos.extend(
+                    video={"id": video_id},
+                    prompt=prompt,
+                    seconds=extension_seconds,
+                    timeout=300,
+                ),
+                max_attempts=2,
+            )
+        else:
+            emit_openai_status("Remixing Sora video...")
+            video_job = call_openai_with_retry(
+                "Sora video remix",
+                lambda: client.videos.remix(
+                    video_id=video_id,
+                    prompt=prompt,
+                    timeout=300,
+                ),
+                max_attempts=2,
+            )
 
-    _poll_openai_followup_video(client, video_job, paths, metadata_payload)
+        _poll_openai_followup_video(client, video_job, paths, metadata_payload)
+    except Exception as exc:
+        _mark_video_metadata_failed(paths.metadata_path, metadata_payload, exc)
+        raise
 
 
 def run_google_veo_extension_generation(
@@ -1516,7 +5551,10 @@ def run_google_veo_extension_generation(
     if not prompt:
         prompt = "Continue this AR animation naturally while keeping the postcard or sticker locked in place."
 
-    paths = build_video_export_paths(_build_video_followup_base_name(source_run, "extend"))
+    paths = build_video_export_paths(
+        _build_video_followup_base_name(source_run, "extend"),
+        output_dir=_video_output_dir_from_saved_metadata(source_run),
+    )
     metadata_payload = _build_video_followup_metadata(
         source_run=source_run,
         paths=paths,
@@ -1529,69 +5567,66 @@ def run_google_veo_extension_generation(
     )
     save_generation_metadata(paths.metadata_path, metadata_payload)
 
-    client = genai.Client(api_key=gemini_api_key)
-    resolution_label = source_run.get("resolution_label", "720p")
-    resolution_value = "4k" if resolution_label == "4K" else resolution_label
-    config = types.GenerateVideosConfig(
-        number_of_videos=1,
-        duration_seconds=extension_seconds,
-        aspect_ratio="16:9",
-        resolution=resolution_value,
-    )
-    source_video = types.Video(**google_video_reference)
+    try:
+        client = genai.Client(api_key=gemini_api_key)
+        resolution_label = source_run.get("resolution_label", "720p")
+        resolution_value = "4k" if resolution_label == "4K" else resolution_label
+        config = types.GenerateVideosConfig(
+            number_of_videos=1,
+            duration_seconds=extension_seconds,
+            aspect_ratio="16:9",
+            resolution=resolution_value,
+        )
+        source_video = types.Video(**google_video_reference)
 
-    emit_openai_status(f"Extending Veo video by {extension_seconds} seconds...")
-    operation = client.models.generate_videos(
-        model=api_model,
-        prompt=prompt,
-        video=source_video,
-        config=config,
-    )
-    operation_name = getattr(operation, "name", "") or getattr(operation, "id", "")
-    metadata_payload["operation_name"] = operation_name
-    save_generation_metadata(paths.metadata_path, metadata_payload)
-
-    started_at = time.time()
-    while not getattr(operation, "done", False):
-        elapsed = format_elapsed_time(time.time() - started_at)
-        emit_openai_status(f"Veo extension job is still working... ({elapsed})")
-        if time.time() - started_at > 1800:
-            raise RuntimeError("Veo extension is still running after 30 minutes.")
-        time.sleep(10)
-        operation = client.operations.get(operation)
-
-    if getattr(operation, "error", None):
-        raise RuntimeError(f"Veo extension failed: {operation.error}")
-
-    generated_videos = getattr(getattr(operation, "response", None), "generated_videos", None) or []
-    if not generated_videos:
-        raise RuntimeError("Veo extension finished, but did not return a generated video.")
-
-    generated_video = generated_videos[0]
-    client.files.download(file=generated_video.video)
-    generated_video.video.save(str(paths.video_path))
-    stage_reference_path = source_run.get("stage_reference_path", "")
-    if stage_reference_path and Path(stage_reference_path).exists():
-        Image.open(stage_reference_path).save(paths.thumbnail_path, format="PNG")
-
-    metadata_payload.update(
-        {
-            "video_status": "completed",
-            "google_video_reference": generated_video.video.model_dump(exclude_none=True)
-            if hasattr(generated_video.video, "model_dump")
-            else {},
-            "output_paths": [str(paths.video_path.resolve())],
-            "thumbnail_path": str(paths.thumbnail_path.resolve()),
-            "contained_files": sorted(
-                [
-                    paths.video_path.name,
-                    paths.thumbnail_path.name,
-                    paths.metadata_path.name,
-                ]
+        emit_openai_status(f"Extending Veo video by {extension_seconds} seconds...")
+        operation = _run_google_video_operation_with_retry(
+            create_operation=lambda: client.models.generate_videos(
+                model=api_model,
+                prompt=prompt,
+                video=source_video,
+                config=config,
             ),
-        }
-    )
-    save_generation_metadata(paths.metadata_path, metadata_payload)
+            poll_operation=lambda current_operation: client.operations.get(current_operation),
+            model_label=source_run.get("model_label", "VE03.1"),
+            action_label="Veo extension job",
+            metadata_payload=metadata_payload,
+            metadata_path=paths.metadata_path,
+        )
+
+        generated_videos = getattr(getattr(operation, "response", None), "generated_videos", None) or []
+        if not generated_videos:
+            raise RuntimeError("Veo extension finished, but did not return a generated video.")
+
+        generated_video = generated_videos[0]
+        client.files.download(file=generated_video.video)
+        generated_video.video.save(str(paths.video_path))
+        stage_reference_path = source_run.get("stage_reference_path", "")
+        if stage_reference_path and Path(stage_reference_path).exists():
+            Image.open(stage_reference_path).save(paths.thumbnail_path, format="PNG")
+
+        metadata_payload.update(
+            {
+                "video_status": "completed",
+                "google_video_reference": generated_video.video.model_dump(exclude_none=True)
+                if hasattr(generated_video.video, "model_dump")
+                else {},
+                "output_paths": [str(paths.video_path.resolve())],
+                "thumbnail_path": str(paths.thumbnail_path.resolve()),
+                "contained_files": sorted(
+                    [
+                        paths.video_path.name,
+                        paths.thumbnail_path.name,
+                        paths.metadata_path.name,
+                    ]
+                ),
+            }
+        )
+        save_generation_metadata(paths.metadata_path, metadata_payload)
+    except Exception as exc:
+        _mark_video_metadata_failed(paths.metadata_path, metadata_payload, exc)
+        raise
+
     st.session_state.latest_video_run = {
         "generation_folder_path": str(paths.generation_dir.resolve()),
         "video_path": str(paths.video_path.resolve()),
@@ -1609,26 +5644,54 @@ def render_latest_video_run(latest_video_run: dict[str, Any]) -> None:
         st.image(load_preview_image(thumbnail_path), caption="Thumbnail", width="stretch")
     if video_path and Path(video_path).exists():
         st.video(video_path)
+
+    metadata = latest_video_run.get("metadata", {})
+    metadata_path = latest_video_run.get("metadata_path", "")
+    is_bookmarked = metadata.get("bookmarked", False) if isinstance(metadata, dict) else False
+    bm_label = "Remove from saved" if is_bookmarked else "Save to favorites"
+    if st.button(bm_label, key="latest_video_bookmark_btn", width="stretch"):
+        set_video_bookmark(metadata_path, not is_bookmarked)
+        st.rerun()
+
     st.text_input("Video", value=video_path, disabled=True)
     st.text_input("Folder", value=latest_video_run.get("generation_folder_path", ""), disabled=True)
-    with st.expander("Video metadata", expanded=False):
-        st.json(latest_video_run.get("metadata", {}))
+    if latest_video_run.get("subject_generation_folder_path"):
+        st.text_input(
+            "Subject videos",
+            value=latest_video_run.get("subject_generation_folder_path", ""),
+            disabled=True,
+        )
+    if latest_video_run.get("background_generation_folder_path"):
+        st.text_input(
+            "Background videos",
+            value=latest_video_run.get("background_generation_folder_path", ""),
+            disabled=True,
+        )
+    with st.expander("Metadata", expanded=False):
+        st.json(metadata)
 
 
-def render_recent_video_runs(video_runs: list[dict[str, Any]]) -> None:
-    st.divider()
-    st.markdown('<div class="pt-panel-title">Recent animations</div>', unsafe_allow_html=True)
+def render_recent_video_runs(
+    video_runs: list[dict[str, Any]],
+    key_prefix: str = "recent_video",
+    limit: int = 8,
+) -> None:
     if not video_runs:
         st.caption("No saved animations yet.")
         return
 
-    for index, run in enumerate(video_runs[:8], start=1):
+    for index, run in enumerate(video_runs[:limit], start=1):
         folder_name = run.get("generation_folder_name", f"animation_{index}")
         provider = run.get("provider", "")
         model = run.get("model_label", "")
         video_path = (run.get("output_paths") or [""])[0]
+        run_meta_path = run.get("metadata_path", "")
+        is_bookmarked = run.get("bookmarked", False)
         with st.container(border=True):
-            st.caption(f"{folder_name} | {provider} {model}".strip())
+            caption_parts = [folder_name]
+            if provider or model:
+                caption_parts.append(f"{provider} {model}".strip())
+            st.caption(" | ".join(part for part in caption_parts if part).strip())
             if video_path and Path(video_path).exists():
                 st.video(video_path)
             elif video_path:
@@ -1636,19 +5699,688 @@ def render_recent_video_runs(video_runs: list[dict[str, Any]]) -> None:
                 if thumbnail_path and Path(thumbnail_path).exists():
                     st.image(load_preview_image(thumbnail_path), caption="Preview", width="stretch")
                 st.caption("Video file was not found locally.")
-            if st.button(
-                "Edit / extend this",
-                key=f"select_recent_video_{index}_{run.get('metadata_path', '')}",
+            btn_cols = st.columns(2, gap="small")
+            if btn_cols[0].button(
+                "Edit / extend",
+                key=f"{key_prefix}_select_{index}_{run_meta_path}",
                 width="stretch",
             ):
-                st.session_state.video_selected_animation_metadata_path = run.get("metadata_path", "")
+                st.session_state.video_selected_animation_metadata_path = run_meta_path
                 st.rerun()
+            bm_label = "Unsave" if is_bookmarked else "Save"
+            if btn_cols[1].button(
+                bm_label,
+                key=f"{key_prefix}_bm_{index}_{run_meta_path}",
+                width="stretch",
+            ):
+                set_video_bookmark(run_meta_path, not is_bookmarked)
+                st.rerun()
+
+
+def _video_gallery_row_id(metadata_path: str) -> str:
+    return hashlib.sha256(metadata_path.encode("utf-8", errors="replace")).hexdigest()[:20]
+
+
+def _video_run_search_blob(run: dict[str, Any]) -> str:
+    names = run.get("output_filenames") or []
+    name_str = " ".join(str(n) for n in names) if isinstance(names, list) else str(names)
+    return " ".join(
+        [
+            str(run.get("generation_folder_name", "")),
+            str(run.get("provider", "")),
+            str(run.get("model_label", "")),
+            str(run.get("prompt", "")),
+            str(run.get("display_prompt_summary", "")),
+            str(run.get("original_user_prompt", "")),
+            name_str,
+        ]
+    ).lower()
+
+
+def render_video_full_gallery(all_runs: list[dict[str, Any]]) -> None:
+    render_section_heading(
+        "Video gallery",
+        "Every animation saved on this machine",
+        "Close from Video history → Close full gallery.",
+    )
+
+    filter_columns = st.columns([1, 1.2, 2.2], gap="medium")
+    filter_columns[0].toggle(
+        "Bookmarked only",
+        key="video_gallery_bookmarked_only",
+    )
+    filter_columns[1].text_input(
+        "Search gallery",
+        key="video_gallery_search",
+        placeholder="Folder, prompt, model…",
+    )
+    filter_columns[2].caption(f"{len(all_runs)} animations on disk")
+
+    search_value = st.session_state.video_gallery_search.strip().lower()
+    filtered = all_runs
+    if st.session_state.video_gallery_bookmarked_only:
+        filtered = [r for r in filtered if r.get("bookmarked")]
+    if search_value:
+        filtered = [r for r in filtered if search_value in _video_run_search_blob(r)]
+
+    if not filtered:
+        st.info("No animations match the current gallery filters.")
+        return
+
+    gallery_columns = st.columns(2, gap="large")
+    for index, run in enumerate(filtered):
+        run_meta_path = run.get("metadata_path", "")
+        row_id = _video_gallery_row_id(run_meta_path or str(index))
+        folder_name = run.get("generation_folder_name", f"animation_{index}")
+        provider = run.get("provider", "")
+        model = run.get("model_label", "")
+        video_path = (run.get("output_paths") or [""])[0]
+        is_bookmarked = run.get("bookmarked", False)
+        prompt_bits = (
+            run.get("display_prompt_summary")
+            or run.get("original_user_prompt")
+            or run.get("prompt")
+            or ""
+        )
+        summary = summarize_text(str(prompt_bits), max_length=120) if prompt_bits else ""
+
+        with gallery_columns[index % 2]:
+            with st.container(border=True):
+                caption_parts = [folder_name]
+                if provider or model:
+                    caption_parts.append(f"{provider} {model}".strip())
+                st.caption(" | ".join(p for p in caption_parts if p).strip())
+                if video_path and Path(video_path).exists():
+                    st.video(video_path)
+                elif video_path:
+                    thumbnail_path = run.get("thumbnail_path", "")
+                    if thumbnail_path and Path(thumbnail_path).exists():
+                        st.image(load_preview_image(thumbnail_path), caption="Preview", width="stretch")
+                    st.caption("Video file was not found locally.")
+                if summary:
+                    st.caption(summary)
+
+                bookmark_label = "Remove bookmark" if is_bookmarked else "Bookmark"
+                if st.button(
+                    bookmark_label,
+                    key=f"vg_bm_{row_id}_{index}",
+                    width="stretch",
+                ):
+                    set_video_bookmark(run_meta_path, not is_bookmarked)
+                    st.rerun()
+                if st.button(
+                    "Edit / extend this",
+                    key=f"vg_sel_{row_id}_{index}",
+                    width="stretch",
+                ):
+                    st.session_state.video_selected_animation_metadata_path = run_meta_path
+                    st.session_state.show_video_gallery = False
+                    st.rerun()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# AUDIO WORKSPACE
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def _audio_layer_controls(prefix: str, label: str) -> None:
+    """Render mixing controls for one audio layer (SFX / Voice / Music)."""
+    st.markdown(f"**{label}**")
+    st.slider("Volume %", 0, 200, key=f"audio_{prefix}_volume")
+    eq_cols = st.columns(3, gap="small")
+    eq_cols[0].slider("Bass", -12.0, 12.0, step=0.5, key=f"audio_{prefix}_bass", format="%.1f dB")
+    eq_cols[1].slider("Mid", -12.0, 12.0, step=0.5, key=f"audio_{prefix}_mid", format="%.1f dB")
+    eq_cols[2].slider("Treble", -12.0, 12.0, step=0.5, key=f"audio_{prefix}_treble", format="%.1f dB")
+
+    fx_cols = st.columns(3, gap="small")
+    fx_cols[0].slider("Reverb", 0.0, 1.0, step=0.05, key=f"audio_{prefix}_reverb")
+    fx_cols[1].slider("Rev. decay", 0.1, 1.0, step=0.05, key=f"audio_{prefix}_reverb_decay")
+    fx_cols[2].slider("Pitch (st)", -6.0, 6.0, step=0.5, key=f"audio_{prefix}_pitch")
+
+    pan_cols = st.columns(3, gap="small")
+    pan_cols[0].slider("Pan (L/R)", -1.0, 1.0, step=0.1, key=f"audio_{prefix}_pan")
+    pan_cols[1].slider("Fade in (s)", 0.0, 5.0, step=0.1, key=f"audio_{prefix}_fade_in")
+    pan_cols[2].slider("Fade out (s)", 0.0, 5.0, step=0.1, key=f"audio_{prefix}_fade_out")
+    st.slider("Offset (s)", 0.0, 10.0, step=0.1, key=f"audio_{prefix}_offset")
+
+
+def _collect_layer_settings(prefix: str) -> AudioLayerSettings:
+    return AudioLayerSettings(
+        volume_pct=int(st.session_state.get(f"audio_{prefix}_volume", 100)),
+        bass_db=float(st.session_state.get(f"audio_{prefix}_bass", 0)),
+        mid_db=float(st.session_state.get(f"audio_{prefix}_mid", 0)),
+        treble_db=float(st.session_state.get(f"audio_{prefix}_treble", 0)),
+        reverb_amount=float(st.session_state.get(f"audio_{prefix}_reverb", 0)),
+        reverb_decay=float(st.session_state.get(f"audio_{prefix}_reverb_decay", 0.4)),
+        pitch_semitones=float(st.session_state.get(f"audio_{prefix}_pitch", 0)),
+        pan=float(st.session_state.get(f"audio_{prefix}_pan", 0)),
+        fade_in_sec=float(st.session_state.get(f"audio_{prefix}_fade_in", 0)),
+        fade_out_sec=float(st.session_state.get(f"audio_{prefix}_fade_out", 0)),
+        offset_sec=float(st.session_state.get(f"audio_{prefix}_offset", 0)),
+    )
+
+
+def _collect_mixer_settings() -> MixerSettings:
+    return MixerSettings(
+        master_volume_pct=int(st.session_state.get("audio_master_volume", 100)),
+        normalize=bool(st.session_state.get("audio_master_normalize", True)),
+        compress=bool(st.session_state.get("audio_master_compress", False)),
+        compress_threshold_db=float(st.session_state.get("audio_master_compress_threshold", -20)),
+        compress_ratio=float(st.session_state.get("audio_master_compress_ratio", 4)),
+    )
+
+
+def _load_audio_video_runs() -> list[dict[str, Any]]:
+    """Load all video runs that can be used as audio sources."""
+    return load_all_video_runs()
+
+
+def render_audio_workspace(
+    api_key: str,
+    elevenlabs_api_key: str,
+) -> None:
+    """Full Audio workspace with 3-column layout: setup | generator+mixer | history."""
+
+    for _pkey, _wkey in [
+        ("_pending_audio_sfx_text", "audio_sfx_text"),
+        ("_pending_audio_voice_text", "audio_voice_text"),
+        ("_pending_audio_music_text", "audio_music_text"),
+    ]:
+        pending = st.session_state.pop(_pkey, None)
+        if pending is not None:
+            st.session_state[_wkey] = pending
+
+    all_video_runs = _load_audio_video_runs()
+    video_lookup: dict[str, dict[str, Any]] = {}
+    video_labels: list[str] = []
+    for run in all_video_runs:
+        meta_path = run.get("metadata_path", "")
+        folder = run.get("generation_folder_name", "untitled")
+        provider = run.get("provider", "")
+        model = run.get("model_label", "")
+        label = f"{folder} | {provider} {model}".strip().rstrip("|").strip()
+        video_lookup[meta_path] = run
+        video_labels.append(label)
+
+    meta_to_label = dict(zip(video_lookup.keys(), video_labels))
+    label_to_meta = dict(zip(video_labels, video_lookup.keys()))
+
+    audio_layout = st.columns([1.08, 2.36, 0.72], gap="large")
+
+    # ── LEFT COLUMN: setup + source + generators ────────────────────────────
+    with audio_layout[0]:
+        with st.container(border=True):
+            st.markdown('<div class="pt-rail-title">Audio setup</div>', unsafe_allow_html=True)
+
+            if not elevenlabs_api_key:
+                st.warning("ELEVENLABS_API_KEY not found. Add it to `.env` to enable audio generation.")
+            if not api_key:
+                st.warning("OPENAI_API_KEY not found. Video analysis requires it.")
+
+            st.markdown('<hr class="pt-rail-divider">', unsafe_allow_html=True)
+            st.markdown("**Source video**")
+            source_mode = st.radio(
+                "Source",
+                options=["From video gallery", "Upload video"],
+                key="audio_source_mode",
+                label_visibility="collapsed",
+                horizontal=True,
+            )
+
+            selected_video_path = ""
+            selected_video_meta: dict[str, Any] = {}
+
+            if source_mode == "From video gallery" and video_labels:
+                current_meta = st.session_state.get("audio_selected_video_meta_path", "")
+                current_label = meta_to_label.get(current_meta, video_labels[0] if video_labels else "")
+                idx = video_labels.index(current_label) if current_label in video_labels else 0
+                chosen_label = st.selectbox(
+                    "Select animation",
+                    options=video_labels,
+                    index=idx,
+                    key="_audio_video_select",
+                )
+                if chosen_label:
+                    chosen_meta = label_to_meta.get(chosen_label, "")
+                    st.session_state.audio_selected_video_meta_path = chosen_meta
+                    run = video_lookup.get(chosen_meta, {})
+                    paths = run.get("output_paths", [])
+                    if paths:
+                        selected_video_path = paths[0]
+                    selected_video_meta = run
+            elif source_mode == "From video gallery":
+                st.caption("No videos found. Generate some in the Video tab first.")
+            else:
+                uploaded = st.file_uploader("Upload a video file", type=["mp4", "webm", "mov"], key="_audio_upload")
+                if uploaded:
+                    upload_dir = AUDIO_OUTPUTS_DIR / "_uploads"
+                    upload_dir.mkdir(parents=True, exist_ok=True)
+                    dest = upload_dir / uploaded.name
+                    dest.write_bytes(uploaded.getvalue())
+                    selected_video_path = str(dest)
+                    st.session_state.audio_uploaded_video_path = selected_video_path
+
+            if selected_video_path and Path(selected_video_path).exists():
+                st.caption(f"`{Path(selected_video_path).name}`")
+            else:
+                st.caption("No video selected.")
+
+            st.markdown('<hr class="pt-rail-divider">', unsafe_allow_html=True)
+
+            # ── Analyze button ──────────────────────────
+            if st.button(
+                "Analyze video for audio",
+                key="audio_analyze_btn",
+                width="stretch",
+                disabled=not (selected_video_path and api_key),
+            ):
+                with st.spinner("Analyzing video with GPT-4o..."):
+                    try:
+                        original_prompt = selected_video_meta.get(
+                            "prompt",
+                            selected_video_meta.get("original_user_prompt", ""),
+                        )
+                        analysis = analyze_video_for_audio(
+                            api_key=api_key,
+                            video_path=selected_video_path,
+                            original_prompt=original_prompt,
+                            metadata=selected_video_meta,
+                        )
+                        st.session_state.audio_analysis = analysis
+                        st.session_state._pending_audio_sfx_text = analysis.get("sfx_description", "")
+                        st.session_state._pending_audio_voice_text = analysis.get("dialogue_guess", "")
+                        st.session_state._pending_audio_music_text = analysis.get("music_mood", "")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Analysis failed: {exc}")
+
+            analysis = st.session_state.get("audio_analysis", {})
+            if analysis:
+                with st.expander("Analysis results", expanded=True):
+                    st.caption(f"**Scene:** {analysis.get('scene_description', '')}")
+                    st.caption(f"**Has audio:** {'Yes' if analysis.get('has_audio') else 'No'}")
+
+        # ── Generation controls ─────────────────────────
+        with st.container(border=True):
+            st.markdown('<div class="pt-rail-title">Generate audio layers</div>', unsafe_allow_html=True)
+
+            gen_tabs = st.tabs(["Lip Sync", "SFX", "Voice", "Music"])
+
+            # Lip Sync tab
+            with gen_tabs[0]:
+                st.caption(
+                    "Detects when a character's mouth is open, then generates "
+                    "timed dialogue that starts and stops with the lip movement."
+                )
+                st.slider(
+                    "Sensitivity (lower = stricter)",
+                    0.05, 0.30, step=0.01,
+                    key="audio_lipsync_sensitivity",
+                    help="Dark-pixel ratio threshold for mouth-open detection. "
+                         "Lower values require a more obviously open mouth.",
+                )
+                ls_voice_label = st.selectbox(
+                    "Voice for lip sync",
+                    options=list(VOICE_PRESETS.keys()),
+                    key="_audio_lipsync_voice_preset",
+                )
+                ls_voice_id = VOICE_PRESETS.get(ls_voice_label) or st.session_state.audio_voice_id
+
+                detect_col, gen_col = st.columns(2, gap="small")
+                if detect_col.button(
+                    "Detect mouth timing",
+                    key="audio_lipsync_detect_btn",
+                    width="stretch",
+                    disabled=not selected_video_path,
+                ):
+                    with st.spinner("Scanning frames for mouth movement..."):
+                        try:
+                            segs = detect_mouth_timing(
+                                selected_video_path,
+                                dark_ratio_threshold=float(st.session_state.audio_lipsync_sensitivity),
+                            )
+                            st.session_state.audio_lipsync_segments = [
+                                {"start": s.start_sec, "end": s.end_sec, "dur": s.duration_sec}
+                                for s in segs
+                            ]
+                            st.session_state._lipsync_detection_ran = True
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Detection failed: {exc}")
+
+                stored_segs = st.session_state.get("audio_lipsync_segments", [])
+                detection_ran = st.session_state.get("_lipsync_detection_ran", False)
+                if stored_segs:
+                    st.success(f"Found {len(stored_segs)} speaking segment(s)")
+                    for i, s in enumerate(stored_segs):
+                        st.caption(f"  {i+1}. {s['start']:.1f}s – {s['end']:.1f}s ({s['dur']:.1f}s)")
+                elif detection_ran:
+                    st.warning(
+                        "No mouth movement detected in this video. "
+                        "Try lowering the sensitivity slider, or use the "
+                        "Voice tab to generate narration instead."
+                    )
+                else:
+                    st.caption("Click 'Detect mouth timing' to scan the video.")
+
+                if gen_col.button(
+                    "Generate lip sync audio",
+                    key="audio_lipsync_gen_btn",
+                    width="stretch",
+                    disabled=not (stored_segs and elevenlabs_api_key and api_key and selected_video_path),
+                ):
+                    with st.spinner("Generating timed dialogue..."):
+                        try:
+                            seg_objects = [
+                                MouthSegment(s["start"], s["end"], s["dur"])
+                                for s in stored_segs
+                            ]
+                            original_prompt = selected_video_meta.get(
+                                "prompt",
+                                selected_video_meta.get("original_user_prompt", ""),
+                            )
+                            path = generate_lipsync_audio(
+                                elevenlabs_api_key=elevenlabs_api_key,
+                                openai_api_key=api_key,
+                                video_path=selected_video_path,
+                                segments=seg_objects,
+                                voice_id=ls_voice_id,
+                                model_id=st.session_state.audio_voice_model,
+                                original_prompt=original_prompt,
+                                metadata=selected_video_meta,
+                            )
+                            st.session_state.audio_lipsync_path = str(path)
+                            st.session_state.audio_voice_path = str(path)
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Lip sync generation failed: {exc}")
+
+                lipsync_path = st.session_state.get("audio_lipsync_path", "")
+                if lipsync_path and Path(lipsync_path).exists():
+                    st.audio(lipsync_path)
+                    st.caption(f"`{Path(lipsync_path).name}`")
+
+            # SFX tab
+            with gen_tabs[1]:
+                st.text_area("SFX description", key="audio_sfx_text", height=80,
+                             placeholder="ocean waves crashing, seagulls, light breeze...")
+                sfx_cols = st.columns(2, gap="small")
+                sfx_cols[0].slider("Duration (s)", 1.0, 30.0, step=0.5, key="audio_sfx_duration")
+                sfx_cols[1].slider("Prompt influence", 0.0, 1.0, step=0.05, key="audio_sfx_prompt_influence")
+                st.toggle("Loop", key="audio_sfx_loop")
+                _sfx_text = (st.session_state.get("audio_sfx_text") or "").strip()
+                if st.button("Generate SFX", key="audio_gen_sfx_btn", width="stretch",
+                             disabled=not elevenlabs_api_key):
+                    if not _sfx_text:
+                        st.warning("Type an SFX description or analyze a video first.")
+                    else:
+                        with st.spinner("Generating sound effects..."):
+                            try:
+                                path = generate_sfx(
+                                    api_key=elevenlabs_api_key,
+                                    text=_sfx_text,
+                                    duration_seconds=float(st.session_state.audio_sfx_duration),
+                                    prompt_influence=float(st.session_state.audio_sfx_prompt_influence),
+                                    loop=bool(st.session_state.audio_sfx_loop),
+                                )
+                                st.session_state.audio_sfx_path = str(path)
+                                st.rerun()
+                            except Exception as exc:
+                                st.error(f"SFX generation failed: {exc}")
+                if st.session_state.audio_sfx_path and Path(st.session_state.audio_sfx_path).exists():
+                    st.audio(st.session_state.audio_sfx_path)
+                    st.caption(f"`{Path(st.session_state.audio_sfx_path).name}`")
+
+            # Voice tab
+            with gen_tabs[2]:
+                st.text_area("Dialogue / narration", key="audio_voice_text", height=80,
+                             placeholder="Hey there! Welcome to the wild side of Florida!")
+                voice_preset_label = st.selectbox(
+                    "Voice",
+                    options=list(VOICE_PRESETS.keys()),
+                    key="_audio_voice_preset",
+                )
+                selected_voice_id = VOICE_PRESETS.get(voice_preset_label)
+                if selected_voice_id is not None:
+                    st.session_state.audio_voice_id = selected_voice_id
+
+                with st.expander("Voice library search"):
+                    st.text_input("Search voices", key="audio_voice_search",
+                                  placeholder="e.g. deep male narrator")
+                    if st.button("Search", key="audio_voice_search_btn"):
+                        try:
+                            voices = list_voices(elevenlabs_api_key, st.session_state.audio_voice_search)
+                            for v in voices[:10]:
+                                vc = st.columns([2, 1])
+                                vc[0].caption(f"**{v['name']}** — {v['labels']}")
+                                if vc[1].button("Use", key=f"voice_pick_{v['voice_id']}"):
+                                    st.session_state.audio_voice_id = v["voice_id"]
+                                    st.rerun()
+                        except Exception as exc:
+                            st.error(f"Voice search failed: {exc}")
+
+                tts_model = st.selectbox(
+                    "TTS model",
+                    options=[m[0] for m in ELEVENLABS_TTS_MODELS],
+                    format_func=lambda x: dict(ELEVENLABS_TTS_MODELS).get(x, x),
+                    key="audio_voice_model",
+                )
+                _voice_text = (st.session_state.get("audio_voice_text") or "").strip()
+                _voice_id = (st.session_state.get("audio_voice_id") or "").strip() or "JBFqnCBsd6RMkjVDRZzb"
+                if st.button("Generate voice", key="audio_gen_voice_btn", width="stretch",
+                             disabled=not elevenlabs_api_key):
+                    if not _voice_text:
+                        st.warning("Type dialogue/narration or analyze a video first.")
+                    else:
+                        with st.spinner("Generating speech..."):
+                            try:
+                                path = generate_voice(
+                                    api_key=elevenlabs_api_key,
+                                    text=_voice_text,
+                                    voice_id=_voice_id,
+                                    model_id=st.session_state.audio_voice_model,
+                                )
+                                st.session_state.audio_voice_path = str(path)
+                                st.rerun()
+                            except Exception as exc:
+                                st.error(f"Voice generation failed: {exc}")
+                if st.session_state.audio_voice_path and Path(st.session_state.audio_voice_path).exists():
+                    st.audio(st.session_state.audio_voice_path)
+                    st.caption(f"`{Path(st.session_state.audio_voice_path).name}`")
+
+            # Music tab
+            with gen_tabs[3]:
+                st.text_area("Music mood / direction", key="audio_music_text", height=80,
+                             placeholder="upbeat tropical pop, ukulele, steel drums, 120 BPM")
+                st.slider("Duration (seconds)", 5, 60, step=1, key="audio_music_duration_sec")
+                _music_text = (st.session_state.get("audio_music_text") or "").strip()
+                if st.button("Generate music", key="audio_gen_music_btn", width="stretch",
+                             disabled=not elevenlabs_api_key):
+                    if not _music_text:
+                        st.warning("Type a music mood/direction or analyze a video first.")
+                    else:
+                        with st.spinner("Composing music..."):
+                            try:
+                                path = generate_music(
+                                    api_key=elevenlabs_api_key,
+                                    prompt=_music_text,
+                                    duration_ms=int(st.session_state.audio_music_duration_sec) * 1000,
+                                )
+                                st.session_state.audio_music_path = str(path)
+                                st.rerun()
+                            except Exception as exc:
+                                st.error(f"Music generation failed: {exc}")
+                if st.session_state.audio_music_path and Path(st.session_state.audio_music_path).exists():
+                    st.audio(st.session_state.audio_music_path)
+                    st.caption(f"`{Path(st.session_state.audio_music_path).name}`")
+
+    # ── MIDDLE COLUMN: preview + mixer + export ─────────────────────────────
+    with audio_layout[1]:
+        with st.container(border=True):
+            render_section_heading("Audio", "Mix and export audio for your animations", "")
+
+            if selected_video_path and Path(selected_video_path).exists():
+                st.video(selected_video_path)
+            else:
+                st.info("Select or upload a video in the setup panel to begin.")
+
+            st.markdown('<hr class="pt-rail-divider">', unsafe_allow_html=True)
+
+            # ── Per-layer mixer ─────────────────────
+            has_sfx = bool(st.session_state.audio_sfx_path and Path(st.session_state.audio_sfx_path).exists())
+            has_voice = bool(st.session_state.audio_voice_path and Path(st.session_state.audio_voice_path).exists())
+            has_music = bool(st.session_state.audio_music_path and Path(st.session_state.audio_music_path).exists())
+            layer_count = sum([has_sfx, has_voice, has_music])
+
+            if layer_count == 0:
+                st.caption("Generate at least one audio layer (SFX, Voice, or Music) to start mixing.")
+            else:
+                st.markdown("### Layer mixer")
+
+                mixer_tabs = st.tabs(
+                    [t for t, h in [("SFX", has_sfx), ("Voice", has_voice), ("Music", has_music)] if h]
+                )
+                tab_idx = 0
+                if has_sfx:
+                    with mixer_tabs[tab_idx]:
+                        st.audio(st.session_state.audio_sfx_path)
+                        _audio_layer_controls("sfx", "SFX / Ambience")
+                    tab_idx += 1
+                if has_voice:
+                    with mixer_tabs[tab_idx]:
+                        st.audio(st.session_state.audio_voice_path)
+                        _audio_layer_controls("voice", "Voice / Dialogue")
+                    tab_idx += 1
+                if has_music:
+                    with mixer_tabs[tab_idx]:
+                        st.audio(st.session_state.audio_music_path)
+                        _audio_layer_controls("music", "Background Music")
+
+                st.markdown('<hr class="pt-rail-divider">', unsafe_allow_html=True)
+
+                # ── Master controls ─────────────────
+                st.markdown("### Master")
+                master_cols = st.columns(3, gap="small")
+                master_cols[0].slider("Master volume %", 0, 200, key="audio_master_volume")
+                master_cols[1].toggle("Normalize loudness", key="audio_master_normalize")
+                master_cols[2].toggle("Compression", key="audio_master_compress")
+                if st.session_state.audio_master_compress:
+                    comp_cols = st.columns(2, gap="small")
+                    comp_cols[0].slider("Threshold (dB)", -40.0, 0.0, step=1.0,
+                                        key="audio_master_compress_threshold")
+                    comp_cols[1].slider("Ratio", 1.0, 20.0, step=0.5,
+                                        key="audio_master_compress_ratio")
+
+                st.markdown('<hr class="pt-rail-divider">', unsafe_allow_html=True)
+
+                # ── Mix + Export buttons ────────────
+                action_cols = st.columns(2, gap="medium")
+                if action_cols[0].button("Preview mix", key="audio_preview_mix_btn", width="stretch"):
+                    with st.spinner("Mixing audio layers..."):
+                        try:
+                            paths: list[Path] = []
+                            settings: list[AudioLayerSettings] = []
+                            if has_sfx:
+                                paths.append(Path(st.session_state.audio_sfx_path))
+                                settings.append(_collect_layer_settings("sfx"))
+                            if has_voice:
+                                paths.append(Path(st.session_state.audio_voice_path))
+                                settings.append(_collect_layer_settings("voice"))
+                            if has_music:
+                                paths.append(Path(st.session_state.audio_music_path))
+                                settings.append(_collect_layer_settings("music"))
+
+                            AUDIO_OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+                            mix_path = AUDIO_OUTPUTS_DIR / "_preview_mix.mp3"
+                            mix_audio_layers(
+                                layer_paths=paths,
+                                layer_settings=settings,
+                                mixer_settings=_collect_mixer_settings(),
+                                output_path=mix_path,
+                            )
+                            st.session_state.audio_mixed_path = str(mix_path)
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Mix failed: {exc}")
+
+                if action_cols[1].button(
+                    "Export to video",
+                    key="audio_export_btn",
+                    width="stretch",
+                    disabled=not (st.session_state.audio_mixed_path and selected_video_path),
+                ):
+                    with st.spinner("Muxing audio into video..."):
+                        try:
+                            video_p = Path(selected_video_path)
+                            out_name = f"{video_p.stem}_with_audio.mp4"
+                            out_path = video_p.parent / out_name
+                            mux_audio_into_video(
+                                video_path=selected_video_path,
+                                audio_path=st.session_state.audio_mixed_path,
+                                output_path=out_path,
+                            )
+                            st.session_state.audio_final_video_path = str(out_path)
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Export failed: {exc}")
+
+                if st.session_state.audio_mixed_path and Path(st.session_state.audio_mixed_path).exists():
+                    st.markdown("**Mixed audio preview:**")
+                    st.audio(st.session_state.audio_mixed_path)
+
+                if st.session_state.audio_final_video_path and Path(st.session_state.audio_final_video_path).exists():
+                    st.markdown("**Final video with audio:**")
+                    st.video(st.session_state.audio_final_video_path)
+                    st.caption(f"`{st.session_state.audio_final_video_path}`")
+
+    # ── RIGHT COLUMN: audio file history ────────────────────────────────────
+    with audio_layout[2]:
+        with st.container(border=True):
+            st.markdown('<div class="pt-panel-title">Audio history</div>', unsafe_allow_html=True)
+            st.caption(f"Folder: `{AUDIO_OUTPUTS_DIR.resolve()}`")
+
+            audio_files = sorted(
+                AUDIO_OUTPUTS_DIR.glob("*.mp3"),
+                key=lambda p: p.stat().st_mtime if p.exists() else 0,
+                reverse=True,
+            ) if AUDIO_OUTPUTS_DIR.exists() else []
+
+            final_videos = sorted(
+                [
+                    p for d in [AUDIO_OUTPUTS_DIR]
+                    if d.exists()
+                    for p in d.parent.rglob("*_with_audio.mp4")
+                ],
+                key=lambda p: p.stat().st_mtime if p.exists() else 0,
+                reverse=True,
+            )[:10]
+
+            if final_videos:
+                st.markdown("**Recent exports**")
+                for vp in final_videos[:5]:
+                    with st.container(border=True):
+                        st.caption(vp.name)
+                        st.video(str(vp))
+
+            if audio_files:
+                st.divider()
+                st.markdown("**Generated audio clips**")
+                for af in audio_files[:12]:
+                    if af.name.startswith("_"):
+                        continue
+                    with st.container(border=True):
+                        kind = "SFX" if "sfx" in af.name else "Voice" if "voice" in af.name else "Music" if "music" in af.name else "Audio"
+                        st.caption(f"{kind} — {af.name}")
+                        st.audio(str(af))
+            elif not final_videos:
+                st.caption("No audio files yet. Generate SFX, voice, or music to see them here.")
 
 
 def render_video_edit_extend_panel(
     video_run: dict[str, Any],
     api_key: str,
     gemini_api_key: str,
+    xai_api_key: str = "",
 ) -> None:
     metadata_path = video_run.get("metadata_path", "")
     provider = video_run.get("provider", "")
@@ -1658,14 +6390,21 @@ def render_video_edit_extend_panel(
 
     st.divider()
     with st.container(border=True):
-        st.markdown("**Edit / extend animation**")
+        st.markdown("**Extend animation**")
         st.caption(f"Selected: `{video_run.get('generation_folder_name', 'latest animation')}` | {provider} {model_label}")
         if video_path and Path(video_path).exists():
             st.video(video_path)
         else:
-            st.caption("The saved video file was not found locally, but metadata may still allow provider-based edits.")
+            st.caption("Video file missing locally. Provider extensions may still work.")
 
-        edit_supported = provider == "OpenAI" and bool(video_run.get("video_id"))
+        # xAI extension requires the source clip to be 2–15s (per xAI video docs).
+        # Extended outputs (>15s) cannot be extended again by the API.
+        xai_source_duration = video_run.get("xai_video_duration") or video_run.get("duration_seconds") or 0
+        try:
+            xai_source_duration = int(xai_source_duration)
+        except (TypeError, ValueError):
+            xai_source_duration = 0
+        xai_duration_too_long = provider == "xAI" and xai_source_duration > 15
         extend_supported = (
             (provider == "OpenAI" and bool(video_run.get("video_id")))
             or (
@@ -1673,78 +6412,79 @@ def render_video_edit_extend_panel(
                 and bool(video_run.get("google_video_reference"))
                 and str(video_run.get("api_model", "")).startswith("veo-3.1")
             )
+            or (
+                provider == "xAI"
+                and bool(video_run.get("xai_video_url"))
+                and not xai_duration_too_long
+            )
         )
 
-        edit_tab, extend_tab = st.tabs(["Edit", "Extend"])
-        with edit_tab:
-            apply_pending_field_update("video_edit_instructions")
-            st.text_area(
-                "Edit instructions",
-                key="video_edit_instructions",
-                height=110,
-                placeholder="Tell the model what to adjust while preserving the animation.",
-            )
-            render_voice_input_controls("video_edit_instructions", "Video edit prompt", api_key)
-            if not edit_supported:
-                st.info("Video edit/remix is currently available only for saved Sora/OpenAI videos with a video id.")
-            if st.button(
-                "Remix selected animation",
-                type="secondary",
-                width="stretch",
-                disabled=not edit_supported or not api_key,
-                key=f"edit_video_{panel_key}",
-            ):
-                started_at = time.time()
-                progress_bar = st.progress(3, text="0%")
-
-                def update_followup_progress(message: str) -> None:
-                    _ = message
-                    elapsed_seconds = int(time.time() - started_at)
-                    progress_value = min(95, 8 + int((elapsed_seconds / 240) * 82))
-                    progress_bar.progress(progress_value, text=f"{progress_value}%")
-
-                try:
-                    with openai_status_updates(update_followup_progress):
-                        run_openai_video_followup_generation(
-                            api_key=api_key,
-                            source_run=video_run,
-                            action="edit",
-                            prompt=st.session_state.video_edit_instructions.strip(),
-                            extension_seconds=8,
-                        )
-                    progress_bar.progress(100, text="100%")
-                    st.rerun()
-                except Exception as exc:
-                    progress_bar.progress(100, text="Failed")
-                    st.error(f"Video edit failed: {exc}")
-
-        with extend_tab:
+        if True:
             apply_pending_field_update("video_extend_instructions")
+            extend_placeholder = (
+                "Describe what happens in the next 8–10 seconds. The model continues from the last frame of this clip, "
+                "so write it like the next beat of the same scene (camera move, action, lighting, any new element)."
+                if provider == "xAI"
+                else "Tell the model what should happen in the next 8 seconds."
+            )
             st.text_area(
                 "Extension instructions",
                 key="video_extend_instructions",
                 height=110,
-                placeholder="Tell the model what should happen in the next 8 seconds.",
+                placeholder=extend_placeholder,
             )
             render_voice_input_controls("video_extend_instructions", "Video extend prompt", api_key)
-            extend_options = [8, 16] if provider == "OpenAI" else [8]
+            extend_options = [8, 16] if provider == "OpenAI" else [8, 10] if provider == "xAI" else [8]
             if st.session_state.video_extend_seconds not in extend_options:
-                st.session_state.video_extend_seconds = extend_options[0]
+                st.session_state.video_extend_seconds = extend_options[-1]
+            extend_help = (
+                "Grok extension adds 8 or 10 new seconds and returns a single stitched clip "
+                "(original + extension). The input clip must be 2–15 seconds."
+                if provider == "xAI"
+                else "Use 8 seconds to turn an 8-second clip into a longer sequence. Sora can also request 16 new seconds."
+            )
             st.selectbox(
                 "Extend by",
                 options=extend_options,
                 key="video_extend_seconds",
-                help="Use 8 seconds to turn an 8-second clip into a longer sequence. Sora can also request 16 new seconds.",
+                help=extend_help,
             )
+            if provider == "xAI" and xai_source_duration > 0:
+                projected_total = xai_source_duration + int(st.session_state.video_extend_seconds)
+                st.caption(
+                    f"Projected total length: **{xai_source_duration}s + {int(st.session_state.video_extend_seconds)}s "
+                    f"= {projected_total}s** (one stitched video)."
+                )
+            if provider == "xAI" and extend_supported:
+                _inherited_asset = str(
+                    video_run.get("asset_type") or video_run.get("product_type") or "Postcard"
+                )
+                _inherited_chroma = str(video_run.get("chroma_key_name") or "Super light gray")
+                st.caption(
+                    f"Stage rules carried over: **{_inherited_asset}** containment + flat "
+                    f"**{_inherited_chroma.lower()}** outside the frame, locked camera, no reframing. "
+                    "Your instructions describe what happens inside that same stage."
+                )
             if provider == "Google" and not str(video_run.get("api_model", "")).startswith("veo-3.1"):
                 st.info("Google video extension needs a saved Veo 3.1 video reference.")
+            elif provider == "xAI" and xai_duration_too_long:
+                st.warning(
+                    f"This clip is {xai_source_duration}s. Grok can only extend videos that are 2–15s, "
+                    "so extending an already-extended clip isn't supported by the API."
+                )
+            elif provider == "xAI" and not video_run.get("xai_video_url"):
+                st.warning(
+                    "Grok's video URL for this run isn't on file. xAI video URLs are ephemeral and expire, "
+                    "which means very old Grok runs can't be extended via the API. "
+                    "Re-generate the clip to enable extension."
+                )
             elif not extend_supported:
                 st.info("Extension needs a saved provider video reference from a completed generation.")
             if st.button(
                 "Extend selected animation",
                 type="primary",
                 width="stretch",
-                disabled=not extend_supported or (provider == "OpenAI" and not api_key) or (provider == "Google" and not gemini_api_key),
+                disabled=not extend_supported or (provider == "OpenAI" and not api_key) or (provider == "Google" and not gemini_api_key) or (provider == "xAI" and not xai_api_key),
                 key=f"extend_video_{panel_key}",
             ):
                 started_at = time.time()
@@ -1765,6 +6505,13 @@ def render_video_edit_extend_panel(
                                 prompt=st.session_state.video_extend_instructions.strip(),
                                 extension_seconds=int(st.session_state.video_extend_seconds),
                             )
+                        elif provider == "xAI":
+                            run_xai_grok_extension_generation(
+                                xai_api_key=xai_api_key,
+                                source_run=video_run,
+                                prompt=st.session_state.video_extend_instructions.strip(),
+                                extension_seconds=int(st.session_state.video_extend_seconds),
+                            )
                         else:
                             run_openai_video_followup_generation(
                                 api_key=api_key,
@@ -1780,69 +6527,961 @@ def render_video_edit_extend_panel(
                     st.error(f"Video extension failed: {exc}")
 
 
+def render_front_artwork_controls(
+    api_key: str,
+    design_template_options: dict[str, Any],
+    recent_image_lookup: dict[str, Any],
+    custom_design_templates: dict[str, Any],
+) -> None:
+    if not api_key:
+        st.warning(
+            "OPENAI_API_KEY is not set. Add it to your environment or local .env file "
+            "before generating artwork."
+        )
+
+    mode_title, mode_body, primary_button_label = get_mode_copy(
+        st.session_state.generation_mode
+    )
+    with st.container(border=True):
+        render_section_heading("Workspace", mode_title, mode_body)
+        render_status_message()
+
+        if st.session_state.generation_mode == "New":
+            st.text_input(
+                "Project name",
+                key="project_name",
+                placeholder="Optional",
+            )
+            _new_product_word = (
+                "sticker" if is_sticker_product(_session_product_type())
+                else "screen print" if is_screen_print_product(_session_product_type())
+                else "postcard"
+            )
+            if is_sticker_product(_session_product_type()):
+                st.selectbox(
+                    "Sticker shape",
+                    options=STICKER_SHAPE_OPTIONS,
+                    key="sticker_shape",
+                )
+            apply_pending_field_update("design_prompt")
+            st.text_area(
+                "Design prompt",
+                key="design_prompt",
+                height=140,
+                placeholder=f"Describe the {_new_product_word} artwork you want to create.",
+            )
+            render_prepare_prompt_controls("design_prompt", api_key, context="image_design")
+            render_voice_input_controls(
+                "design_prompt",
+                "Design prompt",
+                api_key,
+            )
+
+            st.selectbox(
+                "Design template",
+                options=list(design_template_options.keys()),
+                key="template_selection",
+                on_change=sync_style_with_design_template,
+            )
+            st.selectbox(
+                "Style preset",
+                options=get_style_names_for_design_template(
+                    st.session_state.template_selection
+                ),
+                key="style_preset",
+            )
+
+            selected_design_template = design_template_options[
+                st.session_state.template_selection
+            ]
+            selected_style = resolve_style_preset_for_prompt(
+                st.session_state.style_preset,
+                st.session_state.template_selection,
+            )
+
+            effective_base = sanitize_filename_base(
+                get_effective_new_base_name(
+                    st.session_state.project_name,
+                    st.session_state.design_prompt,
+                )
+            )
+            detail_parts = [f"File base: `{effective_base}`", selected_style["name"]]
+            if selected_design_template["name"]:
+                detail_parts.append(selected_design_template["name"])
+            st.caption(" | ".join(detail_parts))
+            st.caption(selected_style["description"])
+
+            batch_column, batch_count_column = st.columns([1.2, 1], gap="large")
+            batch_column.checkbox(
+                "Batch generation",
+                key="batch_mode",
+                help="Generate multiple source image variations in one run.",
+            )
+            if st.session_state.batch_mode:
+                batch_count_column.selectbox(
+                    "Variations",
+                    options=BATCH_OPTIONS,
+                    key="batch_count",
+                )
+                batch_count = int(st.session_state.batch_count)
+            else:
+                batch_count = 1
+                batch_count_column.caption("1 version")
+
+            with st.expander("Reference assets", expanded=False):
+                render_reference_asset_slot()
+
+            prompt_error = ""
+            composed_prompt = ""
+            uploaded_reference_files = st.session_state.get(REFERENCE_UPLOADER_KEY, [])
+            reference_prompt_bundle: dict[str, Any] | None = None
+            try:
+                composed_prompt = build_generation_prompt(
+                    st.session_state.design_prompt,
+                    st.session_state.style_preset,
+                    design_template_name=selected_design_template["name"] or None,
+                    design_template_text=selected_design_template["text"] or None,
+                    custom_style_template_name=None,
+                    custom_style_template_text=None,
+                    product_type=_session_product_type(),
+                    sticker_shape=_session_sticker_shape(),
+                )
+                if uploaded_reference_files:
+                    with tempfile.TemporaryDirectory() as preview_temp_dir:
+                        reference_prompt_bundle = prepare_reference_bundle(
+                            list(uploaded_reference_files),
+                            Path(preview_temp_dir),
+                        )
+                    composed_prompt = append_reference_context_to_prompt(
+                        composed_prompt,
+                        reference_prompt_bundle,
+                    )
+            except ValueError as exc:
+                prompt_error = str(exc)
+            except RuntimeError as exc:
+                prompt_error = str(exc)
+
+            with st.expander("Prompt preview", expanded=False):
+                if prompt_error:
+                    st.info(prompt_error)
+                else:
+                    st.code(composed_prompt, language="text")
+
+            if st.button(primary_button_label, type="primary", width="stretch"):
+                def _run_new_design_work() -> None:
+                    try:
+                        if not api_key:
+                            raise RuntimeError(
+                                "OPENAI_API_KEY is missing. Add it to your environment and try again."
+                            )
+                        if prompt_error:
+                            raise RuntimeError(prompt_error)
+
+                        batch_to_run = batch_count
+                        reference_text_note_summaries: list[str] = []
+                        reference_visual_asset_count = 0
+                        reference_video_count = 0
+                        reference_text_count = 0
+
+                        def execute_new_design(reference_bundle: dict[str, Any] | None) -> None:
+                            base_name_input = get_effective_new_base_name(
+                                st.session_state.project_name,
+                                st.session_state.design_prompt,
+                            )
+                            metadata_context = {
+                                "generation_mode": "new",
+                                "display_prompt_summary": st.session_state.design_prompt.strip(),
+                                "project_name": st.session_state.project_name.strip(),
+                                "original_user_prompt": st.session_state.design_prompt.strip(),
+                                "generation_request_text": st.session_state.design_prompt.strip(),
+                                "final_composed_prompt": composed_prompt,
+                                "selected_style_preset": selected_style["name"],
+                                "selected_style_category": selected_style["category"],
+                                "selected_style_description": selected_style["description"],
+                                "selected_template_name": selected_design_template["name"] or None,
+                                "selected_template_source": selected_design_template["source"],
+                                "selected_template_text": selected_design_template["text"] or None,
+                                "selected_custom_template": (
+                                    selected_design_template["name"]
+                                    if selected_design_template["source"] == "custom"
+                                    else None
+                                ),
+                                "selected_custom_style_template": None,
+                                "selected_custom_style_template_text": None,
+                                "base_image_path": None,
+                                "base_image_kind": None,
+                                "base_generation_folder_name": None,
+                                "base_generation_folder_path": None,
+                                "base_metadata_path": None,
+                                "variation_instructions": None,
+                                "edit_instructions": None,
+                                "change_strength": None,
+                                "reference_text_note_summaries": reference_text_note_summaries,
+                                "reference_visual_asset_count": reference_visual_asset_count,
+                                "reference_video_count": reference_video_count,
+                                "reference_text_count": reference_text_count,
+                            }
+
+                            if reference_bundle:
+                                def new_source_builder(
+                                    client: OpenAI,
+                                    path_set: Any,
+                                    index: int,
+                                ) -> None:
+                                    _ = index
+                                    generate_source_image_from_references(
+                                        client,
+                                        composed_prompt,
+                                        reference_bundle["api_image_paths"],
+                                        path_set.source_path,
+                                        transparent_bg=is_sticker_product(
+                                            _session_product_type()
+                                        ),
+                                    )
+
+                                execute_generation_run(
+                                    api_key=api_key,
+                                    batch_count=batch_to_run,
+                                    base_name_input=base_name_input,
+                                    source_builder=new_source_builder,
+                                    metadata_context=metadata_context,
+                                    reference_bundle=reference_bundle,
+                                )
+                                return
+
+                            def new_source_builder(
+                                client: OpenAI,
+                                path_set: Any,
+                                index: int,
+                            ) -> None:
+                                _ = index
+                                generate_source_image(
+                                    client,
+                                    composed_prompt,
+                                    path_set.source_path,
+                                    transparent_bg=is_sticker_product(
+                                        _session_product_type()
+                                    ),
+                                )
+
+                            execute_generation_run(
+                                api_key=api_key,
+                                batch_count=batch_to_run,
+                                base_name_input=base_name_input,
+                                source_builder=new_source_builder,
+                                metadata_context=metadata_context,
+                            )
+
+                        if uploaded_reference_files:
+                            with tempfile.TemporaryDirectory() as reference_temp_dir:
+                                reference_bundle = prepare_reference_bundle(
+                                    list(uploaded_reference_files),
+                                    Path(reference_temp_dir),
+                                )
+                                reference_text_note_summaries = [
+                                    summarize_reference_note(note["text"])
+                                    for note in reference_bundle.get("text_notes", [])
+                                ]
+                                reference_visual_asset_count = len(
+                                    reference_bundle.get("api_image_paths", [])
+                                )
+                                reference_video_count = reference_bundle["summary"].get("video_count", 0)
+                                reference_text_count = reference_bundle["summary"].get("text_count", 0)
+                                execute_new_design(reference_bundle)
+                        else:
+                            execute_new_design(None)
+                    except Exception as exc:
+                        st.session_state.status_message = f"Generation failed: {exc}"
+                        st.session_state.status_level = "error"
+                schedule_image_generation_dialog(_run_new_design_work)
+
+        elif st.session_state.generation_mode == "Create Variations":
+            selected_recent_image = render_recent_image_selector(
+                recent_image_lookup,
+                title="Recent image selector",
+            )
+
+            top_columns = st.columns([1, 1], gap="large")
+            top_columns[0].text_input(
+                "Project name",
+                key="project_name",
+                placeholder="Optional",
+            )
+            top_columns[1].selectbox(
+                "Change strength",
+                options=VARIATION_STRENGTH_LABELS,
+                key="variation_strength",
+            )
+            if is_sticker_product(_session_product_type()):
+                st.selectbox(
+                    "Sticker shape",
+                    options=STICKER_SHAPE_OPTIONS,
+                    key="sticker_shape",
+                )
+            effective_base = sanitize_filename_base(
+                get_effective_existing_base_name(
+                    st.session_state.project_name,
+                    selected_recent_image,
+                )
+            )
+            st.caption(f"File base: `{effective_base}`")
+            apply_pending_field_update("variation_instructions")
+            st.text_area(
+                "Variation instructions",
+                key="variation_instructions",
+                height=120,
+                placeholder="Describe what should change while staying related to the original image.",
+            )
+            render_prepare_prompt_controls("variation_instructions", api_key, context="image_variation")
+            render_voice_input_controls(
+                "variation_instructions",
+                "Variation prompt",
+                api_key,
+            )
+
+            prompt_error = ""
+            variation_prompt = ""
+            if selected_recent_image:
+                try:
+                    variation_prompt = build_variation_prompt(
+                        selected_recent_image,
+                        st.session_state.variation_instructions,
+                        st.session_state.variation_strength,
+                        product_type=_session_product_type(),
+                        sticker_shape=_session_sticker_shape(),
+                    )
+                except ValueError as exc:
+                    prompt_error = str(exc)
+
+            with st.expander("Prompt preview", expanded=False):
+                if prompt_error:
+                    st.info(prompt_error)
+                elif variation_prompt:
+                    st.code(variation_prompt, language="text")
+
+            if st.button(primary_button_label, type="primary", width="stretch"):
+                def _run_variation_work() -> None:
+                    try:
+                        if not api_key:
+                            raise RuntimeError(
+                                "OPENAI_API_KEY is missing. Add it to your environment and try again."
+                            )
+                        if not selected_recent_image:
+                            raise RuntimeError(
+                                "Please choose a recent image to build from."
+                            )
+                        if prompt_error:
+                            raise RuntimeError(prompt_error)
+    
+                        base_name_input = get_effective_existing_base_name(
+                            st.session_state.project_name,
+                            selected_recent_image,
+                        )
+    
+                        def variation_source_builder(
+                            client: OpenAI,
+                            path_set: Any,
+                            index: int,
+                        ) -> None:
+                            _ = index
+                            edit_source_image(
+                                client,
+                                variation_prompt,
+                                selected_recent_image["image_path"],
+                                path_set.source_path,
+                                transparent_bg=is_sticker_product(
+                                    _session_product_type()
+                                ),
+                            )
+    
+                        execute_generation_run(
+                            api_key=api_key,
+                            batch_count=1,
+                            base_name_input=base_name_input,
+                            source_builder=variation_source_builder,
+                            metadata_context={
+                                "generation_mode": "create_variations",
+                                "display_prompt_summary": st.session_state.variation_instructions.strip(),
+                                "project_name": st.session_state.project_name.strip(),
+                                "original_user_prompt": selected_recent_image[
+                                    "original_user_prompt"
+                                ],
+                                "generation_request_text": st.session_state.variation_instructions.strip(),
+                                "final_composed_prompt": variation_prompt,
+                                "selected_style_preset": selected_recent_image.get(
+                                    "selected_style_preset",
+                                    "",
+                                ),
+                                "selected_style_category": selected_recent_image.get(
+                                    "selected_style_category",
+                                    "",
+                                ),
+                                "selected_style_description": "",
+                                "selected_template_name": selected_recent_image.get(
+                                    "selected_template_name",
+                                    None,
+                                ),
+                                "selected_template_source": None,
+                                "selected_template_text": None,
+                                "selected_custom_template": None,
+                                "selected_custom_style_template": selected_recent_image.get(
+                                    "selected_custom_style_template",
+                                    None,
+                                ),
+                                "selected_custom_style_template_text": None,
+                                "base_image_path": selected_recent_image["image_path"],
+                                "base_image_kind": selected_recent_image["image_kind"],
+                                "base_generation_folder_name": selected_recent_image[
+                                    "generation_folder_name"
+                                ],
+                                "base_generation_folder_path": selected_recent_image[
+                                    "generation_folder_path"
+                                ],
+                                "base_metadata_path": selected_recent_image["metadata_path"],
+                                "variation_instructions": st.session_state.variation_instructions.strip(),
+                                "edit_instructions": None,
+                                "change_strength": st.session_state.variation_strength,
+                                "reference_text_note_summaries": [],
+                                "reference_visual_asset_count": 0,
+                                "reference_video_count": 0,
+                                "reference_text_count": 0,
+                            },
+                        )
+                    except Exception as exc:
+                        st.session_state.status_message = f"Variation failed: {exc}"
+                        st.session_state.status_level = "error"
+                schedule_image_generation_dialog(_run_variation_work)
+
+        elif st.session_state.generation_mode == "From Library":
+            _, library_designs = list_final_postcard_designs()
+            if not library_designs:
+                st.info("No designs found in the Final Postcard Designs folder.")
+            else:
+                render_section_heading("Source design", "Library postcard", "")
+                design_map = {d.postcard_code: d for d in library_designs}
+                code_options = list(design_map.keys())
+                saved_code = st.session_state.get("library_selected_code", "")
+                if saved_code not in design_map:
+                    st.session_state.library_selected_code = code_options[0]
+                selected_code = st.selectbox(
+                    "Choose a postcard design",
+                    options=code_options,
+                    key="library_selected_code",
+                    format_func=lambda c: design_map[c].label,
+                )
+                selected_design = design_map[selected_code]
+
+                preview_cols = st.columns([2, 1])
+                with preview_cols[0]:
+                    st.image(
+                        load_postcard_design_preview(selected_design.source_path),
+                        caption=selected_design.label,
+                        width="stretch",
+                    )
+                with preview_cols[1]:
+                    st.markdown(f"**{selected_design.postcard_code}**")
+                    st.caption(selected_design.title or selected_design.label)
+                    st.caption(Path(selected_design.source_path).name)
+
+                st.text_input(
+                    "Project name",
+                    key="project_name",
+                    placeholder="Optional",
+                )
+                effective_base = sanitize_filename_base(
+                    st.session_state.project_name.strip()
+                    or selected_design.title
+                    or selected_design.postcard_code
+                )
+                st.caption(f"File base: `{effective_base}`")
+
+                apply_pending_field_update("library_conversion_instructions")
+                st.text_area(
+                    "Conversion instructions",
+                    key="library_conversion_instructions",
+                    height=120,
+                    placeholder="Optional — describe any changes for the screen print version (e.g. color palette, detail level).",
+                )
+                render_prepare_prompt_controls(
+                    "library_conversion_instructions", api_key, context="image_edit",
+                )
+                render_voice_input_controls(
+                    "library_conversion_instructions",
+                    "Conversion instructions",
+                    api_key,
+                )
+
+                conversion_prompt = build_screen_print_conversion_prompt(
+                    design_label=selected_design.label,
+                    conversion_instructions=st.session_state.library_conversion_instructions,
+                )
+                with st.expander("Prompt preview", expanded=False):
+                    st.code(conversion_prompt, language="text")
+
+                if st.button(primary_button_label, type="primary", width="stretch"):
+                    def _run_library_conversion() -> None:
+                        try:
+                            if not api_key:
+                                raise RuntimeError(
+                                    "OPENAI_API_KEY is missing. Add it to your environment and try again."
+                                )
+
+                            base_name_input = (
+                                st.session_state.project_name.strip()
+                                or selected_design.title
+                                or selected_design.postcard_code
+                            )
+
+                            def library_source_builder(
+                                client: OpenAI,
+                                path_set: Any,
+                                index: int,
+                            ) -> None:
+                                _ = index
+                                edit_source_image(
+                                    client,
+                                    conversion_prompt,
+                                    selected_design.source_path,
+                                    path_set.source_path,
+                                    transparent_bg=is_sticker_product(
+                                        _session_product_type()
+                                    ),
+                                )
+
+                            execute_generation_run(
+                                api_key=api_key,
+                                batch_count=1,
+                                base_name_input=base_name_input,
+                                source_builder=library_source_builder,
+                                metadata_context={
+                                    "generation_mode": "from_library",
+                                    "display_prompt_summary": (
+                                        st.session_state.library_conversion_instructions.strip()
+                                        or f"Convert {selected_design.label} to screen print"
+                                    ),
+                                    "project_name": st.session_state.project_name.strip(),
+                                    "original_user_prompt": selected_design.label,
+                                    "generation_request_text": st.session_state.library_conversion_instructions.strip(),
+                                    "final_composed_prompt": conversion_prompt,
+                                    "selected_style_preset": "",
+                                    "selected_style_category": "",
+                                    "selected_style_description": "",
+                                    "selected_template_name": None,
+                                    "selected_template_source": None,
+                                    "selected_template_text": None,
+                                    "selected_custom_template": None,
+                                    "selected_custom_style_template": None,
+                                    "selected_custom_style_template_text": None,
+                                    "base_image_path": selected_design.source_path,
+                                    "base_image_kind": "postcard_library",
+                                    "base_generation_folder_name": selected_design.postcard_code,
+                                    "base_generation_folder_path": selected_design.folder_path,
+                                    "base_metadata_path": "",
+                                    "library_postcard_code": selected_design.postcard_code,
+                                    "library_serial_number": selected_design.serial_number,
+                                    "variation_instructions": None,
+                                    "edit_instructions": None,
+                                    "change_strength": None,
+                                    "reference_text_note_summaries": [],
+                                    "reference_visual_asset_count": 0,
+                                    "reference_video_count": 0,
+                                    "reference_text_count": 0,
+                                },
+                            )
+                        except Exception as exc:
+                            st.session_state.status_message = f"Conversion failed: {exc}"
+                            st.session_state.status_level = "error"
+                    schedule_image_generation_dialog(_run_library_conversion)
+
+        elif st.session_state.generation_mode == "Redesign":
+            render_section_heading("Upload", "Old sticker design", "")
+            redesign_upload = st.file_uploader(
+                "Upload a previous sticker",
+                type=sorted(ext.lstrip(".") for ext in REFERENCE_IMAGE_EXTENSIONS),
+                key="redesign_sticker_upload",
+                help="Upload any image of an old sticker you want redesigned.",
+            )
+
+            redesign_image: Image.Image | None = None
+            redesign_filename = ""
+            if redesign_upload:
+                redesign_image = Image.open(redesign_upload)
+                redesign_filename = redesign_upload.name
+                preview_cols = st.columns([2, 1])
+                with preview_cols[0]:
+                    st.image(redesign_image, caption=redesign_filename, width="stretch")
+                with preview_cols[1]:
+                    st.markdown(f"**{Path(redesign_filename).stem}**")
+                    st.caption(f"{redesign_image.size[0]} x {redesign_image.size[1]} px")
+
+            st.text_input(
+                "Project name",
+                key="project_name",
+                placeholder="Optional",
+            )
+            st.selectbox(
+                "Sticker shape",
+                options=STICKER_SHAPE_OPTIONS,
+                key="sticker_shape",
+            )
+            effective_base = sanitize_filename_base(
+                st.session_state.project_name.strip()
+                or (Path(redesign_filename).stem if redesign_filename else "redesigned_sticker")
+            )
+            st.caption(f"File base: `{effective_base}`")
+
+            apply_pending_field_update("redesign_instructions")
+            st.text_area(
+                "Redesign instructions",
+                key="redesign_instructions",
+                height=140,
+                placeholder="Describe how this sticker should be redesigned — new style, updated colors, different artistic approach, etc.",
+            )
+            render_prepare_prompt_controls(
+                "redesign_instructions", api_key, context="image_edit",
+            )
+            render_voice_input_controls(
+                "redesign_instructions",
+                "Redesign instructions",
+                api_key,
+            )
+
+            redesign_prompt = build_sticker_redesign_prompt(
+                redesign_instructions=st.session_state.redesign_instructions,
+                sticker_shape=_session_sticker_shape(),
+            )
+            with st.expander("Prompt preview", expanded=False):
+                st.code(redesign_prompt, language="text")
+
+            if st.button(primary_button_label, type="primary", width="stretch"):
+                def _run_redesign_work() -> None:
+                    try:
+                        if not api_key:
+                            raise RuntimeError(
+                                "OPENAI_API_KEY is missing. Add it to your environment and try again."
+                            )
+                        if redesign_image is None:
+                            raise RuntimeError(
+                                "Upload an old sticker design to redesign."
+                            )
+
+                        import tempfile as _tmp
+
+                        _redesign_stem = Path(redesign_filename).stem
+                        base_name_input = (
+                            st.session_state.project_name.strip()
+                            or _redesign_stem
+                        )
+
+                        with _tmp.NamedTemporaryFile(suffix=".png", delete=False) as _tf:
+                            _temp_path = Path(_tf.name)
+                        if is_sticker_product(_session_product_type()):
+                            redesign_image.convert("RGBA").save(_temp_path, format="PNG")
+                        else:
+                            redesign_image.convert("RGB").save(_temp_path, format="PNG")
+
+                        try:
+                            def redesign_source_builder(
+                                client: OpenAI,
+                                path_set: Any,
+                                index: int,
+                            ) -> None:
+                                _ = index
+                                edit_source_image(
+                                    client,
+                                    redesign_prompt,
+                                    _temp_path,
+                                    path_set.source_path,
+                                    transparent_bg=is_sticker_product(
+                                        _session_product_type()
+                                    ),
+                                )
+
+                            execute_generation_run(
+                                api_key=api_key,
+                                batch_count=1,
+                                base_name_input=base_name_input,
+                                source_builder=redesign_source_builder,
+                                metadata_context={
+                                    "generation_mode": "redesign",
+                                    "display_prompt_summary": (
+                                        st.session_state.redesign_instructions.strip()
+                                        or f"Redesign {_redesign_stem}"
+                                    ),
+                                    "project_name": st.session_state.project_name.strip(),
+                                    "original_user_prompt": _redesign_stem,
+                                    "generation_request_text": st.session_state.redesign_instructions.strip(),
+                                    "final_composed_prompt": redesign_prompt,
+                                    "selected_style_preset": "",
+                                    "selected_style_category": "",
+                                    "selected_style_description": "",
+                                    "selected_template_name": None,
+                                    "selected_template_source": None,
+                                    "selected_template_text": None,
+                                    "selected_custom_template": None,
+                                    "selected_custom_style_template": None,
+                                    "selected_custom_style_template_text": None,
+                                    "base_image_path": str(_temp_path),
+                                    "base_image_kind": "uploaded_redesign",
+                                    "base_generation_folder_name": _redesign_stem,
+                                    "base_generation_folder_path": "",
+                                    "base_metadata_path": "",
+                                    "redesign_source_filename": redesign_filename,
+                                    "variation_instructions": None,
+                                    "edit_instructions": None,
+                                    "change_strength": None,
+                                    "reference_text_note_summaries": [],
+                                    "reference_visual_asset_count": 0,
+                                    "reference_video_count": 0,
+                                    "reference_text_count": 0,
+                                },
+                            )
+                        finally:
+                            _temp_path.unlink(missing_ok=True)
+                    except Exception as exc:
+                        st.session_state.status_message = f"Redesign failed: {exc}"
+                        st.session_state.status_level = "error"
+                schedule_image_generation_dialog(_run_redesign_work)
+
+        else:
+            selected_recent_image = render_recent_image_selector(
+                recent_image_lookup,
+                title="Recent image selector",
+            )
+
+            st.text_input(
+                "Project name",
+                key="project_name",
+                placeholder="Optional",
+            )
+            if is_sticker_product(_session_product_type()):
+                st.selectbox(
+                    "Sticker shape",
+                    options=STICKER_SHAPE_OPTIONS,
+                    key="sticker_shape",
+                )
+            effective_base = sanitize_filename_base(
+                get_effective_existing_base_name(
+                    st.session_state.project_name,
+                    selected_recent_image,
+                )
+            )
+            st.caption(f"File base: `{effective_base}`")
+            apply_pending_field_update("edit_instructions")
+            st.text_area(
+                "Edit instructions",
+                key="edit_instructions",
+                height=140,
+                placeholder="Describe exactly what should change while preserving the existing image.",
+            )
+            render_prepare_prompt_controls("edit_instructions", api_key, context="image_edit")
+            render_voice_input_controls(
+                "edit_instructions",
+                "Edit prompt",
+                api_key,
+            )
+            with st.expander("Edit area", expanded=False):
+                st.caption("Coming soon.")
+
+            prompt_error = ""
+            edit_prompt = ""
+            if selected_recent_image:
+                try:
+                    edit_prompt = build_edit_prompt(
+                        selected_recent_image,
+                        st.session_state.edit_instructions,
+                        product_type=_session_product_type(),
+                        sticker_shape=_session_sticker_shape(),
+                    )
+                except ValueError as exc:
+                    prompt_error = str(exc)
+
+            with st.expander("Prompt preview", expanded=False):
+                if prompt_error:
+                    st.info(prompt_error)
+                elif edit_prompt:
+                    st.code(edit_prompt, language="text")
+
+            if st.button(primary_button_label, type="primary", width="stretch"):
+                def _run_edit_work() -> None:
+                    try:
+                        if not api_key:
+                            raise RuntimeError(
+                                "OPENAI_API_KEY is missing. Add it to your environment and try again."
+                            )
+                        if not selected_recent_image:
+                            raise RuntimeError("Please choose a recent image to edit.")
+                        if prompt_error:
+                            raise RuntimeError(prompt_error)
+    
+                        base_name_input = get_effective_existing_base_name(
+                            st.session_state.project_name,
+                            selected_recent_image,
+                        )
+                        def edit_source_builder(
+                            client: OpenAI,
+                            path_set: Any,
+                            index: int,
+                        ) -> None:
+                            _ = index
+                            edit_source_image(
+                                client,
+                                edit_prompt,
+                                selected_recent_image["image_path"],
+                                path_set.source_path,
+                                transparent_bg=is_sticker_product(
+                                    _session_product_type()
+                                ),
+                            )
+    
+                        execute_generation_run(
+                            api_key=api_key,
+                            batch_count=1,
+                            base_name_input=base_name_input,
+                            source_builder=edit_source_builder,
+                            metadata_context={
+                                "generation_mode": "edit_existing",
+                                "display_prompt_summary": st.session_state.edit_instructions.strip(),
+                                "project_name": st.session_state.project_name.strip(),
+                                "original_user_prompt": selected_recent_image[
+                                    "original_user_prompt"
+                                ],
+                                "generation_request_text": st.session_state.edit_instructions.strip(),
+                                "final_composed_prompt": edit_prompt,
+                                "selected_style_preset": selected_recent_image.get(
+                                    "selected_style_preset",
+                                    "",
+                                ),
+                                "selected_style_category": selected_recent_image.get(
+                                    "selected_style_category",
+                                    "",
+                                ),
+                                "selected_style_description": "",
+                                "selected_template_name": selected_recent_image.get(
+                                    "selected_template_name",
+                                    None,
+                                ),
+                                "selected_template_source": None,
+                                "selected_template_text": None,
+                                "selected_custom_template": None,
+                                "selected_custom_style_template": selected_recent_image.get(
+                                    "selected_custom_style_template",
+                                    None,
+                                ),
+                                "selected_custom_style_template_text": None,
+                                "base_image_path": selected_recent_image["image_path"],
+                                "base_image_kind": selected_recent_image["image_kind"],
+                                "base_generation_folder_name": selected_recent_image[
+                                    "generation_folder_name"
+                                ],
+                                "base_generation_folder_path": selected_recent_image[
+                                    "generation_folder_path"
+                                ],
+                                "base_metadata_path": selected_recent_image["metadata_path"],
+                                "variation_instructions": None,
+                                "edit_instructions": st.session_state.edit_instructions.strip(),
+                                "change_strength": None,
+                                "reference_text_note_summaries": [],
+                                "reference_visual_asset_count": 0,
+                                "reference_video_count": 0,
+                                "reference_text_count": 0,
+                            },
+                        )
+                    except Exception as exc:
+                        st.session_state.status_message = f"Edit failed: {exc}"
+                        st.session_state.status_level = "error"
+                schedule_image_generation_dialog(_run_edit_work)
+
+    with st.expander("Templates", expanded=False):
+        render_template_manager(
+            section_title="Custom Design Templates",
+            templates=custom_design_templates,
+            key_prefix="design_template",
+            save_function=save_custom_templates,
+            helper_text=(
+                "Create reusable snippets stored in "
+                f"`{CUSTOM_TEMPLATES_PATH.name}`. The main workspace uses the fixed "
+                "Design template list above; this editor is for optional copy/paste helpers."
+            ),
+            placeholder_text=(
+                "Write reusable subject, scene, or concept instructions that should not "
+                "replace the selected visual style."
+            ),
+        )
+
+    with st.expander("Recent runs", expanded=False):
+        render_recent_history()
+
+
 def render_image_control_rail(api_key_present: bool) -> None:
+    if st.session_state.workspace_page != FRONT_ARTWORK_WORKSPACE:
+        return
+    _is_sp = is_screen_print_product(_session_product_type())
+    _is_stk = is_sticker_product(_session_product_type())
     with st.container(border=True):
         st.markdown('<div class="pt-rail-title">Create</div>', unsafe_allow_html=True)
-        if st.button("New design", width="stretch", type="primary" if (
-            st.session_state.workspace_page == FRONT_ARTWORK_WORKSPACE
-            and st.session_state.generation_mode == "New"
-        ) else "secondary"):
-            st.session_state.workspace_page = FRONT_ARTWORK_WORKSPACE
-            st.session_state.generation_mode = "New"
-            st.session_state.show_design_gallery = False
-            st.rerun()
-        if st.button("Variation", width="stretch", type="primary" if (
-            st.session_state.workspace_page == FRONT_ARTWORK_WORKSPACE
-            and st.session_state.generation_mode == "Create Variations"
-        ) else "secondary"):
-            st.session_state.workspace_page = FRONT_ARTWORK_WORKSPACE
-            st.session_state.generation_mode = "Create Variations"
-            st.session_state.show_design_gallery = False
-            st.rerun()
-        if st.button("Edit image", width="stretch", type="primary" if (
-            st.session_state.workspace_page == FRONT_ARTWORK_WORKSPACE
-            and st.session_state.generation_mode == "Edit Existing"
-        ) else "secondary"):
-            st.session_state.workspace_page = FRONT_ARTWORK_WORKSPACE
-            st.session_state.generation_mode = "Edit Existing"
-            st.session_state.show_design_gallery = False
-            st.rerun()
-
-        st.markdown('<div class="pt-rail-title">Finalize</div>', unsafe_allow_html=True)
-        if st.button("Postcard back", width="stretch", type="primary" if (
-            st.session_state.workspace_page == POSTCARD_BACK_WORKSPACE
-        ) else "secondary"):
-            st.session_state.workspace_page = POSTCARD_BACK_WORKSPACE
-            st.session_state.show_design_gallery = False
-            st.rerun()
-        if st.button("QR integration", width="stretch"):
-            st.session_state.workspace_page = FRONT_ARTWORK_WORKSPACE
-            st.session_state.show_design_gallery = False
-            st.session_state.status_message = "QR integration is available below the front-artwork workspace."
-            st.session_state.status_level = "info"
-            st.rerun()
-        if st.button("PNG converter", width="stretch", type="primary" if (
-            st.session_state.workspace_page == PNG_CONVERTER_WORKSPACE
-        ) else "secondary"):
-            st.session_state.workspace_page = PNG_CONVERTER_WORKSPACE
-            st.session_state.show_design_gallery = False
-            st.rerun()
-
-        st.markdown('<div class="pt-rail-title">Library</div>', unsafe_allow_html=True)
-        st.caption("Use the right panel to open the full gallery.")
-
-        status_label = "API ready" if api_key_present else "API key missing"
-        st.markdown(
-            f"""
-            <div class="pt-mini-card">
-                <div class="pt-mini-title">{escape(status_label)}</div>
-                <div class="pt-mini-meta">{TARGET_WIDTH_PX} x {TARGET_HEIGHT_PX} front TIFF<br>
-                {BACK_TARGET_WIDTH_PX} x {BACK_TARGET_HEIGHT_PX} back TIFF<br>
-                outputs2 for final pair and QR exports</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+        _n_cols = 4 if (_is_sp or _is_stk) else 3
+        mode_cols = st.columns(_n_cols, gap="small")
+        with mode_cols[0]:
+            if st.button(
+                "New",
+                key="rail_gen_mode_new",
+                width="stretch",
+                type="primary" if st.session_state.generation_mode == "New" else "secondary",
+            ):
+                st.session_state.generation_mode = "New"
+                st.session_state.show_design_gallery = False
+                st.rerun()
+        with mode_cols[1]:
+            if st.button(
+                "Variation",
+                key="rail_gen_mode_variation",
+                width="stretch",
+                type="primary" if (
+                    st.session_state.generation_mode == "Create Variations"
+                ) else "secondary",
+            ):
+                st.session_state.generation_mode = "Create Variations"
+                st.session_state.show_design_gallery = False
+                st.rerun()
+        with mode_cols[2]:
+            if st.button(
+                "Edit",
+                key="rail_gen_mode_edit",
+                width="stretch",
+                type="primary" if (
+                    st.session_state.generation_mode == "Edit Existing"
+                ) else "secondary",
+            ):
+                st.session_state.generation_mode = "Edit Existing"
+                st.session_state.show_design_gallery = False
+                st.rerun()
+        if _is_sp:
+            with mode_cols[3]:
+                if st.button(
+                    "Library",
+                    key="rail_gen_mode_from_library",
+                    width="stretch",
+                    type="primary" if (
+                        st.session_state.generation_mode == "From Library"
+                    ) else "secondary",
+                ):
+                    st.session_state.generation_mode = "From Library"
+                    st.session_state.show_design_gallery = False
+                    st.rerun()
+        if _is_stk:
+            with mode_cols[3]:
+                if st.button(
+                    "Redesign",
+                    key="rail_gen_mode_redesign",
+                    width="stretch",
+                    type="primary" if (
+                        st.session_state.generation_mode == "Redesign"
+                    ) else "secondary",
+                ):
+                    st.session_state.generation_mode = "Redesign"
+                    st.session_state.show_design_gallery = False
+                    st.rerun()
 
 
 def render_right_library_panel(gallery_items: list[dict[str, Any]]) -> None:
@@ -1938,7 +7577,29 @@ def set_generation_bookmark(metadata_path: str | Path, bookmarked: bool) -> None
         st.session_state.latest_run = latest_run
 
 
+def set_video_bookmark(metadata_path: str | Path, bookmarked: bool) -> None:
+    path = Path(metadata_path)
+    if not path.exists():
+        return
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return
+    if not isinstance(payload, dict):
+        return
+    payload["bookmarked"] = bool(bookmarked)
+    save_generation_metadata(path, payload)
+    latest_run = st.session_state.get("latest_video_run")
+    if latest_run and latest_run.get("metadata_path") == str(path.resolve()):
+        meta = latest_run.get("metadata", {})
+        if isinstance(meta, dict):
+            meta["bookmarked"] = bool(bookmarked)
+        st.session_state.latest_video_run = latest_run
+
+
 def open_gallery_image_in_edit_mode(item: dict[str, Any]) -> None:
+    if item.get("product_type"):
+        st.session_state.product_type = item["product_type"]
     image_selection_id = f"final:{item['image_path']}"
     st.session_state.generation_mode = "Edit Existing"
     st.session_state[RECENT_IMAGE_SELECTION_KEY] = image_selection_id
@@ -1954,10 +7615,15 @@ def open_gallery_image_in_edit_mode(item: dict[str, Any]) -> None:
 
 def build_gallery_items(
     history_entries: list[dict[str, Any]],
+    current_product_type: str | None = None,
 ) -> list[dict[str, Any]]:
     gallery_items: list[dict[str, Any]] = []
+    _pt = current_product_type or _session_product_type()
     for entry in history_entries:
         if entry.get("design_surface", "front_artwork") != "front_artwork":
+            continue
+        _ept = entry.get("product_type", "Postcard")
+        if _pt != _ept:
             continue
         output_paths = entry.get("output_paths", [])
         output_filenames = entry.get("output_filenames", [])
@@ -1982,6 +7648,7 @@ def build_gallery_items(
                     "id": f"final:{str(image_path.resolve())}",
                     "image_path": str(image_path.resolve()),
                     "filename": filename,
+                    "product_type": _ept,
                     "generation_folder_name": entry.get(
                         "generation_folder_name",
                         image_path.parent.name,
@@ -2187,10 +7854,11 @@ def render_bookmarked_designs(gallery_items: list[dict[str, Any]]) -> None:
                         open_gallery_image_in_edit_mode(item)
 
 
+@st.cache_data(ttl=120, show_spinner=False)
 def build_final_front_export_items() -> list[dict[str, Any]]:
     final_pair_history = [
         entry
-        for entry in load_recent_generation_history(OUTPUTS_2_DIR, limit=None)
+        for entry in load_recent_generation_history(FINAL_PAIRS_LEGACY_DIR, limit=None)
         if entry.get("design_surface") == "final_pair"
     ]
     items: list[dict[str, Any]] = []
@@ -2257,14 +7925,90 @@ def load_uploaded_qr_image(uploaded_file: Any) -> Image.Image:
         return image.convert("RGB").copy()
 
 
+# QR source modes for the QR integration workspace.  "vizualizer_ar" auto-bakes
+# the unified Vizualizer AR gallery URL into every postcard so a single scan
+# takes the viewer to the one Cloudflare Pages project that recognises every
+# registered marker.  "upload" preserves the original behaviour for stickers,
+# screen prints, or one-off designs that need a bespoke QR destination.
+QR_SOURCE_MODE_AR = "vizualizer_ar"
+QR_SOURCE_MODE_UPLOAD = "upload"
+QR_SOURCE_MODE_LABELS = {
+    QR_SOURCE_MODE_AR: "Vizualizer AR gallery (recommended)",
+    QR_SOURCE_MODE_UPLOAD: "Upload custom QR",
+}
+
+
+def _ar_gallery_qr_target_url() -> str | None:
+    """Return the public URL the AR gallery QR should encode, or None.
+
+    Prefers the env var (in case the cached deploy state is stale — e.g. right
+    after attaching a custom domain) and otherwise falls back to whatever the
+    last successful ``deploy_gallery()`` call stored.
+    """
+    try:
+        return eightwall_publish.gallery_public_url()
+    except Exception:
+        return None
+
+
+@st.cache_data(show_spinner=False)
+def _cached_ar_gallery_qr_png_bytes(url: str) -> bytes:
+    """Cache the generated QR PNG bytes by URL so re-previews are instant."""
+    image = eightwall_publish.generate_qr_image(url)
+    buf = BytesIO()
+    image.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def get_ar_gallery_qr_image() -> Image.Image | None:
+    """Return a PIL image of the current gallery URL's QR, or None if not deployed yet."""
+    url = _ar_gallery_qr_target_url()
+    if not url:
+        return None
+    try:
+        data = _cached_ar_gallery_qr_png_bytes(url)
+    except Exception:
+        return None
+    with Image.open(BytesIO(data)) as img:
+        return img.convert("RGB").copy()
+
+
 def load_qr_front_source_image(source_item: dict[str, Any]) -> Image.Image:
     if source_item["kind"] == "postcard_library":
         return load_processed_front_base_preview(source_item["source_path"])
 
     image = load_preview_image(source_item["source_path"])
-    if image.size != (TARGET_WIDTH_PX, TARGET_HEIGHT_PX):
-        image = image.resize((TARGET_WIDTH_PX, TARGET_HEIGHT_PX), Image.Resampling.LANCZOS)
+    tw, th = artwork_target_pixels(_session_product_type())
+    if image.size != (tw, th):
+        image = image.resize((tw, th), Image.Resampling.LANCZOS)
     return image
+
+
+USER_UPLOAD_ROOT = OUTPUTS_DIR.parent / "_user_uploads"
+
+
+def _persist_user_upload_file(uploaded_file: Any, subfolder: str, prefix: str) -> Path:
+    dest_dir = USER_UPLOAD_ROOT / subfolder
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    stem = sanitize_filename_base(Path(uploaded_file.name).stem) or "file"
+    suffix = Path(uploaded_file.name).suffix.lower() or ".bin"
+    dest = dest_dir / f"{prefix}_{stem}_{int(time.time())}{suffix}"
+    dest.write_bytes(uploaded_file.getvalue())
+    return dest.resolve()
+
+
+def _final_postcard_design_from_upload(path: Path, original_name: str) -> FinalPostcardDesign:
+    stem = Path(original_name).stem or "upload"
+    return FinalPostcardDesign(
+        postcard_code="UPLOAD",
+        serial_number=99999,
+        serial_code="UPLOAD",
+        title=stem,
+        label=f"Uploaded: {original_name}",
+        source_path=str(path.resolve()),
+        folder_path="",
+        ai_source_path="",
+    )
 
 
 def build_qr_export_base_name(source_item: dict[str, Any]) -> str:
@@ -2297,13 +8041,22 @@ def save_qr_integrated_front_export(
     position_offset_y_px: int,
     bottom_text: str,
     uploaded_qr_filename: str,
+    qr_source_mode: str = QR_SOURCE_MODE_UPLOAD,
+    qr_target_url: str | None = None,
 ) -> None:
     base_name = build_qr_export_base_name(source_item)
+    _pt = _session_product_type()
+    _qr_root = (
+        primary_image_output_dir(_pt)
+        if is_screen_print_product(_pt) or is_sticker_product(_pt)
+        else FINAL_PAIRS_LEGACY_DIR
+    )
+    _qr_final_suffix = "_qr_front.png" if is_sticker_product(_pt) else "_qr_front.tiff"
     path_bundle = build_static_design_paths(
-        OUTPUTS_2_DIR,
+        _qr_root,
         base_name,
         preview_suffix="_qr_preview.png",
-        final_suffix="_qr_front.tiff",
+        final_suffix=_qr_final_suffix,
         metadata_suffix="_qr_metadata.json",
     )
     final_image, placement = render_qr_integrated_front(
@@ -2320,14 +8073,27 @@ def save_qr_integrated_front_export(
     qr_source_path = path_bundle.generation_dir / f"{path_bundle.file_base}_qr_source.png"
 
     final_image.save(path_bundle.preview_path, format="PNG")
-    final_image.convert("RGB").save(
-        path_bundle.final_path,
-        format="TIFF",
-        dpi=(TARGET_DPI, TARGET_DPI),
-        compression="tiff_lzw",
-    )
+    if is_sticker_product(_pt):
+        final_image.convert("RGBA").save(
+            path_bundle.final_path,
+            format="PNG",
+            dpi=(TARGET_DPI, TARGET_DPI),
+            optimize=True,
+        )
+    else:
+        final_image.convert("RGB").save(
+            path_bundle.final_path,
+            format="TIFF",
+            dpi=(TARGET_DPI, TARGET_DPI),
+            compression="tiff_lzw",
+        )
     qr_image.convert("RGB").save(qr_source_path, format="PNG")
-    validation = validate_output_image(path_bundle.final_path)
+    _tw, _th = artwork_target_pixels(_session_product_type())
+    validation = validate_output_image(
+        path_bundle.final_path,
+        expected_width_px=_tw,
+        expected_height_px=_th,
+    )
 
     contained_files = sorted(
         [
@@ -2367,6 +8133,7 @@ def save_qr_integrated_front_export(
         "edit_instructions": None,
         "change_strength": None,
         "batch_count": 1,
+        "product_type": _session_product_type(),
         "output_filenames": [path_bundle.final_path.name],
         "output_paths": [str(path_bundle.final_path.resolve())],
         "source_image_filenames": [qr_source_path.name],
@@ -2398,6 +8165,8 @@ def save_qr_integrated_front_export(
             "position_offset_y_px": int(position_offset_y_px),
             "uploaded_qr_filename": uploaded_qr_filename,
             "saved_qr_source_path": str(qr_source_path.resolve()),
+            "qr_source_mode": qr_source_mode,
+            "qr_target_url": qr_target_url,
             "validation": serialize_validation(validation),
         },
     }
@@ -2443,93 +8212,241 @@ def render_latest_qr_run(latest_qr_run: dict[str, Any]) -> None:
             st.text_input("TIFF", value=latest_qr_run["final_path"], disabled=True)
             st.text_input("Metadata", value=latest_qr_run["metadata_path"], disabled=True)
             render_validation_panel(latest_qr_run["validation"])
-        with st.expander("Files in this QR export", expanded=False):
+        with st.expander("Files", expanded=False):
             st.code("\n".join(latest_qr_run["contained_files"]), language="text")
-        with st.expander("QR metadata", expanded=False):
+        with st.expander("Metadata", expanded=False):
             st.json(latest_qr_run["metadata"])
+
+
+def _qr_integration_source_options() -> tuple[list[str], list[dict[str, Any]], list[FinalPostcardDesign]]:
+    final_front_items = build_final_front_export_items()
+    _, library_postcards = list_final_postcard_designs()
+    source_options: list[str] = []
+    if final_front_items:
+        source_options.append("Final slogan exports")
+    if library_postcards:
+        source_options.append("Original design library")
+    source_options.append("Upload from computer")
+    return source_options, final_front_items, library_postcards
+
+
+def render_qr_source_pick_controls() -> None:
+    """Left column only: widgets for choosing the front artwork source."""
+    source_options, final_front_items, library_postcards = _qr_integration_source_options()
+    if st.session_state.qr_source_type not in source_options:
+        st.session_state.qr_source_type = source_options[0]
+
+    setup_columns = st.columns([1, 1], gap="large")
+    setup_columns[0].selectbox(
+        "Front artwork source",
+        options=source_options,
+        key="qr_source_type",
+        help="Final exports include the composed front from the slogan step. Library uses raw postcard designs. Upload picks any file from your computer.",
+    )
+
+    if st.session_state.qr_source_type == "Final slogan exports":
+        final_lookup = {item["id"]: item for item in final_front_items}
+        if (
+            not st.session_state.qr_selected_final_front_id
+            or st.session_state.qr_selected_final_front_id not in final_lookup
+        ):
+            st.session_state.qr_selected_final_front_id = final_front_items[0]["id"]
+        setup_columns[1].selectbox(
+            "Final front export",
+            options=list(final_lookup.keys()),
+            key="qr_selected_final_front_id",
+            format_func=lambda item_id: final_lookup[item_id]["label"],
+        )
+    elif st.session_state.qr_source_type == "Original design library":
+        postcard_lookup = {postcard.postcard_code: postcard for postcard in library_postcards}
+        if (
+            not st.session_state.qr_selected_postcard_code
+            or st.session_state.qr_selected_postcard_code not in postcard_lookup
+        ):
+            st.session_state.qr_selected_postcard_code = library_postcards[0].postcard_code
+        setup_columns[1].selectbox(
+            "Postcard design",
+            options=[postcard.postcard_code for postcard in library_postcards],
+            format_func=lambda code: postcard_lookup[code].label,
+            key="qr_selected_postcard_code",
+        )
+    else:
+        uploaded_front = setup_columns[1].file_uploader(
+            "Upload front file",
+            type=None,
+            key="qr_front_artwork_upload",
+            help="Any supported design file (PNG, TIFF, JPEG, AI, PDF, etc.).",
+        )
+        if uploaded_front is not None:
+            dest = _persist_user_upload_file(uploaded_front, "qr_integration", "front")
+            st.session_state.qr_uploaded_front_path = str(dest)
+            st.session_state.qr_uploaded_front_original_name = uploaded_front.name
+
+
+def compute_qr_integration_source_item() -> dict[str, Any] | None:
+    """Derive the current front source from session state (no widgets). Safe for the center column."""
+    source_options, final_front_items, library_postcards = _qr_integration_source_options()
+    qtype = st.session_state.get("qr_source_type", "")
+    if qtype not in source_options:
+        qtype = source_options[0] if source_options else ""
+
+    if qtype == "Final slogan exports":
+        if not final_front_items:
+            return None
+        final_lookup = {item["id"]: item for item in final_front_items}
+        sid = st.session_state.get("qr_selected_final_front_id", "")
+        if sid not in final_lookup:
+            sid = final_front_items[0]["id"]
+        return final_lookup[sid]
+    if qtype == "Original design library":
+        if not library_postcards:
+            return None
+        postcard_lookup = {postcard.postcard_code: postcard for postcard in library_postcards}
+        code = st.session_state.get("qr_selected_postcard_code", "")
+        if code not in postcard_lookup:
+            code = library_postcards[0].postcard_code
+        selected_postcard = postcard_lookup[code]
+        return {
+            "id": f"library:{selected_postcard.postcard_code}",
+            "kind": "postcard_library",
+            "label": selected_postcard.label,
+            "source_path": selected_postcard.source_path,
+            "folder_name": selected_postcard.postcard_code,
+            "folder_path": selected_postcard.folder_path,
+            "metadata_path": "",
+            "postcard_code": selected_postcard.postcard_code,
+            "serial_number": selected_postcard.serial_number,
+            "serial_code": selected_postcard.serial_code,
+            "title": selected_postcard.title,
+            "display_prompt_summary": selected_postcard.title,
+        }
+    up_path = str(st.session_state.get("qr_uploaded_front_path", "") or "").strip()
+    if up_path and Path(up_path).exists():
+        orig = str(
+            st.session_state.get("qr_uploaded_front_original_name", "") or Path(up_path).name
+        )
+        return {
+            "id": f"upload:{up_path}",
+            "kind": "uploaded_front",
+            "label": f"Uploaded: {orig}",
+            "source_path": up_path,
+            "folder_name": "",
+            "folder_path": "",
+            "metadata_path": "",
+            "postcard_code": "",
+            "serial_number": None,
+            "serial_code": "",
+            "title": Path(orig).stem,
+            "display_prompt_summary": "",
+        }
+    return None
+
+
+def render_qr_integration_center_preview() -> None:
+    """Wide center column: integrated QR preview (matches Postcard back layout)."""
+    st.markdown("##### Preview")
+    source_item = compute_qr_integration_source_item()
+    if source_item is None:
+        st.info("Pick a front artwork source in the left panel to see the live preview here.")
+        return
+
+    try:
+        base_image = load_qr_front_source_image(source_item)
+        palette = extract_primary_colors_from_design(source_item["source_path"])
+    except Exception as exc:
+        st.error(f"Could not load the selected front artwork: {exc}")
+        return
+
+    uploaded_qr = st.session_state.get("qr_code_upload")
+    use_test = bool(st.session_state.get("qr_use_test_code", False))
+    qr_source_mode = st.session_state.get("qr_source_mode", QR_SOURCE_MODE_AR)
+
+    preview_qr_image: Image.Image | None = None
+    preview_label = ""
+    ar_url_for_preview: str | None = None
+    if qr_source_mode == QR_SOURCE_MODE_AR:
+        ar_url_for_preview = _ar_gallery_qr_target_url()
+        ar_qr = get_ar_gallery_qr_image()
+        if ar_qr is not None:
+            preview_qr_image = ar_qr
+            preview_label = f"AR gallery QR → {ar_url_for_preview}"
+        elif use_test:
+            preview_qr_image = create_test_qr_image(
+                f"{source_item.get('id', '')}|{st.session_state.get('qr_bottom_text', '')}"
+            )
+            preview_label = "test QR (AR gallery not deployed yet)"
+    else:
+        if use_test:
+            preview_qr_image = create_test_qr_image(
+                f"{source_item.get('id', '')}|{st.session_state.get('qr_bottom_text', '')}"
+            )
+            preview_label = "test QR"
+        elif uploaded_qr is not None:
+            preview_qr_image = load_uploaded_qr_image(uploaded_qr)
+            preview_label = "uploaded QR"
+
+    if preview_qr_image is None:
+        with st.container(border=True):
+            st.image(
+                base_image,
+                caption=(
+                    "Selected front — deploy the AR gallery or upload a QR on the "
+                    "left panel to composite the SCAN & WATCH badge."
+                ),
+                width="stretch",
+            )
+        if qr_source_mode == QR_SOURCE_MODE_AR:
+            st.caption(
+                f"File: `{Path(source_item['source_path']).name}` · "
+                "AR gallery is not deployed yet — register and deploy a postcard in the "
+                "AR workspace first, then this preview will show your live gallery QR."
+            )
+        else:
+            st.caption(
+                f"File: `{Path(source_item['source_path']).name}` · "
+                "Upload your QR code or enable **Preview with test QR** to see SCAN & WATCH here."
+            )
+        return
+
+    try:
+        preview_image, placement = render_qr_integrated_front(
+            base_image,
+            preview_qr_image,
+            palette,
+            placement_mode=st.session_state.qr_placement_mode,
+            badge_scale_pct=QR_BADGE_FIXED_SCALE_PCT,
+            qr_scale_pct=QR_CODE_FIXED_SCALE_PCT,
+            position_offset_x_px=int(st.session_state.qr_badge_offset_x_px),
+            position_offset_y_px=int(st.session_state.qr_badge_offset_y_px),
+            bottom_text=st.session_state.get("qr_bottom_text", ""),
+        )
+    except Exception as exc:
+        st.error(f"Could not build QR preview: {exc}")
+        return
+
+    with st.container(border=True):
+        st.image(
+            preview_image,
+            caption=f"SCAN & WATCH preview — {placement.position_label} · {preview_label}",
+            width="stretch",
+        )
+    st.caption(
+        f"{Path(source_item['source_path']).name} · {placement.position_label} · "
+        f"badge {placement.badge_size_px}px"
+    )
+    if use_test and not uploaded_qr:
+        st.warning("Test QR is for preview only. Upload a real QR image before exporting.")
+    elif use_test and uploaded_qr:
+        st.caption("Turn off **Preview with test QR** to preview your uploaded code before export.")
 
 
 def render_qr_integration_workspace() -> None:
     with st.container(border=True):
-        render_section_heading("Front artwork", "QR integration", "")
-        final_front_items = build_final_front_export_items()
-        design_dir, library_postcards = list_final_postcard_designs()
-
-        source_options: list[str] = []
-        if final_front_items:
-            source_options.append("Final slogan exports")
-        if library_postcards:
-            source_options.append("Original design library")
-
-        if not source_options:
-            missing_folder = (
-                str(design_dir.resolve())
-                if design_dir
-                else "Final Postcard Designs / finalpostcarddesigns"
-            )
-            st.info(
-                "No front designs are available for QR integration yet. Generate a final slogan export "
-                f"or add files like `P1.ai` / `P2.tiff` inside `{missing_folder}`."
-            )
-            return
-
-        if st.session_state.qr_source_type not in source_options:
-            st.session_state.qr_source_type = source_options[0]
-
-        setup_columns = st.columns([1, 1], gap="large")
-        setup_columns[0].selectbox(
-            "QR source",
-            options=source_options,
-            key="qr_source_type",
-            help="Use final slogan exports when you want the QR badge added after the slogan step.",
-        )
-
-        source_item: dict[str, Any] | None = None
-        if st.session_state.qr_source_type == "Final slogan exports":
-            final_lookup = {item["id"]: item for item in final_front_items}
-            if (
-                not st.session_state.qr_selected_final_front_id
-                or st.session_state.qr_selected_final_front_id not in final_lookup
-            ):
-                st.session_state.qr_selected_final_front_id = final_front_items[0]["id"]
-            selected_id = setup_columns[1].selectbox(
-                "Select final front",
-                options=list(final_lookup.keys()),
-                key="qr_selected_final_front_id",
-                format_func=lambda item_id: final_lookup[item_id]["label"],
-            )
-            source_item = final_lookup[selected_id]
-        else:
-            postcard_lookup = {postcard.postcard_code: postcard for postcard in library_postcards}
-            if (
-                not st.session_state.qr_selected_postcard_code
-                or st.session_state.qr_selected_postcard_code not in postcard_lookup
-            ):
-                st.session_state.qr_selected_postcard_code = library_postcards[0].postcard_code
-            selected_code = setup_columns[1].selectbox(
-                "Select postcard",
-                options=[postcard.postcard_code for postcard in library_postcards],
-                format_func=lambda code: postcard_lookup[code].label,
-                key="qr_selected_postcard_code",
-            )
-            selected_postcard = postcard_lookup[selected_code]
-            source_item = {
-                "id": f"library:{selected_postcard.postcard_code}",
-                "kind": "postcard_library",
-                "label": selected_postcard.label,
-                "source_path": selected_postcard.source_path,
-                "folder_name": selected_postcard.postcard_code,
-                "folder_path": selected_postcard.folder_path,
-                "metadata_path": "",
-                "postcard_code": selected_postcard.postcard_code,
-                "serial_number": selected_postcard.serial_number,
-                "serial_code": selected_postcard.serial_code,
-                "title": selected_postcard.title,
-                "display_prompt_summary": selected_postcard.title,
-            }
-
+        render_section_heading("Controls", "QR integration", "")
+        render_qr_source_pick_controls()
+        source_item = compute_qr_integration_source_item()
         if source_item is None:
-            st.info("Choose a front artwork source to continue.")
+            st.info("Choose a front artwork source above to continue.")
             return
 
         try:
@@ -2539,117 +8456,165 @@ def render_qr_integration_workspace() -> None:
             st.error(f"Could not load the selected front artwork: {exc}")
             return
 
-        st.caption(f"Output folder: `{OUTPUTS_2_DIR.resolve()}`")
-        st.caption(f"Using front source: `{Path(source_item['source_path']).name}`")
+        st.caption(f"Exports save to `{FINAL_PAIRS_LEGACY_DIR.resolve()}`")
+        st.caption(f"Front file: `{Path(source_item['source_path']).name}`")
         render_locked_color_swatches(palette)
 
-        qr_controls = st.columns([1, 1, 1, 1, 1], gap="large")
-        uploaded_qr = qr_controls[0].file_uploader(
-            "Import QR code",
-            type=QR_UPLOAD_TYPES,
-            key="qr_code_upload",
-            help="Upload the QR code image that should sit inside the SCAN & WATCH badge.",
+        st.markdown("##### QR code image")
+
+        # Initialise the mode default the first time we render so the radio
+        # doesn't snap back to the first option every Streamlit rerun.
+        if "qr_source_mode" not in st.session_state:
+            st.session_state["qr_source_mode"] = QR_SOURCE_MODE_AR
+
+        qr_mode_labels = [
+            QR_SOURCE_MODE_LABELS[QR_SOURCE_MODE_AR],
+            QR_SOURCE_MODE_LABELS[QR_SOURCE_MODE_UPLOAD],
+        ]
+        qr_mode_by_label = {label: mode for mode, label in QR_SOURCE_MODE_LABELS.items()}
+        current_label = QR_SOURCE_MODE_LABELS.get(
+            st.session_state["qr_source_mode"], qr_mode_labels[0]
         )
-        qr_controls[1].toggle(
-            "Preview test QR",
-            key="qr_use_test_code",
-            help="Show a temporary fake QR for live placement previews. Production export still requires a real uploaded QR.",
+        selected_label = st.radio(
+            "QR destination",
+            options=qr_mode_labels,
+            index=qr_mode_labels.index(current_label),
+            key="qr_source_mode_radio",
+            horizontal=True,
+            help=(
+                "Vizualizer AR gallery stamps every postcard with the shared QR that "
+                "takes viewers to your deployed AR project. Upload mode accepts any "
+                "custom QR image."
+            ),
         )
-        qr_controls[2].selectbox(
-            "Placement",
+        st.session_state["qr_source_mode"] = qr_mode_by_label[selected_label]
+        qr_source_mode = st.session_state["qr_source_mode"]
+
+        uploaded_qr = None
+        ar_target_url: str | None = None
+
+        if qr_source_mode == QR_SOURCE_MODE_AR:
+            ar_target_url = _ar_gallery_qr_target_url()
+            if ar_target_url:
+                st.success(
+                    f"Every export will embed the AR gallery QR pointing at "
+                    f"**{ar_target_url}**. One scan → any registered postcard comes "
+                    "to life."
+                )
+            else:
+                st.warning(
+                    "AR gallery is not deployed yet. Register and deploy at least one "
+                    "postcard in the **AR experience** workspace first, or switch to "
+                    "**Upload custom QR** for this export."
+                )
+        else:
+            uploaded_qr = st.file_uploader(
+                "Import QR image",
+                type=QR_UPLOAD_TYPES,
+                key="qr_code_upload",
+                help=(
+                    "PNG, JPEG, TIFF, or WebP — placed inside the SCAN & WATCH badge. "
+                    "Required for export in custom mode."
+                ),
+            )
+            st.toggle(
+                "Preview with test QR",
+                key="qr_use_test_code",
+                help=(
+                    "Shows a placeholder QR in the center preview. Turn off to preview "
+                    "your uploaded file."
+                ),
+            )
+        st.markdown("##### Placement")
+        st.selectbox(
+            "Badge placement",
             options=QR_PLACEMENT_OPTIONS,
             key="qr_placement_mode",
-            help="Auto dead-space scores all nine positions and chooses the quietest area.",
+            help="Auto picks the quietest area; use nudge controls to fine-tune.",
         )
-        qr_controls[3].number_input(
-            "Move left / right",
-            step=1,
-            key="qr_badge_offset_x_px",
-            help="Fine-tune the fixed-size badge horizontally after choosing a placement zone.",
-        )
-        qr_controls[4].number_input(
-            "Move up / down",
-            step=1,
-            key="qr_badge_offset_y_px",
-            help="Fine-tune the fixed-size badge vertically after choosing a placement zone.",
-        )
+        off_x, off_y = st.columns(2, gap="medium")
+        with off_x:
+            st.number_input(
+                "Nudge left / right (px)",
+                step=1,
+                key="qr_badge_offset_x_px",
+            )
+        with off_y:
+            st.number_input(
+                "Nudge up / down (px)",
+                step=1,
+                key="qr_badge_offset_y_px",
+            )
         st.caption(
-            f"Fixed production size: badge scale {QR_BADGE_FIXED_SCALE_PCT}, "
-            f"QR scale {QR_CODE_FIXED_SCALE_PCT}. Use the move controls for positioning."
+            f"Badge scale {QR_BADGE_FIXED_SCALE_PCT}% · QR scale {QR_CODE_FIXED_SCALE_PCT}% · "
+            "Large preview updates in the center column."
         )
-        preview_columns = st.columns(2, gap="large")
-        with preview_columns[0]:
-            st.image(base_image, caption="Selected front artwork", width="stretch")
-        with preview_columns[1]:
-            preview_qr_image: Image.Image | None = None
-            preview_qr_label = "uploaded QR"
-            if st.session_state.qr_use_test_code:
-                preview_qr_image = create_test_qr_image(
-                    f"{source_item.get('id', '')}|{st.session_state.qr_bottom_text}"
-                )
-                preview_qr_label = "temporary test QR"
-            elif uploaded_qr:
-                preview_qr_image = load_uploaded_qr_image(uploaded_qr)
 
-            if preview_qr_image is None:
-                st.info("Upload a QR code to preview the scan badge.")
-            else:
+        if qr_source_mode == QR_SOURCE_MODE_AR:
+            export_disabled = ar_target_url is None
+        else:
+            export_disabled = not uploaded_qr
+        if is_screen_print_product(_session_product_type()):
+            _qr_btn = "Export QR front (Screen Print Outputs)"
+        elif is_sticker_product(_session_product_type()):
+            _qr_btn = "Export QR front (Sticker Outputs)"
+        else:
+            _qr_btn = "Export QR front (Updated Outputs)"
+        if st.button(
+            _qr_btn,
+            type="primary",
+            width="stretch",
+            disabled=export_disabled,
+        ):
+            def _run_qr_front_export_work() -> None:
                 try:
-                    preview_image, placement = render_qr_integrated_front(
-                        base_image,
-                        preview_qr_image,
-                        palette,
+                    if qr_source_mode == QR_SOURCE_MODE_AR:
+                        target_url = _ar_gallery_qr_target_url()
+                        if not target_url:
+                            raise RuntimeError(
+                                "AR gallery is not deployed yet — register and deploy a "
+                                "postcard in the AR experience workspace, or switch to "
+                                "'Upload custom QR'."
+                            )
+                        qr_image = get_ar_gallery_qr_image()
+                        if qr_image is None:
+                            raise RuntimeError(
+                                "Could not generate the AR gallery QR. Check the console "
+                                "for details."
+                            )
+                        qr_filename_tag = f"vizualizer_ar_qr_{target_url}"
+                        export_qr_source_mode = QR_SOURCE_MODE_AR
+                        export_qr_target_url = target_url
+                    else:
+                        if not uploaded_qr:
+                            raise RuntimeError("Upload a QR code before exporting.")
+                        qr_image = load_uploaded_qr_image(uploaded_qr)
+                        qr_filename_tag = uploaded_qr.name
+                        export_qr_source_mode = QR_SOURCE_MODE_UPLOAD
+                        export_qr_target_url = None
+
+                    save_qr_integrated_front_export(
+                        source_item=source_item,
+                        base_image=base_image,
+                        qr_image=qr_image,
+                        palette=palette,
                         placement_mode=st.session_state.qr_placement_mode,
                         badge_scale_pct=QR_BADGE_FIXED_SCALE_PCT,
                         qr_scale_pct=QR_CODE_FIXED_SCALE_PCT,
                         position_offset_x_px=int(st.session_state.qr_badge_offset_x_px),
                         position_offset_y_px=int(st.session_state.qr_badge_offset_y_px),
                         bottom_text=st.session_state.qr_bottom_text,
+                        uploaded_qr_filename=qr_filename_tag,
+                        qr_source_mode=export_qr_source_mode,
+                        qr_target_url=export_qr_target_url,
                     )
-                    st.image(
-                        preview_image,
-                        caption=f"Preview with {preview_qr_label} | {placement.position_label}",
-                        width="stretch",
-                    )
-                    st.caption(
-                        f"Resolved position: {placement.position_label} | Badge size: {placement.badge_size_px}px"
-                    )
-                    if st.session_state.qr_use_test_code and not uploaded_qr:
-                        st.warning("Test QR is preview-only. Upload the real QR code before exporting.")
-                    elif st.session_state.qr_use_test_code and uploaded_qr:
-                        st.info("Preview is using the temporary test QR. Turn it off to preview the uploaded QR before export.")
+                    st.rerun()
                 except Exception as exc:
-                    st.error(f"Could not preview the QR badge: {exc}")
+                    st.session_state.status_message = f"QR export failed: {exc}"
+                    st.session_state.status_level = "error"
+                    st.error(st.session_state.status_message)
 
-        export_disabled = not uploaded_qr
-        if st.button(
-            "Export QR front to outputs2",
-            type="primary",
-            width="stretch",
-            disabled=export_disabled,
-        ):
-            try:
-                if not uploaded_qr:
-                    raise RuntimeError("Upload a QR code before exporting.")
-                qr_image = load_uploaded_qr_image(uploaded_qr)
-                save_qr_integrated_front_export(
-                    source_item=source_item,
-                    base_image=base_image,
-                    qr_image=qr_image,
-                    palette=palette,
-                    placement_mode=st.session_state.qr_placement_mode,
-                    badge_scale_pct=QR_BADGE_FIXED_SCALE_PCT,
-                    qr_scale_pct=QR_CODE_FIXED_SCALE_PCT,
-                    position_offset_x_px=int(st.session_state.qr_badge_offset_x_px),
-                    position_offset_y_px=int(st.session_state.qr_badge_offset_y_px),
-                    bottom_text=st.session_state.qr_bottom_text,
-                    uploaded_qr_filename=uploaded_qr.name,
-                )
-                st.rerun()
-            except Exception as exc:
-                st.session_state.status_message = f"QR export failed: {exc}"
-                st.session_state.status_level = "error"
-                st.error(st.session_state.status_message)
+            schedule_image_generation_dialog(_run_qr_front_export_work)
 
 
 def get_png_converter_search_roots() -> list[Path]:
@@ -2673,7 +8638,7 @@ def get_all_created_tiff_search_roots() -> list[Path]:
     root_dir = OUTPUTS_DIR.parent
     candidates = [
         OUTPUTS_DIR,
-        OUTPUTS_2_DIR,
+        FINAL_PAIRS_LEGACY_DIR,
         root_dir / "finalpostcarddesigns",
         root_dir / "Final Postcard Designs",
     ]
@@ -2694,34 +8659,46 @@ def list_convertible_source_records(
 ) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     seen_paths: set[Path] = set()
-    output_root = PNG_OUTPUTS_DIR.resolve()
+    output_root = PNG_EXPORTS_DIR.resolve()
     project_root = OUTPUTS_DIR.parent.resolve()
 
+    candidate_paths: list[Path] = []
     for search_root in search_roots:
-        for image_path in sorted(search_root.rglob("*")):
-            if not image_path.is_file() or image_path.suffix.lower() not in supported_extensions:
+        for ext in supported_extensions:
+            suffix = ext if ext.startswith(".") else f".{ext}"
+            candidate_paths.extend(search_root.rglob(f"*{suffix}"))
+            candidate_paths.extend(search_root.rglob(f"*{suffix.upper()}"))
+
+    for image_path in sorted(candidate_paths):
+        try:
+            if not image_path.is_file():
                 continue
-            resolved_path = image_path.resolve()
-            if resolved_path in seen_paths or output_root in resolved_path.parents:
-                continue
-            seen_paths.add(resolved_path)
-            try:
-                relative_path = resolved_path.relative_to(project_root)
-            except ValueError:
-                relative_path = resolved_path
-            records.append(
-                {
-                    "id": str(resolved_path),
-                    "path": resolved_path,
-                    "label": f"{image_path.stem} ({image_path.suffix.lower().lstrip('.')}) | {relative_path.parent}",
-                    "relative_path": str(relative_path),
-                    "size_bytes": resolved_path.stat().st_size,
-                }
-            )
+        except OSError:
+            continue
+        if image_path.suffix.lower() not in supported_extensions:
+            continue
+        resolved_path = image_path.resolve()
+        if resolved_path in seen_paths or output_root in resolved_path.parents:
+            continue
+        seen_paths.add(resolved_path)
+        try:
+            relative_path = resolved_path.relative_to(project_root)
+        except ValueError:
+            relative_path = resolved_path
+        records.append(
+            {
+                "id": str(resolved_path),
+                "path": resolved_path,
+                "label": f"{image_path.stem} ({image_path.suffix.lower().lstrip('.')}) | {relative_path.parent}",
+                "relative_path": str(relative_path),
+                "size_bytes": resolved_path.stat().st_size,
+            }
+        )
 
     return sorted(records, key=lambda item: item["label"].lower())
 
 
+@st.cache_data(ttl=120, show_spinner=False)
 def list_convertible_tiff_records() -> list[dict[str, Any]]:
     return list_convertible_source_records(
         get_png_converter_search_roots(),
@@ -2729,6 +8706,7 @@ def list_convertible_tiff_records() -> list[dict[str, Any]]:
     )
 
 
+@st.cache_data(ttl=120, show_spinner=False)
 def list_all_created_tiff_records() -> list[dict[str, Any]]:
     return list_convertible_source_records(
         get_all_created_tiff_search_roots(),
@@ -2737,12 +8715,12 @@ def list_all_created_tiff_records() -> list[dict[str, Any]]:
 
 
 def build_unique_png_output_path(source_path: Path) -> Path:
-    PNG_OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+    PNG_EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
     base_name = sanitize_filename_base(source_path.stem or "converted_image")
-    candidate = PNG_OUTPUTS_DIR / f"{base_name}.png"
+    candidate = PNG_EXPORTS_DIR / f"{base_name}.png"
     version = 2
     while candidate.exists():
-        candidate = PNG_OUTPUTS_DIR / f"{base_name}_v{version}.png"
+        candidate = PNG_EXPORTS_DIR / f"{base_name}_v{version}.png"
         version += 1
     return candidate
 
@@ -2872,7 +8850,7 @@ def convert_png_records_bulk(
         "total_count": total,
         "converted": converted,
         "failed": failed,
-        "output_folder": str(PNG_OUTPUTS_DIR.resolve()),
+        "output_folder": str(PNG_EXPORTS_DIR.resolve()),
     }
 
 
@@ -2900,12 +8878,3831 @@ def render_png_source_preview(record: dict[str, Any], title: str) -> None:
         st.error(f"Could not preview this file: {exc}")
 
 
+def _ar_upload_to_disk(
+    upload: Any,
+    destination: Path,
+) -> Path:
+    """Persist a Streamlit ``UploadedFile`` to ``destination``."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    data = upload.getvalue() if hasattr(upload, "getvalue") else upload.read()
+    destination.write_bytes(data)
+    return destination
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _ar_list_marker_options(product_type: str | None) -> list[dict[str, Any]]:
+    """Return the most recent finished designs for the current product type.
+
+    Reuses the app-wide :func:`build_gallery_items` helper so the AR tab shows
+    the same artwork as the right-hand Library panel.  Results are sorted
+    newest-first and capped at 60 items.
+    """
+    try:
+        history_entries = load_recent_generation_history(limit=None)
+    except Exception:
+        history_entries = []
+    if not isinstance(history_entries, list):
+        history_entries = []
+
+    items = build_gallery_items(history_entries, current_product_type=product_type)
+
+    deduped: dict[str, dict[str, Any]] = {}
+    for item in items:
+        path_str = item.get("image_path")
+        if not path_str or path_str in deduped:
+            continue
+        if not Path(path_str).exists():
+            continue
+        deduped[path_str] = item
+
+    ordered = sorted(
+        deduped.values(),
+        key=lambda entry: str(entry.get("timestamp", "")),
+        reverse=True,
+    )
+    return ordered[:60]
+
+
+def _ar_marker_option_label(item: dict[str, Any]) -> str:
+    folder = item.get("generation_folder_name") or Path(item.get("image_path", "")).parent.name
+    filename = item.get("filename") or Path(item.get("image_path", "")).name
+    timestamp = str(item.get("timestamp") or "")[:16].replace("T", " ")
+    bookmark = " ⭐" if item.get("bookmarked") else ""
+    return f"{timestamp} · {folder} · {filename}{bookmark}".strip(" ·")
+
+
+def _ar_cache_path_for(source_video: Path) -> Path:
+    """Deterministic cache path in ``TRANSPARENT OUTPUTS/`` for an MP4 source."""
+    return TRANSPARENT_CACHE_DIR / f"{source_video.stem}_transparent.webm"
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _ar_list_overlay_options() -> list[dict[str, Any]]:
+    """Aggregate every video asset that can drive an AR overlay.
+
+    Returns a unified list containing:
+      - Ready-to-use transparent ``.webm`` files from ``TRANSPARENT OUTPUTS/``,
+        ``outputs_video/``, and ``SUBJECT VIDEOS/``.
+      - Every ``.mp4`` / ``.mov`` produced by the video pipeline
+        (via :func:`load_all_video_runs`) — each annotated with the chroma
+        colour recorded in its run metadata so we can auto-key on Build.
+
+    An MP4 and its ``<stem>_transparent.webm`` companion are deduped: the MP4
+    entry is flagged ``is_cached=True`` and points at the existing WebM
+    instead of producing a duplicate row.
+    """
+    results: list[dict[str, Any]] = []
+
+    # Pass 1: every source MP4 produced by our pipeline, keyed by stem so we
+    # can later suppress its `_transparent.webm` companion from the WebM pass.
+    source_stems: set[str] = set()
+    try:
+        runs = load_all_video_runs()
+    except Exception:
+        runs = []
+
+    for run in runs:
+        chroma_hex = run.get("chroma_key_hex") or "#00ff00"
+        chroma_name = run.get("chroma_key_name") or ""
+        folder_label = run.get("generation_folder_name") or ""
+        for raw in run.get("output_paths", []) or []:
+            path = Path(str(raw))
+            suffix = path.suffix.lower()
+            if suffix not in (".mp4", ".mov"):
+                continue
+            if not path.exists():
+                continue
+            source_stems.add(path.stem)
+            cache_path = _ar_cache_path_for(path)
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            results.append(
+                {
+                    "kind": "source-video",
+                    "path": str(path.resolve()),
+                    "filename": path.name,
+                    "parent_folder": folder_label or path.parent.name,
+                    "root_label": path.parent.parent.name if path.parent.parent else "",
+                    "mtime": stat.st_mtime,
+                    "size_mb": stat.st_size / (1024 * 1024),
+                    "suffix": suffix,
+                    "chroma_hex": chroma_hex,
+                    "chroma_name": chroma_name,
+                    "cache_path": str(cache_path.resolve()),
+                    "is_cached": cache_path.exists(),
+                    "is_transparent": False,
+                }
+            )
+
+    # Pass 2: WebMs on disk.  Skip any whose stem is exactly the
+    # `_transparent` companion of an MP4 we already listed — the MP4 entry
+    # will reference it as a cached output instead.
+    overlay_dirs = [
+        TRANSPARENT_CACHE_DIR,
+        OUTPUTS_VIDEO_DIR,
+        ANIMATIONS_STICKERS_DIR,
+        ANIMATIONS_SCREEN_PRINTS_DIR,
+        LEGACY_OUTPUTS_VIDEO_DIR,
+    ]
+    seen_webm: set[str] = set()
+    for root in overlay_dirs:
+        if not root or not root.exists():
+            continue
+        for path in root.rglob("*.webm"):
+            if not path.is_file():
+                continue
+            resolved = str(path.resolve())
+            if resolved in seen_webm:
+                continue
+            seen_webm.add(resolved)
+            parent_stem = path.stem[:-len("_transparent")] if path.stem.endswith("_transparent") else ""
+            if parent_stem and parent_stem in source_stems:
+                continue
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            # Never trust filenames — probe the container for a real alpha
+            # pix_fmt.  A `_transparent.webm` without an alpha channel would
+            # otherwise ship as an opaque rectangle on the marker plane.
+            try:
+                is_transparent = eightwall_publish.video_has_alpha(path)
+            except Exception:
+                is_transparent = False
+            results.append(
+                {
+                    "kind": "webm",
+                    "path": resolved,
+                    "filename": path.name,
+                    "parent_folder": path.parent.name if path.parent != root else "",
+                    "root_label": root.name,
+                    "mtime": stat.st_mtime,
+                    "size_mb": stat.st_size / (1024 * 1024),
+                    "suffix": ".webm",
+                    "chroma_hex": "",
+                    "chroma_name": "",
+                    "cache_path": resolved,
+                    "is_cached": True,
+                    "is_transparent": is_transparent,
+                }
+            )
+
+    results.sort(key=lambda entry: entry["mtime"], reverse=True)
+    return results[:120]
+
+
+def _ar_overlay_option_label(entry: dict[str, Any]) -> str:
+    parent = entry.get("parent_folder") or entry.get("root_label") or ""
+    prefix = f"{parent} · " if parent else ""
+    filename = entry.get("filename", "")
+    size = f"{entry.get('size_mb', 0):.1f} MB"
+
+    kind = entry.get("kind")
+    if kind == "webm":
+        tag = "" if entry.get("is_transparent") else "  ·  no alpha — will show as rectangle"
+        suffix_label = "WebM ready"
+    else:
+        chroma = entry.get("chroma_name") or entry.get("chroma_hex") or "auto"
+        if entry.get("is_cached"):
+            suffix_label = f"MP4 · already converted ({chroma})"
+        else:
+            suffix_label = f"MP4 · auto-key on Build ({chroma})"
+        tag = ""
+    return f"{prefix}{filename}  ·  {size}  ·  {suffix_label}{tag}"
+
+
+def _ar_ensure_transparent_webm(
+    source_video: Path,
+    chroma_hex: str | None,
+    progress_placeholder: Any = None,
+) -> Path:
+    """Return a transparent WebM for ``source_video``, producing one if needed.
+
+    If ``source_video`` is already a ``.webm`` it is returned unchanged.
+    Otherwise we consult the transparent WebM cache under
+    ``Animations/_transparent_cache/<stem>_transparent.webm`` and fall through
+    to :func:`video_pipeline.export_transparent_webm_hq` on a miss.
+    """
+    source_video = Path(source_video)
+    if source_video.suffix.lower() == ".webm":
+        if not eightwall_publish.video_has_alpha(source_video):
+            raise RuntimeError(
+                f"The selected WebM `{source_video.name}` has no alpha channel "
+                "(pix_fmt is opaque). Pick an MP4 from your Video library — the "
+                "pipeline will auto-key it — and the AR setup step will regenerate "
+                "a proper transparent WebM."
+            )
+        return source_video
+
+    cache_path = _ar_cache_path_for(source_video)
+    if cache_path.exists() and cache_path.stat().st_size > 0:
+        if eightwall_publish.video_has_alpha(cache_path):
+            return cache_path
+        # Cache exists but the WebM has no alpha channel — we were burned
+        # once by a mislabeled `_transparent.webm` that turned out to be
+        # yuv420p.  Force a re-key rather than shipping an opaque overlay.
+        try:
+            cache_path.unlink()
+        except OSError:
+            pass
+
+    hex_val = (chroma_hex or "").strip()
+    # Try to recover a better default by matching the filename stem to a
+    # video-pipeline run: staged files land at
+    # ``AR OUTPUTS/_staging/overlay_<stem>.mp4`` and lose the chroma hint
+    # their original metadata.json carried.  Peeling the ``overlay_``
+    # prefix (if present) and scanning our known runs re-links them.
+    if not hex_val or hex_val in {"#", "#00ff00", "00ff00"}:
+        inferred = _ar_infer_chroma_hex_from_runs(source_video)
+        if inferred:
+            hex_val = inferred
+    if not hex_val:
+        hex_val = "#00ff00"
+    if not hex_val.startswith("#"):
+        hex_val = f"#{hex_val}"
+
+    TRANSPARENT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+    progress_bar = None
+    if progress_placeholder is not None:
+        progress_bar = progress_placeholder.progress(0.0, text="Keying frames...")
+
+    def _on_progress(current: int, total: int) -> None:
+        if progress_bar is None or not total:
+            return
+        ratio = max(0.0, min(1.0, current / float(total)))
+        progress_bar.progress(ratio, text=f"Keying frame {current} / {total}")
+
+    # Use ffmpeg's native chromakey filter — it produces a true yuva420p VP9
+    # stream that browsers honour for transparency.  The earlier numpy-based
+    # keyer (export_transparent_webm_hq) produced soft mattes that rendered
+    # as washed-out haze on mobile; chromakey gives us binary-ish alpha with
+    # proper anti-aliased edges.
+    if progress_bar is not None:
+        progress_bar.progress(0.1, text=f"Keying with chroma {hex_val}...")
+    result = eightwall_publish.export_alpha_webm_ffmpeg(
+        source_video=source_video,
+        chroma_hex=hex_val,
+        output_path=cache_path,
+    )
+    _ = _on_progress  # unused with the ffmpeg single-pass path
+
+    # Fallback: if the configured hex didn't actually match the backdrop,
+    # sample the video's corner pixels and retry ONCE with the detected
+    # dominant colour.  This saves the user from hunting the override
+    # expander when metadata got lost during staging.
+    if not eightwall_publish.video_has_alpha(result):
+        if progress_bar is not None:
+            progress_bar.progress(
+                0.5, text="Opaque output — auto-detecting backdrop colour..."
+            )
+        detected = eightwall_publish.detect_chroma_backdrop_hex(source_video)
+        if detected and detected.lower() != hex_val.lower():
+            if progress_bar is not None:
+                progress_bar.progress(
+                    0.7, text=f"Retrying with detected chroma {detected}..."
+                )
+            try:
+                result.unlink()
+            except OSError:
+                pass
+            result = eightwall_publish.export_alpha_webm_ffmpeg(
+                source_video=source_video,
+                chroma_hex=detected,
+                output_path=cache_path,
+            )
+            if eightwall_publish.video_has_alpha(result):
+                hex_val = detected  # for the success-path progress text
+
+    if progress_bar is not None:
+        progress_bar.progress(1.0, text="Keying complete.")
+
+    if not eightwall_publish.video_has_alpha(result):
+        detected_hint = eightwall_publish.detect_chroma_backdrop_hex(source_video)
+        hint_suffix = (
+            f"  Auto-detected backdrop colour: `{detected_hint}` — try "
+            "entering that in the chroma override expander."
+            if detected_hint
+            else "  Try the chroma override expander in the overlay picker."
+        )
+        raise RuntimeError(
+            f"Re-key produced an opaque WebM at `{result.name}`. The chroma "
+            f"colour `{hex_val}` may not match the actual backdrop.{hint_suffix}"
+        )
+
+    return Path(result)
+
+
+def _ar_infer_chroma_hex_from_runs(source_video: Path) -> str | None:
+    """Peel ``overlay_`` / ``_transparent`` wrappers off a staged video
+    stem and scan ``load_all_video_runs()`` for a matching
+    ``chroma_key_hex``.  Returns ``None`` if nothing lines up so the
+    caller can fall back to its default.
+    """
+    try:
+        stem = Path(source_video).stem
+    except Exception:
+        return None
+    candidates = {stem}
+    if stem.startswith("overlay_"):
+        candidates.add(stem[len("overlay_"):])
+    if stem.endswith("_transparent"):
+        candidates.add(stem[: -len("_transparent")])
+        candidates.add(stem[len("overlay_"): -len("_transparent")])
+    # The MP4 that fed into an ``_animation_transparent.webm`` lives at
+    # ``..._animation.mp4`` — match against the bare ``_animation`` stem
+    # too so either side of the pair resolves to the same run.
+    candidates = {c for c in candidates if c}
+    try:
+        runs = load_all_video_runs()
+    except Exception:
+        return None
+    for run in runs:
+        for raw in run.get("output_paths", []) or []:
+            try:
+                run_stem = Path(str(raw)).stem
+            except Exception:
+                continue
+            if run_stem in candidates:
+                hex_val = (run.get("chroma_key_hex") or "").strip()
+                if hex_val:
+                    return hex_val
+    return None
+
+
+def _ar_session_experience() -> dict[str, Any] | None:
+    """Return the last-staged AR experience (dict form) from session state."""
+    exp = st.session_state.get("ar_last_experience")
+    if isinstance(exp, dict) and exp.get("experience_dir"):
+        return exp
+    return None
+
+
+def _ar_render_finalized_pair(
+    marker_path: Path,
+    slug: str,
+    slogan_text: str,
+    location_name: str,
+    serial_number: int,
+    include_qr: bool,
+    qr_image: Image.Image | None,
+    qr_placement_mode: str,
+    qr_badge_scale_pct: int,
+    qr_qr_scale_pct: int,
+    qr_nudge_x: int,
+    qr_nudge_y: int,
+    qr_bottom_text: str,
+    front_slogan_placement: SloganPlacementSettings,
+    back_slogan_placement: SloganPlacementSettings,
+    animation_source_path: str | Path | None = None,
+    animation_webm_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build a print-ready front (slogan + optional QR) and back (slogan) pair.
+
+    Returns the dict produced by ``eightwall_publish.save_finalized_pair``
+    (front_path, back_path, metadata_path, dir).
+    """
+    slogan_text = (slogan_text or "").strip()
+    location_name = (location_name or "").strip()
+
+    try:
+        palette = extract_primary_colors_from_design(marker_path)
+    except Exception:
+        palette = ("#1F3A5F", "#E8C547", "#F6F3EC")
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        temp_dir_path = Path(temp_dir)
+        base_front_path = temp_dir_path / "front_base.tiff"
+        with prepare_reference_image_file(marker_path) as prepared_source_path:
+            process_postcard_image(prepared_source_path, base_front_path)
+            base_front_image = load_preview_image(base_front_path)
+
+        final_front_image = base_front_image
+
+        slogan_art: Image.Image | None = None
+        if slogan_text:
+            # Prefer the AI-generated slogan cached for this (marker, slogan,
+            # palette) combo — matches the scene; the procedural wordmark is
+            # only a fallback so the export is never blank.
+            cached_ai_art = _ar_load_cached_ai_slogan(
+                marker_path, slogan_text, palette
+            )
+            if cached_ai_art is not None:
+                try:
+                    slogan_art = prepare_slogan_art_for_overlay(
+                        cached_ai_art,
+                        max_width=base_front_image.width,
+                        max_height=int(base_front_image.height * 0.45),
+                    )
+                except Exception:
+                    slogan_art = cached_ai_art
+            else:
+                slogan_art = render_front_slogan_art(
+                    base_front_image,
+                    slogan_text,
+                    palette=palette,
+                    subject_hint=slug,
+                    max_width=int(base_front_image.width * 0.78),
+                    max_height=int(base_front_image.height * 0.28),
+                )
+
+        if slogan_text and slogan_art is not None:
+            edit_plan = plan_front_slogan_edit(
+                base_front_image,
+                slogan_text,
+                palette,
+                subject_hint=slug,
+            )
+            if edit_plan is not None:
+                final_front_image = compose_slogan_on_front(
+                    base_front_image,
+                    slogan_art,
+                    edit_plan,
+                    placement=front_slogan_placement,
+                    movement_bounds=get_front_slogan_movement_box(base_front_image.size),
+                )
+
+        if include_qr and qr_image is not None:
+            final_front_image, _placement = render_qr_integrated_front(
+                final_front_image,
+                qr_image,
+                palette,
+                placement_mode=qr_placement_mode,
+                badge_scale_pct=int(qr_badge_scale_pct),
+                qr_scale_pct=int(qr_qr_scale_pct),
+                position_offset_x_px=int(qr_nudge_x),
+                position_offset_y_px=int(qr_nudge_y),
+                bottom_text=qr_bottom_text,
+            )
+
+        back_config = PostcardBackConfig(
+            location_name=location_name,
+            slogan_text=slogan_text,
+            serial_number=int(max(1, serial_number)),
+            border_colors=palette,
+        )
+        back_image = render_postcard_back_with_slogan_art(
+            back_config,
+            slogan_art=slogan_art if slogan_text else None,
+            slogan_placement=back_slogan_placement if slogan_text else None,
+        )
+        # Blank back template (no slogan) for the standalone "back.png" piece.
+        try:
+            base_back_image = render_postcard_back_with_slogan_art(
+                PostcardBackConfig(
+                    location_name=location_name,
+                    slogan_text="",
+                    serial_number=int(max(1, serial_number)),
+                    border_colors=palette,
+                ),
+                slogan_art=None,
+                slogan_placement=None,
+            )
+        except Exception:
+            base_back_image = None
+
+        return eightwall_publish.save_finalized_pair(
+            slug=slug,
+            front_image=final_front_image,
+            back_image=back_image,
+            base_front_image=base_front_image,
+            base_back_image=base_back_image,
+            slogan_image=slogan_art,
+            qr_image=qr_image if include_qr else None,
+            animation_source_path=animation_source_path,
+            animation_webm_path=animation_webm_path,
+            metadata={
+                "slogan_text": slogan_text,
+                "location_name": location_name,
+                "serial_number": int(max(1, serial_number)),
+                "palette": list(palette),
+                "include_qr": include_qr,
+                "qr_placement_mode": qr_placement_mode,
+                "qr_badge_scale_pct": int(qr_badge_scale_pct),
+                "qr_qr_scale_pct": int(qr_qr_scale_pct),
+                "qr_nudge_x_px": int(qr_nudge_x),
+                "qr_nudge_y_px": int(qr_nudge_y),
+                "qr_bottom_text": qr_bottom_text,
+            },
+        )
+
+
+def _ar_experience_to_dict(experience: eightwall_publish.ARExperience) -> dict[str, Any]:
+    return {
+        "slug": experience.slug,
+        "title": experience.title,
+        "experience_dir": str(experience.experience_dir),
+        "index_html_path": str(experience.index_html_path),
+        "overlay_path": str(experience.overlay_path),
+        "marker_dir": str(experience.marker_dir),
+        "target_json_path": str(experience.target_json_path),
+        "metadata": dict(experience.metadata),
+        "qr_png_path": str(experience.qr_png_path) if experience.qr_png_path else None,
+        "public_url": experience.public_url,
+    }
+
+
+def render_ar_workspace_controls() -> None:
+    """Left panel for the AR (8th Wall Open Source) workspace."""
+    with st.container(border=True):
+        render_section_heading("Workspace", "AR experience", "")
+        st.caption(
+            "Stage a postcard as an 8th Wall image target, wrap it in an A-Frame page, "
+            "and publish it to a live URL + QR code."
+        )
+        st.caption(f"Output folder: `{eightwall_publish.AR_OUTPUTS_DIR.resolve()}`")
+
+        current_product_type = _session_product_type()
+
+        # If the product type changed since last render, drop the stale
+        # selectbox value.  Without this, the selectbox can retain a label
+        # from the previous product type (e.g. a Postcard label while we're
+        # now showing Sticker options); `label_to_item.get(stale_label)`
+        # then returns None and `marker_path` silently stays None even
+        # though the dropdown *looks* like it has a selection.
+        last_pt = st.session_state.get("_ar_last_product_type")
+        if last_pt is not None and last_pt != current_product_type:
+            st.session_state.pop("ar_marker_pick", None)
+        st.session_state["_ar_last_product_type"] = current_product_type
+
+        marker_options = _ar_list_marker_options(current_product_type)
+        overlay_options = _ar_list_overlay_options()
+
+        marker_path: Path | None = None
+        overlay_path_source: Path | None = None
+        marker_label_for_status: str | None = None
+        overlay_label_for_status: str | None = None
+
+        st.markdown(f"##### 1 · Marker image ({current_product_type} front)")
+        marker_mode_options = ["From design gallery", "Upload new"]
+        if not marker_options:
+            st.caption(
+                f"No finished {current_product_type} designs found yet — upload a file below or "
+                "generate one in the Front artwork workspace first."
+            )
+            marker_mode = "Upload new"
+            st.session_state["ar_marker_mode"] = marker_mode
+        else:
+            marker_mode = st.radio(
+                "Marker source",
+                marker_mode_options,
+                key="ar_marker_mode",
+                horizontal=True,
+                label_visibility="collapsed",
+            )
+
+        if marker_mode == "From design gallery" and marker_options:
+            marker_labels = [_ar_marker_option_label(item) for item in marker_options]
+            label_to_item = dict(zip(marker_labels, marker_options))
+            selected_label = st.selectbox(
+                f"Pick a {current_product_type.lower()} design",
+                options=marker_labels,
+                key="ar_marker_pick",
+            )
+            chosen_item = label_to_item.get(selected_label)
+            if chosen_item:
+                chosen_path = Path(chosen_item["image_path"])
+                if chosen_path.exists():
+                    marker_path = chosen_path
+                    marker_label_for_status = chosen_item.get("filename") or chosen_path.name
+                    try:
+                        st.image(
+                            load_preview_image(chosen_path),
+                            caption=f"{chosen_item.get('generation_folder_name', '')} · {chosen_path.name}",
+                            width="stretch",
+                        )
+                    except Exception as exc:
+                        st.warning(f"Could not preview design: {exc}")
+                else:
+                    st.error("The selected design file no longer exists on disk.")
+        else:
+            marker_upload = st.file_uploader(
+                "Marker image (PNG or JPG)",
+                type=["png", "jpg", "jpeg", "webp"],
+                key="ar_marker_upload",
+                help=(
+                    "This is the physical postcard the user will point their phone camera at. "
+                    "Minimum 480 x 640 — a finished 1500 x 1950 postcard front is ideal."
+                ),
+            )
+            if marker_upload is not None:
+                try:
+                    with Image.open(marker_upload) as probe:
+                        st.caption(f"Marker: {probe.width} x {probe.height} · {marker_upload.name}")
+                except Exception as exc:
+                    st.error(f"Could not read marker image: {exc}")
+                tmp_dir = eightwall_publish.AR_OUTPUTS_DIR / "_staging"
+                tmp_dir.mkdir(parents=True, exist_ok=True)
+                marker_path = _ar_upload_to_disk(
+                    marker_upload, tmp_dir / f"marker_{marker_upload.name}"
+                )
+                marker_label_for_status = marker_upload.name
+
+        st.markdown("##### 2 · Overlay video")
+        st.caption(
+            "Pick any MP4 from your video library — we auto-key it into a transparent "
+            "WebM on Build using the chroma colour stored in its metadata. "
+            "Already-keyed WebMs are reused from `TRANSPARENT OUTPUTS/`."
+        )
+        overlay_mode_options = ["From video library", "Upload new"]
+        if not overlay_options:
+            st.caption(
+                "No videos found yet — upload one below or render something in the "
+                "Video workspace first."
+            )
+            overlay_mode = "Upload new"
+            st.session_state["ar_overlay_mode"] = overlay_mode
+        else:
+            overlay_mode = st.radio(
+                "Overlay source",
+                overlay_mode_options,
+                key="ar_overlay_mode",
+                horizontal=True,
+                label_visibility="collapsed",
+            )
+
+        overlay_chroma_hex: str | None = None
+        overlay_needs_keying = False
+
+        if overlay_mode == "From video library" and overlay_options:
+            overlay_labels = [_ar_overlay_option_label(entry) for entry in overlay_options]
+            label_to_entry = dict(zip(overlay_labels, overlay_options))
+            selected_overlay_label = st.selectbox(
+                "Pick an overlay video",
+                options=overlay_labels,
+                key="ar_overlay_pick",
+            )
+            chosen_overlay = label_to_entry.get(selected_overlay_label)
+            if chosen_overlay:
+                chosen_overlay_path = Path(chosen_overlay["path"])
+                if chosen_overlay_path.exists():
+                    overlay_path_source = chosen_overlay_path
+                    overlay_label_for_status = chosen_overlay_path.name
+                    overlay_chroma_hex = chosen_overlay.get("chroma_hex") or None
+
+                    if chosen_overlay.get("kind") == "webm":
+                        if not chosen_overlay.get("is_transparent"):
+                            st.warning(
+                                "This WebM filename doesn't include `_transparent`. "
+                                "If it lacks an alpha channel the overlay will appear as "
+                                "an opaque rectangle over your marker."
+                            )
+                        st.caption(
+                            f"Selected: `{chosen_overlay_path.name}` · "
+                            f"{chosen_overlay.get('size_mb', 0):.1f} MB · ready to go"
+                        )
+                    else:
+                        chroma_name = chosen_overlay.get("chroma_name") or "green"
+                        chroma_display = overlay_chroma_hex or "#00ff00"
+                        if chosen_overlay.get("is_cached"):
+                            cached_path = Path(chosen_overlay.get("cache_path", ""))
+                            overlay_path_source = cached_path if cached_path.exists() else chosen_overlay_path
+                            st.caption(
+                                f"Selected: `{chosen_overlay_path.name}` · "
+                                f"already keyed, using cached `{cached_path.name}`"
+                            )
+                        else:
+                            overlay_needs_keying = True
+                            st.info(
+                                f"Will auto-key **{chroma_name}** (`{chroma_display}`) "
+                                "into a transparent WebM on Build. The result is cached "
+                                "in `TRANSPARENT OUTPUTS/` so it only runs once per video."
+                            )
+                            with st.expander("Advanced: override chroma colour", expanded=False):
+                                override = st.text_input(
+                                    "Chroma hex",
+                                    value=chroma_display,
+                                    key=f"ar_overlay_chroma_override_{chosen_overlay_path.stem}",
+                                    help="Only change this if your video uses a non-standard key colour.",
+                                )
+                                if override and override.strip():
+                                    overlay_chroma_hex = override.strip()
+                else:
+                    st.error("The selected overlay file no longer exists on disk.")
+        else:
+            overlay_upload = st.file_uploader(
+                "Overlay video (WebM with alpha, or MP4/MOV with a chroma background)",
+                type=["webm", "mp4", "mov"],
+                key="ar_overlay_upload",
+                help=(
+                    "WebM files with an alpha channel are used as-is. MP4 / MOV files are "
+                    "auto-keyed into transparent WebMs on Build using the chroma colour below."
+                ),
+            )
+            if overlay_upload is not None:
+                st.caption(
+                    f"Overlay: {overlay_upload.name} · "
+                    f"{len(overlay_upload.getvalue()) // 1024} KB"
+                )
+                tmp_dir = eightwall_publish.AR_OUTPUTS_DIR / "_staging"
+                tmp_dir.mkdir(parents=True, exist_ok=True)
+                overlay_path_source = _ar_upload_to_disk(
+                    overlay_upload, tmp_dir / f"overlay_{overlay_upload.name}"
+                )
+                overlay_label_for_status = overlay_upload.name
+
+                if overlay_path_source.suffix.lower() != ".webm":
+                    overlay_needs_keying = True
+                    st.text_input(
+                        "Chroma hex to remove",
+                        value=str(st.session_state.get("ar_overlay_upload_chroma", "#00ff00")),
+                        key="ar_overlay_upload_chroma",
+                        help="Hex colour of the background to key out (e.g. `#00ff00` for green screen).",
+                    )
+                    overlay_chroma_hex = str(
+                        st.session_state.get("ar_overlay_upload_chroma", "#00ff00")
+                    ).strip() or "#00ff00"
+                    cached = _ar_cache_path_for(overlay_path_source)
+                    if cached.exists() and cached.stat().st_size > 0:
+                        st.caption(f"Cached transparent WebM already exists: `{cached.name}`")
+
+        st.markdown("##### 3 · Title + slug")
+        st.text_input(
+            "Experience title",
+            key="ar_title",
+            placeholder="Coastal Sunset Postcard",
+            help="Shown on the AR page, the browser tab, and the published folder name.",
+        )
+        title_val = str(st.session_state.get("ar_title", "") or "").strip()
+        slug_preview = eightwall_publish.slugify(title_val) if title_val else ""
+        if slug_preview:
+            st.caption(f"URL slug: `{slug_preview}`")
+
+        # --- NEW: finalization (print-ready front + back) ---
+        st.markdown("##### 4 · Finalization (print-ready front + back)")
+        st.caption(
+            "When on, Register also composes the print pair: a finalized front "
+            "(slogan + shared AR QR baked in) and a postcard back (slogan baked in). "
+            "Files land in `AR OUTPUTS/finalized-pairs/<slug>/`."
+        )
+        st.toggle(
+            "Also produce finalized front + back TIFFs",
+            key="ar_finalize_enabled",
+            value=bool(st.session_state.get("ar_finalize_enabled", True)),
+        )
+        if st.session_state.get("ar_finalize_enabled", True):
+            fin_cols = st.columns(2, gap="medium")
+            fin_cols[0].text_area(
+                "Slogan",
+                key="ar_finalize_slogan",
+                height=90,
+                placeholder="e.g. Save the Turtles",
+                help="Baked onto both the finalized front and the finalized back.",
+            )
+            fin_cols[1].text_input(
+                "Name drop / location",
+                key="ar_finalize_location",
+                placeholder="City, state, or country",
+                help="Shown as the postmark on the back.",
+            )
+            serial_cols = st.columns([1, 1], gap="medium")
+            serial_cols[0].number_input(
+                "Postcard serial #",
+                min_value=1,
+                step=1,
+                value=int(st.session_state.get("ar_finalize_serial", 1) or 1),
+                key="ar_finalize_serial",
+                help="Shown on the postcard back (e.g. PC024).",
+            )
+            serial_cols[1].toggle(
+                "Include shared AR QR on front",
+                key="ar_finalize_include_qr",
+                value=bool(st.session_state.get("ar_finalize_include_qr", True)),
+                help=(
+                    "On: bakes the single Vizualizer AR gallery QR onto the finalized "
+                    "front so any scan opens the gallery and all postcards come to life."
+                ),
+            )
+
+            with st.expander("Slogan placement — front", expanded=False):
+                st.number_input(
+                    "Scale %",
+                    min_value=1,
+                    step=5,
+                    value=int(st.session_state.get("ar_finalize_front_slogan_scale", 78)),
+                    key="ar_finalize_front_slogan_scale",
+                )
+                st.number_input(
+                    "Offset X %",
+                    step=1,
+                    value=int(st.session_state.get("ar_finalize_front_slogan_offset_x", 0)),
+                    key="ar_finalize_front_slogan_offset_x",
+                )
+                st.number_input(
+                    "Offset Y %",
+                    step=1,
+                    value=int(st.session_state.get("ar_finalize_front_slogan_offset_y", 0)),
+                    key="ar_finalize_front_slogan_offset_y",
+                )
+                st.number_input(
+                    "Rotation °",
+                    step=1.0,
+                    value=float(st.session_state.get("ar_finalize_front_slogan_rot", 0.0)),
+                    key="ar_finalize_front_slogan_rot",
+                )
+
+            with st.expander("Slogan placement — back", expanded=False):
+                st.number_input(
+                    "Scale %",
+                    min_value=1,
+                    step=5,
+                    value=int(st.session_state.get("ar_finalize_back_slogan_scale", 78)),
+                    key="ar_finalize_back_slogan_scale",
+                )
+                st.number_input(
+                    "Offset X %",
+                    step=1,
+                    value=int(st.session_state.get("ar_finalize_back_slogan_offset_x", 0)),
+                    key="ar_finalize_back_slogan_offset_x",
+                )
+                st.number_input(
+                    "Offset Y %",
+                    step=1,
+                    value=int(st.session_state.get("ar_finalize_back_slogan_offset_y", 0)),
+                    key="ar_finalize_back_slogan_offset_y",
+                )
+                st.number_input(
+                    "Rotation °",
+                    step=1.0,
+                    value=float(st.session_state.get("ar_finalize_back_slogan_rot", 0.0)),
+                    key="ar_finalize_back_slogan_rot",
+                )
+
+            if st.session_state.get("ar_finalize_include_qr", True):
+                with st.expander("QR placement on finalized front", expanded=False):
+                    st.selectbox(
+                        "Placement mode",
+                        options=QR_PLACEMENT_OPTIONS,
+                        key="ar_finalize_qr_placement",
+                    )
+                    st.number_input(
+                        "Badge scale % of image width",
+                        min_value=5,
+                        max_value=60,
+                        step=1,
+                        value=int(st.session_state.get("ar_finalize_qr_badge_scale", QR_BADGE_FIXED_SCALE_PCT)),
+                        key="ar_finalize_qr_badge_scale",
+                    )
+                    st.number_input(
+                        "QR size % of badge",
+                        min_value=40,
+                        max_value=160,
+                        step=5,
+                        value=int(st.session_state.get("ar_finalize_qr_qr_scale", QR_CODE_FIXED_SCALE_PCT)),
+                        key="ar_finalize_qr_qr_scale",
+                    )
+                    nudge_cols = st.columns(2, gap="medium")
+                    nudge_cols[0].number_input(
+                        "Nudge X (px)",
+                        step=5,
+                        value=int(st.session_state.get("ar_finalize_qr_nudge_x", 0)),
+                        key="ar_finalize_qr_nudge_x",
+                    )
+                    nudge_cols[1].number_input(
+                        "Nudge Y (px)",
+                        step=5,
+                        value=int(st.session_state.get("ar_finalize_qr_nudge_y", 0)),
+                        key="ar_finalize_qr_nudge_y",
+                    )
+                    st.text_input(
+                        "Badge bottom text",
+                        key="ar_finalize_qr_bottom_text",
+                        value=str(st.session_state.get("ar_finalize_qr_bottom_text", "Scan to watch")),
+                    )
+
+        st.markdown("##### 5 · Deploy target")
+        deploy_enabled = st.toggle(
+            "Deploy to Cloudflare Pages after staging",
+            key="ar_deploy_enabled",
+            value=bool(st.session_state.get("ar_deploy_enabled", False)),
+            help=(
+                "When on: runs `wrangler pages deploy` on the staged folder and stores the "
+                "returned pages.dev URL. Requires a one-time `npx wrangler login` in terminal."
+            ),
+        )
+        if deploy_enabled:
+            authenticated = eightwall_publish.is_wrangler_authenticated()
+            account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+            if authenticated and account_id:
+                masked = f"{account_id[:6]}…{account_id[-4:]}" if len(account_id) > 10 else "set"
+                st.success(f"wrangler authenticated · account {masked}", icon=None)
+            elif authenticated and not account_id:
+                st.warning(
+                    "wrangler is authenticated, but `CLOUDFLARE_ACCOUNT_ID` is not set "
+                    "in `.env`. Account-scoped tokens need it — Dashboard → right "
+                    "sidebar → Account ID. Then restart Streamlit.",
+                    icon=None,
+                )
+            else:
+                st.warning(
+                    "wrangler is not authenticated. Either set `CLOUDFLARE_API_TOKEN` "
+                    "in `.env` (recommended) or run `npx wrangler login` in a terminal.",
+                    icon=None,
+                )
+
+        st.markdown("##### 6 · Publish")
+        publish_disabled = (
+            marker_path is None
+            or overlay_path_source is None
+            or not title_val
+        )
+        if publish_disabled:
+            missing_bits: list[str] = []
+            if marker_path is None:
+                missing_bits.append("marker image")
+            if overlay_path_source is None:
+                missing_bits.append("overlay video")
+            if not title_val:
+                missing_bits.append("title")
+            if missing_bits:
+                st.caption("Still needed: " + ", ".join(missing_bits))
+
+        if st.button(
+            "Register postcard in gallery",
+            key="ar_build_button",
+            type="primary",
+            width="stretch",
+            disabled=publish_disabled,
+        ):
+            # Defensive: Streamlit's `disabled=True` can still deliver a click
+            # under rare rerun-timing races.  Stop here with a clear message
+            # instead of crashing inside the gallery helpers.
+            missing_now: list[str] = []
+            if marker_path is None:
+                missing_now.append("marker image")
+            if overlay_path_source is None:
+                missing_now.append("overlay video")
+            if not title_val:
+                missing_now.append("title")
+            if missing_now:
+                st.error(
+                    "Can't register yet — missing: "
+                    + ", ".join(missing_now)
+                    + ". Pick each item above, then press again."
+                )
+                st.stop()
+
+            try:
+                # Shader-keying path: ship the original MP4 (audio intact,
+                # universal H.264 support) and let the client-side
+                # ``chromakey-video`` shader strip the backdrop at
+                # playback.  We only fall back to a pre-keyed WebM when
+                # the source is already a WebM with baked alpha.
+                effective_overlay_path = overlay_path_source
+                inferred_chroma = _ar_infer_chroma_hex_from_runs(
+                    effective_overlay_path
+                ) if effective_overlay_path is not None else None
+                publish_chroma_hex: str | None = (
+                    overlay_chroma_hex or inferred_chroma or None
+                )
+                if effective_overlay_path is not None and (
+                    effective_overlay_path.suffix.lower() == ".webm"
+                ):
+                    publish_chroma_hex = None
+
+                with st.spinner("Registering postcard in the Vizualizer gallery..."):
+                    entry = eightwall_publish.add_experience_to_gallery(
+                        source_image=marker_path,
+                        overlay_source=effective_overlay_path,
+                        slug=title_val,
+                        title=title_val,
+                        chroma_hex=publish_chroma_hex,
+                        overlay_transform=_ar_overlay_transform_from_state(),
+                    )
+
+                finalized_info: dict[str, Any] | None = None
+                if st.session_state.get("ar_finalize_enabled", True):
+                    try:
+                        with st.spinner("Composing finalized front + back..."):
+                            qr_image_for_finalize: Image.Image | None = None
+                            include_qr = bool(
+                                st.session_state.get("ar_finalize_include_qr", True)
+                            )
+                            if include_qr:
+                                qr_image_for_finalize = get_ar_gallery_qr_image()
+                                if qr_image_for_finalize is None:
+                                    st.info(
+                                        "The shared AR gallery QR isn't available yet "
+                                        "(no deploy has produced a public URL). The "
+                                        "finalized front will be saved without a QR — "
+                                        "turn on Cloudflare deploy once so the QR is "
+                                        "generated, then re-register to bake it in."
+                                    )
+                                    include_qr = False
+
+                            finalized_info = _ar_render_finalized_pair(
+                                marker_path=marker_path,
+                                slug=title_val,
+                                slogan_text=str(
+                                    st.session_state.get("ar_finalize_slogan", "")
+                                ),
+                                location_name=str(
+                                    st.session_state.get("ar_finalize_location", "")
+                                ),
+                                serial_number=int(
+                                    st.session_state.get("ar_finalize_serial", 1) or 1
+                                ),
+                                include_qr=include_qr,
+                                qr_image=qr_image_for_finalize,
+                                qr_placement_mode=str(
+                                    st.session_state.get(
+                                        "ar_finalize_qr_placement", QR_PLACEMENT_AUTO
+                                    )
+                                ),
+                                qr_badge_scale_pct=int(
+                                    st.session_state.get(
+                                        "ar_finalize_qr_badge_scale",
+                                        QR_BADGE_FIXED_SCALE_PCT,
+                                    )
+                                ),
+                                qr_qr_scale_pct=int(
+                                    st.session_state.get(
+                                        "ar_finalize_qr_qr_scale",
+                                        QR_CODE_FIXED_SCALE_PCT,
+                                    )
+                                ),
+                                qr_nudge_x=int(
+                                    st.session_state.get("ar_finalize_qr_nudge_x", 0)
+                                ),
+                                qr_nudge_y=int(
+                                    st.session_state.get("ar_finalize_qr_nudge_y", 0)
+                                ),
+                                qr_bottom_text=str(
+                                    st.session_state.get(
+                                        "ar_finalize_qr_bottom_text", "Scan to watch"
+                                    )
+                                ),
+                                front_slogan_placement=SloganPlacementSettings(
+                                    scale_pct=int(
+                                        st.session_state.get(
+                                            "ar_finalize_front_slogan_scale", 78
+                                        )
+                                    ),
+                                    offset_x_pct=int(
+                                        st.session_state.get(
+                                            "ar_finalize_front_slogan_offset_x", 0
+                                        )
+                                    ),
+                                    offset_y_pct=int(
+                                        st.session_state.get(
+                                            "ar_finalize_front_slogan_offset_y", 0
+                                        )
+                                    ),
+                                    rotation_deg=float(
+                                        st.session_state.get(
+                                            "ar_finalize_front_slogan_rot", 0.0
+                                        )
+                                    ),
+                                ),
+                                back_slogan_placement=SloganPlacementSettings(
+                                    scale_pct=int(
+                                        st.session_state.get(
+                                            "ar_finalize_back_slogan_scale", 78
+                                        )
+                                    ),
+                                    offset_x_pct=int(
+                                        st.session_state.get(
+                                            "ar_finalize_back_slogan_offset_x", 0
+                                        )
+                                    ),
+                                    offset_y_pct=int(
+                                        st.session_state.get(
+                                            "ar_finalize_back_slogan_offset_y", 0
+                                        )
+                                    ),
+                                    rotation_deg=float(
+                                        st.session_state.get(
+                                            "ar_finalize_back_slogan_rot", 0.0
+                                        )
+                                    ),
+                                ),
+                                animation_source_path=(
+                                    str(overlay_path_source)
+                                    if overlay_path_source
+                                    and overlay_path_source.suffix.lower() == ".mp4"
+                                    else None
+                                ),
+                                animation_webm_path=(
+                                    str(effective_overlay_path)
+                                    if effective_overlay_path
+                                    else None
+                                ),
+                            )
+                        st.success(
+                            "Finalized pair saved: "
+                            f"`{Path(finalized_info['front_path']).name}` + "
+                            f"`{Path(finalized_info['back_path']).name}` in "
+                            f"`{finalized_info['dir']}`"
+                        )
+                        st.session_state["ar_last_finalized_pair"] = finalized_info
+                    except Exception as fin_exc:
+                        st.warning(
+                            "Gallery registration succeeded, but the finalized "
+                            f"front + back could not be composed: {fin_exc}. "
+                            "You can still scan the AR QR — this only affects "
+                            "the print-ready TIFFs."
+                        )
+
+                if deploy_enabled:
+                    with st.spinner("Deploying gallery to Cloudflare Pages..."):
+                        public_url = eightwall_publish.deploy_gallery()
+                    st.success(
+                        f"Gallery live at: {public_url} — this single URL now "
+                        "recognises every registered postcard."
+                    )
+                    try:
+                        eightwall_publish.generate_qr_png(
+                            public_url,
+                            eightwall_publish.gallery_qr_path(),
+                        )
+                    except Exception as qr_exc:
+                        st.warning(f"QR generation failed: {qr_exc}")
+                else:
+                    st.success(
+                        f"Registered **{entry['title']}** in the gallery at "
+                        f"`{eightwall_publish.GALLERY_DIR}`. Turn on Cloudflare "
+                        "deploy to publish the updated gallery."
+                    )
+
+                st.session_state["ar_last_gallery_entry"] = entry
+            except eightwall_publish.ARPublishError as exc:
+                st.error(str(exc))
+            except RuntimeError as exc:
+                st.error(str(exc))
+            except Exception as exc:
+                st.exception(exc)
+
+        # Deploy-only shortcut: if the gallery has content but the last change
+        # was made with deploy toggled off, let the user push it without
+        # re-running the whole image-target pipeline.
+        existing_manifest = eightwall_publish.load_gallery_manifest()
+        if existing_manifest and deploy_enabled:
+            st.markdown("##### 7 · Re-deploy gallery")
+            if st.button(
+                "Deploy gallery to Cloudflare Pages",
+                key="ar_gallery_deploy_button",
+                width="stretch",
+            ):
+                try:
+                    with st.spinner("Deploying gallery to Cloudflare Pages..."):
+                        public_url = eightwall_publish.deploy_gallery()
+                    eightwall_publish.generate_qr_png(
+                        public_url,
+                        eightwall_publish.gallery_qr_path(),
+                    )
+                    st.success(f"Gallery deployed: {public_url}")
+                    st.rerun()
+                except eightwall_publish.ARPublishError as exc:
+                    st.error(str(exc))
+
+
+def render_ar_workspace_center_preview() -> None:
+    """Center column: unified Vizualizer AR gallery — one URL, one QR, many postcards."""
+    st.markdown("##### Vizualizer AR gallery")
+
+    public_url = eightwall_publish.gallery_public_url()
+    manifest = eightwall_publish.load_gallery_manifest()
+    qr_path = eightwall_publish.gallery_qr_path()
+
+    with st.container(border=True):
+        preview_columns = st.columns([1.1, 1], gap="large")
+        with preview_columns[0]:
+            st.markdown("**One QR for every registered postcard**")
+            if public_url:
+                st.markdown(f"**Public URL:** [{public_url}]({public_url})")
+                st.code(public_url, language=None)
+                if "pages.dev" in public_url:
+                    st.caption(
+                        "Tip: once you attach `vizualizeronline.com` in the "
+                        "Cloudflare dashboard and set `AR_PUBLIC_DOMAIN=vizualizeronline.com` "
+                        "in `.env`, every QR regenerates against the custom domain."
+                    )
+            else:
+                st.info(
+                    "Gallery has not been deployed yet. Register at least one "
+                    "postcard on the left and turn on Cloudflare deploy to get a "
+                    "live URL."
+                )
+            st.caption(f"Folder: `{eightwall_publish.GALLERY_DIR}`")
+            if manifest:
+                st.caption(f"Registered postcards: {len(manifest)}")
+
+        with preview_columns[1]:
+            # One QR for the whole gallery — regenerate when the URL is live
+            # but the PNG is missing / out of date.
+            if public_url and not qr_path.exists():
+                try:
+                    eightwall_publish.generate_qr_png(public_url, qr_path)
+                except Exception as exc:
+                    st.warning(f"Could not generate QR: {exc}")
+            if qr_path.exists():
+                st.image(
+                    load_preview_image(qr_path),
+                    caption="Scan from any phone",
+                    width="stretch",
+                )
+                st.download_button(
+                    "Download QR PNG",
+                    data=qr_path.read_bytes(),
+                    file_name="vizualizer-ar-qr.png",
+                    mime="image/png",
+                    key="ar_dl_gallery_qr",
+                )
+                if public_url and st.button(
+                    "Regenerate QR",
+                    key="ar_regen_gallery_qr",
+                    help="Rebuild the QR against the current public URL "
+                    "(e.g. after attaching a custom domain).",
+                ):
+                    try:
+                        eightwall_publish.generate_qr_png(public_url, qr_path)
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Could not regenerate QR: {exc}")
+            else:
+                st.caption("QR code appears here after deploy.")
+
+    st.divider()
+    st.markdown("##### Registered postcards")
+    if not manifest:
+        st.caption(
+            "Nothing registered yet. Pick a postcard + overlay video on the left, "
+            "then press **Register postcard in gallery**."
+        )
+        return
+
+    for entry in manifest:
+        slug = entry.get("slug", "")
+        title = entry.get("title", slug)
+        aspect = (entry.get("aspect_w", 1), entry.get("aspect_h", 1))
+        has_alpha = entry.get("overlay_has_alpha", False)
+        with st.container(border=True):
+            row = st.columns([3, 1], gap="medium")
+            with row[0]:
+                st.markdown(f"**{title}**")
+                st.caption(
+                    f"Slug: `{slug}` · aspect {aspect[0]:.2f} × {aspect[1]:.2f}"
+                    f" · overlay alpha: {'yes' if has_alpha else 'no'}"
+                )
+                exp_dir = eightwall_publish.gallery_experiences_dir() / slug
+                st.caption(f"Files: `{exp_dir}`")
+            with row[1]:
+                if st.button(
+                    "Remove",
+                    key=f"ar_gallery_remove_{slug}",
+                    help="Unregister this postcard from the gallery. "
+                    "Re-deploy to propagate.",
+                ):
+                    try:
+                        eightwall_publish.remove_experience_from_gallery(slug)
+                        st.success(f"Removed '{title}' from the gallery.")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Could not remove: {exc}")
+
+            # Finalized print pair (front with slogan + QR, back with slogan)
+            finalized_dir = eightwall_publish.finalized_pair_dir_for(slug)
+            front_tiff = finalized_dir / eightwall_publish.FINALIZED_FRONT_FILENAME
+            back_tiff = finalized_dir / eightwall_publish.FINALIZED_BACK_FILENAME
+            if front_tiff.exists() or back_tiff.exists():
+                st.caption(f"Finalized pair: `{finalized_dir}`")
+                pair_cols = st.columns(2, gap="medium")
+                with pair_cols[0]:
+                    if front_tiff.exists():
+                        try:
+                            st.image(
+                                load_preview_image(front_tiff),
+                                caption="Finalized front (slogan + QR)",
+                                width="stretch",
+                            )
+                        except Exception:
+                            st.caption("Front preview unavailable.")
+                        st.download_button(
+                            "Download front TIFF",
+                            data=front_tiff.read_bytes(),
+                            file_name=f"{slug}_{eightwall_publish.FINALIZED_FRONT_FILENAME}",
+                            mime="image/tiff",
+                            key=f"ar_dl_finalized_front_{slug}",
+                        )
+                    else:
+                        st.caption("Front not produced yet.")
+                with pair_cols[1]:
+                    if back_tiff.exists():
+                        try:
+                            st.image(
+                                load_preview_image(back_tiff),
+                                caption="Finalized back (slogan)",
+                                width="stretch",
+                            )
+                        except Exception:
+                            st.caption("Back preview unavailable.")
+                        st.download_button(
+                            "Download back TIFF",
+                            data=back_tiff.read_bytes(),
+                            file_name=f"{slug}_{eightwall_publish.FINALIZED_BACK_FILENAME}",
+                            mime="image/tiff",
+                            key=f"ar_dl_finalized_back_{slug}",
+                        )
+                    else:
+                        st.caption("Back not produced yet.")
+            else:
+                st.caption(
+                    "No finalized pair yet — enable **Finalization** on the left "
+                    "and re-register this postcard to produce print-ready TIFFs."
+                )
+
+
+AR_SLOGAN_CACHE_DIR = USER_UPLOAD_ROOT / "ar_slogan_cache"
+
+# Width to downsample images to for live slider previews.  Full-resolution
+# compositing (1410x1875 front + 1500x1950 back) takes 2-4 s per slider tick
+# because PIL does LANCZOS resamples on the slogan art at max*4 resolution
+# and alpha-composites at full postcard size.  Streamlit just displays the
+# result at ~500 px width anyway, so doing the math at 720 px is visually
+# identical but ~5x cheaper per rerun.  Exports still use full resolution
+# (see _stage_ar_experience -> save_finalized_pair).
+AR_PREVIEW_MAX_WIDTH = 720
+
+# Identity transform for the overlay plane — matches the postcard marker
+# exactly (width=1 unit, height=h/w).  Users nudge scale / offset /
+# rotation off this baseline in the "Deploy target + publish" plane
+# editor, and the final values are baked into the gallery manifest so
+# the live AR scene reproduces the exact composition the user signed
+# off on in the preview.
+AR_OVERLAY_TRANSFORM_DEFAULTS: dict[str, float] = {
+    "scale_x": 1.0,
+    "scale_y": 1.0,
+    "offset_x": 0.0,
+    "offset_y": 0.0,
+    # offset_z = lift off the marker plane (0 = flush, +0.2 floats the
+    # overlay ~20 % of the postcard's width toward the camera).  Mirrors
+    # eightwall_publish.DEFAULT_OVERLAY_TRANSFORM so the preview, the
+    # manifest, and the deployed A-Frame scene all agree.
+    "offset_z": 0.0,
+    "rotation_z": 0.0,
+}
+
+
+def _ar_overlay_transform_from_state() -> dict[str, float]:
+    """Read the current plane-editor transform out of session state.
+
+    Missing keys fall back to the identity transform so the function is
+    safe to call before the UI has been rendered.  Values are coerced
+    to ``float`` to guard against any weird cast drift from older
+    sessions.
+    """
+    out: dict[str, float] = {}
+    for key, default in AR_OVERLAY_TRANSFORM_DEFAULTS.items():
+        raw = st.session_state.get(f"ar_overlay_{key}", default)
+        try:
+            out[key] = float(raw)
+        except (TypeError, ValueError):
+            out[key] = default
+    return out
+
+
+@lru_cache(maxsize=16)
+def _ar_extract_first_frame_cached(
+    video_path: str, mtime_ns: int, sample_time_sec: float = 0.3
+) -> bytes:
+    """Return the raw PNG bytes of a frame sampled ``sample_time_sec``
+    into ``video_path``.  Cached by ``(path, mtime)`` so the same video
+    doesn't re-run ffmpeg on every slider tick.
+
+    We sample slightly past frame 0 because Grok / veo animations often
+    begin on a blank chroma-only frame — a few hundred milliseconds in
+    we're guaranteed to have the subject in view, which makes the live
+    plane preview meaningful.
+    """
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+        tmp_path = tmp.name
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-y",
+                "-ss",
+                f"{sample_time_sec}",
+                "-i",
+                video_path,
+                "-frames:v",
+                "1",
+                "-vf",
+                "format=rgb24",
+                tmp_path,
+            ],
+            check=True,
+        )
+        return Path(tmp_path).read_bytes()
+    finally:
+        Path(tmp_path).unlink(missing_ok=True)
+
+
+def _ar_extract_first_frame(video_path: Path | str) -> Image.Image | None:
+    """Return the sampled overlay frame as an RGB ``PIL.Image``.
+
+    ``None`` if ffmpeg fails / the file is missing.  The returned image
+    is the *raw* frame with its chroma backdrop still present — the
+    caller should run it through :func:`_ar_chromakey_pil` before
+    compositing over the postcard.
+    """
+    try:
+        path = Path(video_path)
+        if not path.exists():
+            return None
+        stat = path.stat()
+        png_bytes = _ar_extract_first_frame_cached(str(path), stat.st_mtime_ns)
+        return Image.open(BytesIO(png_bytes)).convert("RGB")
+    except Exception:
+        return None
+
+
+@lru_cache(maxsize=32)
+def _ar_detect_chroma_from_video_cached(
+    video_path: str, mtime_ns: int
+) -> str | None:
+    """Cached corner-sniff of the overlay's backdrop colour.
+
+    Calls :func:`eightwall_publish.detect_chroma_backdrop_hex` which
+    samples 5 % patches from all four corners of a frame 0.3 s in and
+    returns the most saturated shared colour.  Cached by
+    ``(path, mtime)`` so the plane editor doesn't re-run ffmpeg on
+    every slider tick.
+    """
+    try:
+        return eightwall_publish.detect_chroma_backdrop_hex(
+            video_path, sample_time_sec=0.3
+        )
+    except Exception:
+        return None
+
+
+# Placeholder chroma hex values emitted by the overlay picker when it
+# doesn't know the real backdrop colour.  These must never be trusted
+# as actual chroma keys because they'd silently key out skin / grass /
+# shadows in real video content.  Resolver falls through to metadata
+# lookup + corner-sniff when it sees these.
+_AR_SENTINEL_CHROMA_HEXES: frozenset[str] = frozenset({
+    "#808080",  # neutral grey (library default when chroma is unknown)
+    "#000000",  # pure black (rare as an actual chroma colour)
+    "#ffffff",  # pure white (ditto)
+    "#cccccc",
+})
+
+
+def _ar_resolve_overlay_chroma_hex(
+    overlay_path: Path | None,
+    *,
+    explicit_hex: str | None = None,
+) -> str | None:
+    """Best-effort resolution of the overlay's chroma colour.
+
+    Priority:
+
+    1. A non-empty, non-placeholder ``explicit_hex`` (user override or
+       picker entry with a known chroma).  Values in
+       ``_AR_SENTINEL_CHROMA_HEXES`` are treated as absent because they
+       come from the overlay library's "unknown backdrop" default and
+       would key real content instead of a chroma backdrop.
+    2. Run-metadata lookup (``_ar_infer_chroma_hex_from_runs``).
+    3. Live corner sniff of the video's first visible frame.
+
+    Returns a normalised ``"#rrggbb"`` or ``None`` for pre-keyed alpha
+    sources.  The caller is responsible for skipping this entirely for
+    ``.webm`` sources (already have an alpha channel).
+    """
+    def _normalize(val: str | None) -> str | None:
+        if not val:
+            return None
+        stripped = val.strip()
+        if not stripped:
+            return None
+        if not stripped.startswith("#"):
+            stripped = "#" + stripped
+        normalized = stripped.lower() if len(stripped) == 7 else None
+        if normalized and normalized in _AR_SENTINEL_CHROMA_HEXES:
+            return None
+        return normalized
+
+    explicit = _normalize(explicit_hex)
+    if explicit:
+        return explicit
+    if overlay_path is None or not overlay_path.exists():
+        return None
+    if overlay_path.suffix.lower() == ".webm":
+        return None
+
+    inferred = _normalize(_ar_infer_chroma_hex_from_runs(overlay_path))
+    if inferred:
+        return inferred
+
+    try:
+        stat = overlay_path.stat()
+        detected = _ar_detect_chroma_from_video_cached(
+            str(overlay_path), stat.st_mtime_ns
+        )
+    except Exception:
+        detected = None
+    return _normalize(detected)
+
+
+def _ar_chromakey_pil_with_fallback(
+    image: Image.Image,
+    chroma_hex: str | None,
+    overlay_path: Path | None = None,
+    similarity: float = 0.35,
+    smoothness: float = 0.08,
+    spill: float = 0.15,
+) -> tuple[Image.Image, str | None]:
+    """Key ``image`` with ``chroma_hex``; if almost nothing got keyed
+    out, retry with a corner-sniffed colour.  Returns
+    ``(keyed_rgba, hex_actually_used)``.
+
+    Ensures the iPhone-mockup preview never leaves the user staring at
+    a wall of chroma backdrop: if the configured hex fails to find the
+    backdrop (e.g. because the overlay library default is bogus or the
+    run metadata is stale), we recompute from pixel data and try again.
+    """
+    import numpy as np
+
+    first_keyed = _ar_chromakey_pil(
+        image, chroma_hex, similarity, smoothness, spill
+    )
+    alphas = np.asarray(first_keyed)[..., 3]
+    # If the first pass keyed less than 8 % of the frame the chroma
+    # hex is almost certainly wrong — a real chroma backdrop fills
+    # 50 – 85 % of the frame.  Try the ground-truth corner sample.
+    if alphas.size > 0 and (alphas < 32).mean() < 0.08 and overlay_path is not None:
+        try:
+            stat = overlay_path.stat()
+            sniffed = _ar_detect_chroma_from_video_cached(
+                str(overlay_path), stat.st_mtime_ns
+            )
+        except Exception:
+            sniffed = None
+        if sniffed and sniffed.lower() != (chroma_hex or "").lower():
+            retried = _ar_chromakey_pil(
+                image, sniffed, similarity, smoothness, spill
+            )
+            retried_alphas = np.asarray(retried)[..., 3]
+            if (retried_alphas < 32).mean() > (alphas < 32).mean():
+                return retried, sniffed
+    return first_keyed, chroma_hex
+
+
+def _ar_chromakey_pil(
+    image: Image.Image,
+    chroma_hex: str | None,
+    similarity: float = 0.35,
+    smoothness: float = 0.08,
+    spill: float = 0.15,
+) -> Image.Image:
+    """Python port of the ``chromakey-video`` WebGL shader.
+
+    Converts ``image`` to RGBA, computes each pixel's BT.709 (Cb, Cr)
+    distance from the key colour, and writes a smoothstep-shaped alpha
+    channel.  Also applies a mild spill-suppression that pulls
+    near-keyed pixels toward grey so edges don't ring purple / green.
+
+    The math is intentionally identical to the fragment shader so the
+    live preview in Streamlit looks like what the user will see on
+    ``vizualizeronline.com``.  When ``chroma_hex`` is falsy the input
+    is returned untouched (opaque) — this covers the legacy pre-keyed
+    WebM path where the overlay already carries its own alpha.
+    """
+    import numpy as np
+
+    if not chroma_hex:
+        return image.convert("RGBA")
+
+    hex_val = chroma_hex.strip().lstrip("#")
+    if len(hex_val) != 6:
+        return image.convert("RGBA")
+    try:
+        key_rgb = np.array(
+            [int(hex_val[i : i + 2], 16) / 255.0 for i in (0, 2, 4)],
+            dtype=np.float32,
+        )
+    except ValueError:
+        return image.convert("RGBA")
+
+    rgb = np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
+
+    def _to_chroma(arr: np.ndarray) -> np.ndarray:
+        y = 0.2627 * arr[..., 0] + 0.6780 * arr[..., 1] + 0.0593 * arr[..., 2]
+        cb = (arr[..., 2] - y) / 1.8814
+        cr = (arr[..., 0] - y) / 1.4746
+        return np.stack([cb, cr], axis=-1)
+
+    px_chroma = _to_chroma(rgb)
+    key_chroma = _to_chroma(key_rgb.reshape(1, 1, 3))[0, 0]
+    dist = np.linalg.norm(px_chroma - key_chroma, axis=-1)
+    alpha = np.clip(
+        (dist - similarity) / max(smoothness, 1e-5), 0.0, 1.0
+    )
+
+    if spill > 0.0:
+        edge = np.clip(1.0 - dist / (similarity + smoothness), 0.0, 1.0)
+        desat = (
+            0.2627 * rgb[..., 0] + 0.6780 * rgb[..., 1] + 0.0593 * rgb[..., 2]
+        )
+        mix = (edge * spill)[..., None]
+        rgb = rgb * (1.0 - mix) + desat[..., None] * mix
+
+    out_rgb = np.clip(rgb * 255.0, 0, 255).astype(np.uint8)
+    out_alpha = np.clip(alpha * 255.0, 0, 255).astype(np.uint8)
+    rgba = np.concatenate([out_rgb, out_alpha[..., None]], axis=-1)
+    return Image.fromarray(rgba, mode="RGBA")
+
+
+def _ar_auto_fit_transform(
+    postcard: Image.Image,
+    keyed_overlay: Image.Image,
+    *,
+    padding: float = 0.0,
+) -> dict[str, float]:
+    """Return the transform that snaps ``keyed_overlay`` to cover the
+    postcard with its visible (non-transparent) content matching the
+    postcard edges.
+
+    Walks the keyed overlay's alpha channel to find the tight bounding
+    box of the actual subject, then computes the scale factor needed on
+    each axis so that bounding box fits the marker.  This is what the
+    "Auto-fit" button in the plane editor calls — the result is written
+    back into session state and the preview updates on the next rerun.
+    """
+    import numpy as np
+
+    if keyed_overlay.mode != "RGBA":
+        keyed_overlay = keyed_overlay.convert("RGBA")
+
+    alpha = np.asarray(keyed_overlay)[..., 3]
+    mask = alpha > 32  # matches the alphaTest used in-shader
+    if not mask.any():
+        return dict(AR_OVERLAY_TRANSFORM_DEFAULTS)
+
+    rows = np.any(mask, axis=1)
+    cols = np.any(mask, axis=0)
+    y0, y1 = int(np.argmax(rows)), int(len(rows) - 1 - np.argmax(rows[::-1]))
+    x0, x1 = int(np.argmax(cols)), int(len(cols) - 1 - np.argmax(cols[::-1]))
+
+    frame_w, frame_h = keyed_overlay.size
+    content_w = max(1, x1 - x0 + 1)
+    content_h = max(1, y1 - y0 + 1)
+    # Scale factor = (frame size) / (content size).  Baking the scale
+    # into the plane's width makes the content fill the marker at
+    # plane-size 1.0.  Apply ``padding`` as an extra multiplier for
+    # "slightly overflow the edges" sensibility (e.g. 1.02).
+    scale_x = (frame_w / content_w) * (1.0 + padding)
+    scale_y = (frame_h / content_h) * (1.0 + padding)
+
+    # Offset: centre of content (in frame space) → offset in marker
+    # units.  Because our plane is 1.0 wide = postcard width and
+    # aspect_h tall = postcard height, the offset mapping is a simple
+    # fraction-of-frame.
+    cx = (x0 + x1) / 2.0 / frame_w   # 0..1
+    cy = (y0 + y1) / 2.0 / frame_h   # 0..1
+    offset_x = 0.5 - cx              # postcard centre relative to content
+    offset_y = cy - 0.5              # invert for WebGL Y-up
+
+    return {
+        "scale_x": round(float(scale_x), 3),
+        "scale_y": round(float(scale_y), 3),
+        "offset_x": round(float(offset_x * scale_x), 3),
+        "offset_y": round(float(offset_y * scale_y), 3),
+        # Auto-fit targets the marker plane exactly; any existing
+        # lift is preserved on the caller side by merging this dict
+        # into the session state instead of overwriting offset_z.
+        "offset_z": 0.0,
+        "rotation_z": 0.0,
+    }
+
+
+def _ar_compose_plane_preview(
+    postcard: Image.Image,
+    overlay_rgba: Image.Image,
+    transform: dict[str, float],
+) -> Image.Image:
+    """Composite the overlay frame onto the postcard using the current
+    plane-editor ``transform``.
+
+    Mirrors the live gallery behaviour: the overlay plane is sized to
+    match the postcard aspect (``(1.0, h/w)`` units), then scaled,
+    offset, and rotated in **marker-local units** where the postcard
+    spans ``-0.5..+0.5`` along X.  Converting those units to pixels is
+    just ``px = postcard_width * unit`` so offsets translate naturally.
+
+    Returns a flattened RGB image ready for ``st.image``.
+    """
+    base = postcard.convert("RGBA")
+    W, H = base.size
+
+    scale_x = max(0.05, float(transform.get("scale_x", 1.0)))
+    scale_y = max(0.05, float(transform.get("scale_y", 1.0)))
+    offset_x = float(transform.get("offset_x", 0.0))
+    offset_y = float(transform.get("offset_y", 0.0))
+    rotation_z = float(transform.get("rotation_z", 0.0))
+
+    # Target size: plane is 1 unit wide = postcard width, then user
+    # scaling on top.  Height follows the postcard aspect so the neutral
+    # (1.0, 1.0) transform perfectly covers the marker.
+    target_w = max(1, int(round(W * scale_x)))
+    target_h = max(1, int(round(H * scale_y)))
+    scaled = overlay_rgba.resize(
+        (target_w, target_h), Image.Resampling.LANCZOS
+    )
+
+    if abs(rotation_z) > 1e-3:
+        scaled = scaled.rotate(
+            rotation_z, resample=Image.Resampling.BICUBIC, expand=True
+        )
+
+    # Offset is measured in marker units (0 = centred, +0.5 = right
+    # edge, +1.0 = one postcard-width off to the right).  Pixel space
+    # centres the overlay on the postcard centre, then applies offset.
+    ox_px = int(round(W * 0.5 + W * offset_x - scaled.width * 0.5))
+    # Y axis: WebGL is up-positive, PIL is down-positive → invert.
+    oy_px = int(round(H * 0.5 - H * offset_y - scaled.height * 0.5))
+
+    composite = base.copy()
+    composite.alpha_composite(scaled, dest=(ox_px, oy_px))
+    return composite.convert("RGB")
+
+
+# Interactive 3D plane editor (Three.js + TransformControls gizmos)
+# served as a bi-directional Streamlit component so drag-on-canvas
+# edits flow back into session state.  The HTML itself lives next to
+# the app so Streamlit's static-file server can reach it — we declare
+# the component once at module import and reuse it for every render.
+_AR_PLANE_EDITOR_DIR = Path(__file__).parent / "assets" / "ar_plane_editor"
+try:
+    _ar_plane_editor_component = st.components.v1.declare_component(
+        "viz_ar_plane_editor",
+        path=str(_AR_PLANE_EDITOR_DIR),
+    )
+except Exception:
+    # declare_component can fail during hot-reload if called twice
+    # with the same name — fall back to ``None`` so the UI degrades
+    # gracefully to the slider-only editor.
+    _ar_plane_editor_component = None
+
+
+def ar_plane_editor(
+    *,
+    postcard_data_url: str,
+    overlay_data_url: str,
+    aspect_h: float,
+    transform: dict[str, float],
+    video_data_url: str | None = None,
+    chroma_hex: str | None = None,
+    chroma_similarity: float = 0.35,
+    chroma_smoothness: float = 0.08,
+    chroma_spill: float = 0.15,
+    height: int = 620,
+    key: str = "ar_plane_editor",
+) -> dict[str, Any] | None:
+    """Render the interactive 3D plane editor and return the latest
+    transform the user committed via the gizmo / toolbar.
+
+    Returns ``None`` when the component hasn't emitted a value yet
+    this session (first render, or the user hasn't interacted).  The
+    caller owns the session-state wiring: use the returned ``_rev``
+    field to decide when to accept a new value.
+    """
+    if _ar_plane_editor_component is None:
+        return None
+    return _ar_plane_editor_component(
+        postcard=postcard_data_url,
+        overlay=overlay_data_url,
+        video=video_data_url,
+        chromaHex=chroma_hex,
+        chromaSimilarity=float(chroma_similarity),
+        chromaSmoothness=float(chroma_smoothness),
+        chromaSpill=float(chroma_spill),
+        aspectH=float(aspect_h),
+        transform={
+            "scale_x": float(transform.get("scale_x", 1.0)),
+            "scale_y": float(transform.get("scale_y", 1.0)),
+            "offset_x": float(transform.get("offset_x", 0.0)),
+            "offset_y": float(transform.get("offset_y", 0.0)),
+            "offset_z": float(transform.get("offset_z", 0.0)),
+            "rotation_z": float(transform.get("rotation_z", 0.0)),
+        },
+        height=int(height),
+        key=key,
+        default=None,
+    )
+
+
+@lru_cache(maxsize=8)
+def _ar_video_to_data_url_cached(
+    video_path: str, mtime_ns: int
+) -> str:
+    """Return a base64 ``data:video/mp4;...`` URL for the overlay MP4.
+
+    Cached by ``(path, mtime)`` because each rerun would otherwise
+    re-read and re-encode a multi-MB file.  The result is embedded in
+    the editor iframe's config so the Preview mode can play the real
+    animation (chroma-keyed via Three.js ShaderMaterial) without an
+    extra network roundtrip.
+    """
+    data = Path(video_path).read_bytes()
+    b64 = base64.b64encode(data).decode("ascii")
+    # MP4 covers everything our pipeline produces today (VP9 WebMs are
+    # keyed separately and never hit this path).  ``video/mp4`` works
+    # across Safari / Chrome / Firefox for H.264.
+    return f"data:video/mp4;base64,{b64}"
+
+
+def _ar_video_to_data_url(video_path: Path | str | None) -> str | None:
+    """Safe wrapper around :func:`_ar_video_to_data_url_cached` that
+    handles ``None`` and missing files gracefully.
+    """
+    if video_path is None:
+        return None
+    p = Path(video_path)
+    if not p.exists():
+        return None
+    # Limit encoding to MP4 — WebMs with baked alpha don't need a
+    # chroma shader and the preview player would just load them raw.
+    suffix = p.suffix.lower()
+    if suffix not in {".mp4", ".mov", ".m4v", ".webm"}:
+        return None
+    try:
+        return _ar_video_to_data_url_cached(str(p), p.stat().st_mtime_ns)
+    except Exception:
+        return None
+
+
+def _ar_image_to_data_url(
+    img: Image.Image, *, max_width: int = 768, fmt: str = "PNG"
+) -> str:
+    """Encode ``img`` as a base64 data-URL, downsampling if necessary.
+
+    The 3D scene loads the postcard + keyed-overlay as WebGL textures,
+    so there's no visual benefit to shipping the full 1410 × 1875
+    master into the iframe — ~768 px on the long edge is sharp at any
+    sensible orbit distance and keeps the data-URL small enough that
+    the iframe renders quickly.
+    """
+    working = img
+    if working.width > max_width:
+        scale = max_width / float(working.width)
+        new_size = (
+            max_width,
+            max(1, int(round(working.height * scale))),
+        )
+        working = working.resize(new_size, Image.Resampling.LANCZOS)
+    buf = BytesIO()
+    save_kwargs: dict[str, Any] = {"format": fmt}
+    if fmt.upper() == "PNG":
+        save_kwargs["optimize"] = False
+    working.save(buf, **save_kwargs)
+    mime = "image/png" if fmt.upper() == "PNG" else "image/jpeg"
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def _ar_threejs_scene_html(
+    postcard_data_url: str,
+    overlay_data_url: str,
+    marker_aspect_h: float,
+    transform: dict[str, float],
+    *,
+    mode: str = "editor",
+    width_px: int = 560,
+    height_px: int = 440,
+) -> str:
+    """Return a standalone HTML document that renders the plane-editor
+    3D scene via Three.js.
+
+    ``mode`` controls the camera + chrome:
+
+    * ``"editor"`` — orbit-controllable perspective view with a grid
+      floor, axis helper, and red marker outline.  Used as the main
+      drag-what-you-see surface.
+    * ``"phone"`` — fixed phone-camera-angle view wrapped in an iPhone
+      frame + simulated camera-feed background.  Non-interactive so
+      the user sees exactly what the published AR scene will render at
+      the default detection angle.
+
+    The scene re-reads ``transform`` from the embedded config every
+    time Streamlit re-renders the component, so slider ticks refresh
+    the plane position instantly without the user losing orbit state
+    (we stash the orbit camera in ``sessionStorage`` by mode key).
+    """
+    config = {
+        "postcard": postcard_data_url,
+        "overlay": overlay_data_url,
+        "aspectH": float(marker_aspect_h),
+        "transform": {
+            "scale_x": float(transform.get("scale_x", 1.0)),
+            "scale_y": float(transform.get("scale_y", 1.0)),
+            "offset_x": float(transform.get("offset_x", 0.0)),
+            "offset_y": float(transform.get("offset_y", 0.0)),
+            "offset_z": float(transform.get("offset_z", 0.0)),
+            "rotation_z": float(transform.get("rotation_z", 0.0)),
+        },
+        "mode": mode,
+    }
+    config_json = json.dumps(config)
+
+    if mode == "phone":
+        # Simulated phone view: an iPhone 14 Pro chassis around a
+        # wood-floor camera-feed background with the 3D scene rendered
+        # on top.  The 3D camera is positioned and tilted to mimic the
+        # angle a real phone holds while detecting a tabletop marker.
+        body_style = (
+            "margin:0;overflow:hidden;"
+            "background:linear-gradient(180deg,#f6f6f8 0%,#e8eaee 100%);"
+            "display:flex;align-items:center;justify-content:center;"
+            "font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display',"
+            "'Segoe UI',sans-serif;"
+        )
+        chrome_html = """
+        <div id="phoneWrap">
+          <div id="phoneShell">
+            <div id="phoneBezel">
+              <div id="phoneScreen">
+                <div id="phoneStatusBar">
+                  <span>9:41</span>
+                  <div id="phoneNotch"></div>
+                  <span>100%</span>
+                </div>
+                <canvas id="scene"></canvas>
+                <div id="phoneUrlBar">
+                  <span class="lock">&#128274;</span>
+                  <span>vizualizeronline.com</span>
+                </div>
+              </div>
+            </div>
+            <div id="phoneHomeBar"></div>
+          </div>
+        </div>
+        """
+        chrome_css = """
+        #phoneWrap{
+          width:100%;height:100%;
+          display:flex;align-items:center;justify-content:center;
+        }
+        #phoneShell{
+          position:relative;
+          height:92%;aspect-ratio:9/19.5;
+          background:linear-gradient(145deg,#1f1f22,#0a0a0b);
+          border-radius:8% / 3.7%;
+          padding:2.5% 2%;
+          box-shadow:0 24px 56px rgba(0,0,0,0.45),
+                     0 0 0 1.5px #2b2b2f inset;
+        }
+        #phoneBezel{
+          width:100%;height:100%;
+          border-radius:36px;
+          background:#000;
+          padding:2px;
+          overflow:hidden;
+          position:relative;
+        }
+        #phoneScreen{
+          width:100%;height:100%;
+          border-radius:34px;
+          overflow:hidden;
+          position:relative;
+          background:#111;
+        }
+        #phoneStatusBar{
+          position:absolute;top:0;left:0;right:0;
+          height:38px;
+          display:flex;align-items:center;justify-content:space-between;
+          padding:0 24px;
+          color:#fff;font-size:11px;font-weight:600;
+          z-index:3;pointer-events:none;
+          text-shadow:0 1px 2px rgba(0,0,0,0.4);
+        }
+        #phoneNotch{
+          position:absolute;top:8px;left:50%;
+          transform:translateX(-50%);
+          width:88px;height:22px;
+          background:#000;border-radius:11px;
+        }
+        #phoneUrlBar{
+          position:absolute;bottom:6px;left:50%;
+          transform:translateX(-50%);
+          width:calc(100% - 28px);height:26px;
+          background:rgba(255,255,255,0.88);
+          border-radius:13px;
+          display:flex;align-items:center;justify-content:center;gap:4px;
+          color:#111;font-size:10px;
+          z-index:3;
+          box-shadow:0 1px 2px rgba(0,0,0,0.25);
+        }
+        #phoneUrlBar .lock{font-size:9px;opacity:0.7;}
+        #phoneHomeBar{
+          position:absolute;bottom:4px;left:50%;
+          transform:translateX(-50%);
+          width:116px;height:4px;
+          background:rgba(255,255,255,0.6);
+          border-radius:2px;z-index:4;
+        }
+        canvas#scene{
+          position:absolute;inset:0;
+          width:100%!important;height:100%!important;
+          display:block;
+        }
+        """
+    else:
+        body_style = (
+            "margin:0;overflow:hidden;background:#f4f5f9;"
+            "font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display',"
+            "'Segoe UI',sans-serif;"
+        )
+        chrome_html = """
+        <canvas id="scene"></canvas>
+        <div id="hint">Drag to orbit · scroll to zoom · shift+drag to pan</div>
+        """
+        chrome_css = """
+        canvas#scene{
+          position:fixed;inset:0;width:100vw;height:100vh;display:block;
+        }
+        #hint{
+          position:fixed;top:10px;left:14px;
+          padding:6px 10px;
+          background:rgba(255,255,255,0.8);
+          border-radius:6px;
+          font-size:11px;color:#4a4a55;
+          pointer-events:none;
+          box-shadow:0 1px 3px rgba(0,0,0,0.08);
+        }
+        """
+
+    return f"""
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html,body {{ width:100%; height:100%; }}
+  body {{ {body_style} }}
+  {chrome_css}
+</style>
+</head>
+<body>
+{chrome_html}
+<script type="importmap">
+{{
+  "imports": {{
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }}
+}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import {{ OrbitControls }} from 'three/addons/controls/OrbitControls.js';
+
+const CFG = {config_json};
+const canvas = document.getElementById('scene');
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(CFG.mode === 'phone' ? 0x0a0a0a : 0xf4f5f9);
+
+// Lighting — flat-ish so textures read crisply.
+scene.add(new THREE.AmbientLight(0xffffff, CFG.mode === 'phone' ? 0.7 : 1.0));
+const dir = new THREE.DirectionalLight(0xffffff, 0.4);
+dir.position.set(2, 3, 2);
+scene.add(dir);
+
+if (CFG.mode === 'editor') {{
+  const grid = new THREE.GridHelper(8, 16, 0xcccccc, 0xe7e7ec);
+  grid.position.y = -0.005;
+  scene.add(grid);
+
+  const axes = new THREE.AxesHelper(0.6);
+  axes.position.y = 0.06;
+  scene.add(axes);
+}} else {{
+  // Phone mode: paint a tabletop-like gradient "camera feed" behind
+  // the marker so the AR scene reads as "on a real surface".  Done
+  // with a CanvasTexture so we don't need another network roundtrip.
+  const floorCanvas = document.createElement('canvas');
+  floorCanvas.width = 512; floorCanvas.height = 512;
+  const fctx = floorCanvas.getContext('2d');
+  const grad = fctx.createRadialGradient(256,256,80,256,256,380);
+  grad.addColorStop(0,'#c8aa7d');
+  grad.addColorStop(0.6,'#a9895d');
+  grad.addColorStop(1,'#7c623f');
+  fctx.fillStyle = grad; fctx.fillRect(0,0,512,512);
+  // Wood-grain streaks for texture
+  fctx.globalAlpha = 0.12;
+  fctx.strokeStyle = '#3f2a18';
+  for(let i=0;i<40;i++){{
+    fctx.beginPath();
+    const y = i*13 + Math.random()*5;
+    fctx.moveTo(0,y);
+    fctx.bezierCurveTo(128,y-3+Math.random()*6, 384,y+2-Math.random()*6, 512,y+Math.random()*4);
+    fctx.lineWidth = 0.5 + Math.random()*1.2;
+    fctx.stroke();
+  }}
+  fctx.globalAlpha = 1;
+  const floorTex = new THREE.CanvasTexture(floorCanvas);
+  floorTex.wrapS = floorTex.wrapT = THREE.RepeatWrapping;
+  floorTex.repeat.set(2.2, 2.2);
+  const floor = new THREE.Mesh(
+    new THREE.PlaneGeometry(8, 8),
+    new THREE.MeshBasicMaterial({{ map: floorTex }})
+  );
+  floor.rotation.x = -Math.PI/2;
+  floor.position.y = -0.01;
+  scene.add(floor);
+}}
+
+// ── Marker plane (postcard as texture) ───────────────────────────
+const loader = new THREE.TextureLoader();
+const markerTex = loader.load(CFG.postcard);
+markerTex.colorSpace = THREE.SRGBColorSpace;
+const markerGeom = new THREE.PlaneGeometry(1, CFG.aspectH);
+const markerMat = new THREE.MeshBasicMaterial({{
+  map: markerTex, side: THREE.DoubleSide, transparent: true
+}});
+const marker = new THREE.Mesh(markerGeom, markerMat);
+marker.rotation.x = -Math.PI/2;
+scene.add(marker);
+
+// Red marker outline matches MyWebAR's visual language.
+const outlinePts = [
+  new THREE.Vector3(-0.5, 0.0005, -CFG.aspectH/2),
+  new THREE.Vector3( 0.5, 0.0005, -CFG.aspectH/2),
+  new THREE.Vector3( 0.5, 0.0005,  CFG.aspectH/2),
+  new THREE.Vector3(-0.5, 0.0005,  CFG.aspectH/2),
+  new THREE.Vector3(-0.5, 0.0005, -CFG.aspectH/2),
+];
+const outlineGeom = new THREE.BufferGeometry().setFromPoints(outlinePts);
+const outline = new THREE.Line(
+  outlineGeom,
+  new THREE.LineBasicMaterial({{ color: 0xff4444 }})
+);
+scene.add(outline);
+
+// ── Overlay plane (keyed animation frame) ────────────────────────
+const overlayTex = loader.load(CFG.overlay);
+overlayTex.colorSpace = THREE.SRGBColorSpace;
+const T = CFG.transform;
+const overlayW = 1.0 * T.scale_x;
+const overlayH = CFG.aspectH * T.scale_y;
+const overlayGeom = new THREE.PlaneGeometry(overlayW, overlayH);
+const overlayMat = new THREE.MeshBasicMaterial({{
+  map: overlayTex, transparent: true, alphaTest: 0.02, side: THREE.DoubleSide
+}});
+const overlay = new THREE.Mesh(overlayGeom, overlayMat);
+// Sit slightly above the marker (prevents z-fighting) and orient it
+// to lie flat with the marker.
+// offset_z lifts the plane off the marker (world Y in the editor's
+// coordinate frame); +0.015 baseline prevents z-fighting with the
+// postcard texture.  Rotation is applied around world Y so the plane
+// spins in the marker plane (matches A-Frame's rotation.z convention
+// once the image target is instantiated live).
+overlay.position.set(
+  T.offset_x,
+  0.015 + (T.offset_z || 0),
+  -T.offset_y * CFG.aspectH
+);
+overlay.rotation.x = -Math.PI/2;
+overlay.rotation.z = T.rotation_z * Math.PI / 180;
+scene.add(overlay);
+
+// ── Camera + renderer ────────────────────────────────────────────
+const w = canvas.clientWidth || window.innerWidth;
+const h = canvas.clientHeight || window.innerHeight;
+const camera = new THREE.PerspectiveCamera(
+  CFG.mode === 'phone' ? 42 : 36, w/h, 0.1, 100);
+if (CFG.mode === 'phone') {{
+  // Phone-held-at-45° angle over the marker.
+  camera.position.set(0, 1.15, 1.5);
+  camera.lookAt(0, 0, 0);
+}} else {{
+  camera.position.set(1.25, 1.4, 1.6);
+  camera.lookAt(0, 0, 0);
+}}
+
+const renderer = new THREE.WebGLRenderer({{
+  canvas: canvas, antialias: true, alpha: true
+}});
+renderer.setSize(w, h, false);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+let controls = null;
+if (CFG.mode === 'editor') {{
+  controls = new OrbitControls(camera, canvas);
+  controls.target.set(0, 0, 0);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.08;
+  controls.minDistance = 0.8;
+  controls.maxDistance = 6;
+  controls.maxPolarAngle = Math.PI/2 - 0.05;
+  // Restore orbit position from the previous render so slider ticks
+  // don't reset the camera.
+  try {{
+    const saved = JSON.parse(sessionStorage.getItem('viz-ar-cam') || 'null');
+    if (saved) {{
+      camera.position.fromArray(saved.pos);
+      controls.target.fromArray(saved.tgt);
+    }}
+  }} catch (e) {{}}
+  controls.addEventListener('change', () => {{
+    try {{
+      sessionStorage.setItem('viz-ar-cam', JSON.stringify({{
+        pos: camera.position.toArray(),
+        tgt: controls.target.toArray(),
+      }}));
+    }} catch (e) {{}}
+  }});
+}}
+
+function resize() {{
+  const W = canvas.clientWidth || window.innerWidth;
+  const H = canvas.clientHeight || window.innerHeight;
+  camera.aspect = W / H; camera.updateProjectionMatrix();
+  renderer.setSize(W, H, false);
+}}
+window.addEventListener('resize', resize);
+resize();
+
+function tick() {{
+  if (controls) controls.update();
+  renderer.render(scene, camera);
+  requestAnimationFrame(tick);
+}}
+tick();
+</script>
+</body>
+</html>
+"""
+
+
+def _ar_iphone_mockup_html(
+    composite: Image.Image,
+    *,
+    caption: str | None = None,
+    frame_px: int = 360,
+) -> str:
+    """Return HTML that renders ``composite`` inside a stylised iPhone
+    frame.  Used as the plane-editor preview so the user sees a proper
+    phone-shaped WYSIWYG view of the AR scene.
+
+    The frame itself is pure CSS — a rounded dark chassis, a Dynamic
+    Island-style pill cut-out, and a Home-indicator bar — so it's
+    razor-sharp at any DPI and renders instantly.  The composite image
+    is embedded as a base64 data-URI so session state doesn't have to
+    juggle temp files.
+    """
+    buf = BytesIO()
+    composite.save(buf, format="PNG", optimize=False)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    data_url = f"data:image/png;base64,{b64}"
+
+    cap_html = ""
+    if caption:
+        cap_html = (
+            "<div style=\"margin-top:14px;color:rgba(255,255,255,0.55);"
+            "font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display',"
+            "'Segoe UI',sans-serif;font-size:12px;text-align:center;"
+            "letter-spacing:0.02em;\">"
+            f"{escape(caption)}</div>"
+        )
+
+    return f"""
+    <div style="display:flex;flex-direction:column;align-items:center;
+                padding:8px 0 20px;">
+      <div style="
+        position:relative;
+        width:{frame_px}px;
+        aspect-ratio: 9/19.5;
+        background:linear-gradient(145deg,#1e1e20 0%,#0b0b0c 100%);
+        border-radius:48px;
+        padding:16px 12px;
+        box-shadow:
+          0 28px 60px rgba(0,0,0,0.55),
+          0 2px 0 rgba(255,255,255,0.04) inset,
+          0 0 0 1.5px #2a2a2e inset;
+        transform:perspective(1400px) rotateX(1.5deg);
+      ">
+        <div style="
+          position:absolute;inset:5px;
+          border-radius:44px;
+          background:linear-gradient(145deg,#3a3a3e,#111);
+          z-index:0;
+        "></div>
+        <div style="
+          position:relative;
+          width:100%;
+          height:100%;
+          border-radius:36px;
+          overflow:hidden;
+          background:#000;
+          z-index:1;
+          box-shadow:0 0 0 2px #000 inset;
+        ">
+          <div style="
+            position:absolute;top:10px;left:50%;
+            transform:translateX(-50%);
+            width:110px;height:28px;
+            background:#000;
+            border-radius:14px;
+            z-index:3;
+            box-shadow:0 0 0 1px #1a1a1a;
+          "></div>
+          <div style="
+            position:absolute;bottom:6px;left:50%;
+            transform:translateX(-50%);
+            width:120px;height:4px;
+            background:rgba(255,255,255,0.85);
+            border-radius:3px;
+            z-index:3;
+          "></div>
+          <div style="
+            position:absolute;inset:0;
+            background:#0a0a0a;
+            display:flex;align-items:center;justify-content:center;
+            z-index:1;
+          ">
+            <img src="{data_url}"
+                 alt="AR scene preview"
+                 style="max-width:100%;max-height:100%;
+                        object-fit:contain;
+                        display:block;" />
+          </div>
+        </div>
+      </div>
+      {cap_html}
+    </div>
+    """
+
+
+def _ar_scale_image_for_preview(
+    image: Image.Image, target_width: int = AR_PREVIEW_MAX_WIDTH
+) -> tuple[Image.Image, float]:
+    """Return ``(scaled_image, scale_factor)`` where scale_factor is
+    ``scaled / original`` so callers can scale dependent geometry (edit
+    boxes, movement bounds) to match.  If the image is already at or
+    below ``target_width`` it's returned unchanged with scale 1.0."""
+    if image.width <= target_width:
+        return image, 1.0
+    scale = target_width / float(image.width)
+    new_size = (
+        max(1, int(round(image.width * scale))),
+        max(1, int(round(image.height * scale))),
+    )
+    return image.resize(new_size, Image.Resampling.LANCZOS), scale
+
+
+def _ar_scale_edit_plan(plan: Any, scale: float) -> Any:
+    """Return a copy of ``FrontSloganEditPlan`` with all box coords
+    multiplied by ``scale``.  No-op when ``scale`` is ~1.0."""
+    if plan is None or abs(scale - 1.0) < 1e-6:
+        return plan
+
+    def _scale_box(
+        box: tuple[int, int, int, int],
+    ) -> tuple[int, int, int, int]:
+        return (
+            int(round(box[0] * scale)),
+            int(round(box[1] * scale)),
+            int(round(box[2] * scale)),
+            int(round(box[3] * scale)),
+        )
+
+    return FrontSloganEditPlan(
+        edit_box=_scale_box(plan.edit_box),
+        text_box=_scale_box(plan.text_box),
+        region_description=plan.region_description,
+        theme=plan.theme,
+        estimated_rotation=plan.estimated_rotation,
+    )
+
+
+def _ar_slogan_signature(
+    marker_path: str | Path,
+    slogan_text: str,
+    palette: tuple[str, str, str],
+) -> str:
+    """Stable hash keyed on (marker identity, exact slogan wording, palette).
+
+    The marker mtime is folded in so swapping out the marker image (even at
+    the same path) busts the cache.  Palette is normalized for consistency.
+    """
+    marker = Path(marker_path)
+    try:
+        marker_mtime = marker.stat().st_mtime_ns
+    except Exception:
+        marker_mtime = 0
+    normalized_palette = sorted(str(c).strip().upper() for c in palette)
+    payload = json.dumps(
+        {
+            "marker": str(marker.resolve()) if marker.exists() else str(marker),
+            "mtime": marker_mtime,
+            "slogan": " ".join((slogan_text or "").strip().split()),
+            "palette": normalized_palette,
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:20]
+
+
+def _ar_slogan_cache_file(signature: str) -> Path:
+    AR_SLOGAN_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    return AR_SLOGAN_CACHE_DIR / f"{signature}.png"
+
+
+def _ar_load_cached_ai_slogan(
+    marker_path: str | Path,
+    slogan_text: str,
+    palette: tuple[str, str, str],
+) -> Image.Image | None:
+    """Load a previously AI-generated slogan graphic from disk, or ``None``.
+
+    Returns an RGBA image with a transparent background — the stylized
+    lettering artwork only, ready to feed into ``compose_slogan_on_front``.
+    """
+    slogan_clean = (slogan_text or "").strip()
+    if not slogan_clean:
+        return None
+    signature = _ar_slogan_signature(marker_path, slogan_clean, palette)
+    cache_path = _ar_slogan_cache_file(signature)
+    if not cache_path.exists():
+        return None
+    try:
+        with Image.open(cache_path) as image:
+            return image.convert("RGBA").copy()
+    except Exception:
+        return None
+
+
+def _ar_generate_ai_slogan(
+    api_key: str,
+    marker_path: str | Path,
+    slogan_text: str,
+    palette: tuple[str, str, str],
+    subject_hint: str,
+) -> Path:
+    """Generate a premium AI slogan graphic via OpenAI, cache it to disk,
+    and return the cache file path.
+
+    The generated artwork is a transparent PNG of just the stylized
+    lettering — scene-free, theme-aware, and designed to match the
+    postcard's palette so it truly fits the design.
+    """
+    if not api_key:
+        raise RuntimeError(
+            "OPENAI_API_KEY is missing.  Add it to your environment before "
+            "generating AI slogan art."
+        )
+    slogan_clean = " ".join((slogan_text or "").strip().split())
+    if not slogan_clean:
+        raise ValueError("Type a slogan first — nothing to generate.")
+
+    signature = _ar_slogan_signature(marker_path, slogan_clean, palette)
+    cache_path = _ar_slogan_cache_file(signature)
+
+    prompt = build_slogan_graphic_prompt(
+        slogan_clean,
+        palette,
+        subject_hint=subject_hint or Path(marker_path).stem,
+        layout_mode="Auto",
+        letter_spacing="Regular",
+    )
+    client = build_openai_client(api_key)
+    generate_slogan_graphic_image(client, prompt, cache_path)
+    return cache_path
+
+
+def _ar_setup_get_heavy_cached(
+    marker_path: Path,
+    slogan_text: str,
+    api_key: str = "",
+) -> dict[str, Any]:
+    """Compute the expensive marker-and-slogan-dependent bits once per
+    (marker, slogan) pair so that dragging a placement slider doesn't
+    re-run palette extraction, front-base processing, or the front
+    slogan safe-region planner.  Cached on ``st.session_state``.
+
+    Slogan artwork is **auto-generated via OpenAI** the first time a new
+    (marker, slogan, palette) combo is seen — same flow the postcard
+    finalizer uses.  The transparent PNG is cached to disk so repeat
+    renders and slider tweaks are free.  Procedural art is only used as
+    a last resort if the API key is missing or the call fails.
+    """
+    marker_mtime_ns = 0
+    try:
+        marker_mtime_ns = Path(marker_path).stat().st_mtime_ns
+    except Exception:
+        pass
+    # Invalidation token lets the "regenerate" action force a rebuild
+    # without the user retyping the slogan.
+    invalidation_token = int(st.session_state.get("_ar_slogan_cache_bust", 0))
+    cache_key = (
+        str(marker_path),
+        marker_mtime_ns,
+        (slogan_text or "").strip(),
+        invalidation_token,
+    )
+    stash = st.session_state.get("_ar_setup_heavy_cache")
+    if stash and stash.get("key") == cache_key:
+        return stash["value"]
+
+    try:
+        palette = extract_primary_colors_from_design(marker_path)
+    except Exception:
+        palette = ("#1F3A5F", "#E8C547", "#F6F3EC")
+
+    try:
+        front_base = load_processed_front_base_preview(marker_path)
+    except Exception:
+        with Image.open(marker_path) as im:
+            front_base = im.convert("RGB").copy()
+
+    slogan_text_clean = (slogan_text or "").strip()
+    slogan_art: Image.Image | None = None
+    edit_plan = None
+    slogan_source = "none"
+    slogan_error: str | None = None
+    if slogan_text_clean:
+        # 1. Look for an already-cached AI slogan (disk-backed by signature).
+        cached_ai_art = _ar_load_cached_ai_slogan(
+            marker_path, slogan_text_clean, palette
+        )
+
+        # 2. Auto-generate if nothing cached and we have the API key.
+        if cached_ai_art is None and api_key:
+            subject_hint = Path(marker_path).stem
+            try:
+                with st.spinner(
+                    f'Generating slogan artwork for "{slogan_text_clean[:60]}"...'
+                ):
+                    _ar_generate_ai_slogan(
+                        api_key=api_key,
+                        marker_path=marker_path,
+                        slogan_text=slogan_text_clean,
+                        palette=palette,
+                        subject_hint=subject_hint,
+                    )
+                cached_ai_art = _ar_load_cached_ai_slogan(
+                    marker_path, slogan_text_clean, palette
+                )
+            except Exception as exc:
+                slogan_error = str(exc)
+
+        if cached_ai_art is not None:
+            try:
+                slogan_art = prepare_slogan_art_for_overlay(
+                    cached_ai_art,
+                    max_width=front_base.width,
+                    max_height=int(front_base.height * 0.45),
+                )
+            except Exception:
+                slogan_art = cached_ai_art
+            slogan_source = "ai"
+        else:
+            # Last-resort procedural fallback (no API key, or call failed).
+            slogan_art = render_front_slogan_art(
+                front_base,
+                slogan_text_clean,
+                palette=palette,
+                subject_hint=Path(marker_path).stem,
+                max_width=int(front_base.width * 0.78),
+                max_height=int(front_base.height * 0.28),
+            )
+            slogan_source = "procedural"
+
+        try:
+            edit_plan = plan_front_slogan_edit(
+                front_base,
+                slogan_text_clean,
+                palette,
+                subject_hint=Path(marker_path).stem,
+            )
+        except Exception:
+            edit_plan = None
+
+    # ── Build preview-resolution companions used by the live-slider
+    #    composition pipeline.  Full-res originals stay in the cache for
+    #    the publish path (see ``_stage_ar_experience``).
+    front_base_preview, preview_scale = _ar_scale_image_for_preview(front_base)
+    if slogan_art is not None and preview_scale < 1.0:
+        slogan_art_preview = slogan_art.resize(
+            (
+                max(1, int(round(slogan_art.width * preview_scale))),
+                max(1, int(round(slogan_art.height * preview_scale))),
+            ),
+            Image.Resampling.LANCZOS,
+        )
+    else:
+        slogan_art_preview = slogan_art
+    edit_plan_preview = _ar_scale_edit_plan(edit_plan, preview_scale)
+
+    value = {
+        "palette": palette,
+        "front_base": front_base,
+        "slogan_art": slogan_art,
+        "edit_plan": edit_plan,
+        "slogan_source": slogan_source,
+        "slogan_error": slogan_error,
+        "front_base_preview": front_base_preview,
+        "slogan_art_preview": slogan_art_preview,
+        "edit_plan_preview": edit_plan_preview,
+        "preview_scale": preview_scale,
+    }
+    st.session_state["_ar_setup_heavy_cache"] = {"key": cache_key, "value": value}
+    return value
+
+
+def _ar_setup_compute_previews(
+    marker_path: Path,
+    slogan_text: str,
+    location_name: str,
+    serial_number: int,
+    include_qr: bool,
+    qr_image: Image.Image | None,
+    qr_placement_mode: str,
+    qr_badge_scale_pct: int,
+    qr_qr_scale_pct: int,
+    qr_nudge_x: int,
+    qr_nudge_y: int,
+    qr_bottom_text: str,
+    front_placement: SloganPlacementSettings,
+    back_placement: SloganPlacementSettings,
+    api_key: str = "",
+) -> dict[str, Any]:
+    """Build all four preview images the AR setup page needs.
+
+    Returns a dict with ``palette``, ``front_base``, ``front_with_slogan``,
+    ``front_with_qr`` (= final front), ``back_with_slogan`` (= final back),
+    and ``slogan_art``.  Missing fields fall back to the earlier stage so
+    the page can always render *something*.
+    """
+    heavy = _ar_setup_get_heavy_cached(marker_path, slogan_text, api_key=api_key)
+    palette = heavy["palette"]
+    # Work at preview resolution for every composition below so sliders
+    # stay fluid.  Full-resolution renders only happen at publish time in
+    # ``_stage_ar_experience``.
+    front_base = heavy.get("front_base_preview") or heavy["front_base"]
+    slogan_art = heavy.get("slogan_art_preview") or heavy["slogan_art"]
+    edit_plan = heavy.get("edit_plan_preview") or heavy["edit_plan"]
+    slogan_text_clean = (slogan_text or "").strip()
+
+    # Last-value memo caches keyed by input signature — so wiggling a
+    # slider back to a previous value returns instantly instead of
+    # re-running LANCZOS resamples + alpha composites.
+    memo = st.session_state.setdefault("_ar_preview_memo", {})
+
+    front_sig = (
+        id(front_base),
+        id(slogan_art),
+        id(edit_plan),
+        (
+            front_placement.scale_pct,
+            front_placement.offset_x_pct,
+            front_placement.offset_y_pct,
+            front_placement.rotation_deg,
+            front_placement.warp_style,
+            front_placement.warp_amount,
+            front_placement.text_spacing_pct,
+            front_placement.line_spacing_pct,
+        ),
+        bool(slogan_text_clean),
+    )
+    cached_front = memo.get("front_with_slogan")
+    if (
+        cached_front is not None
+        and cached_front[0] == front_sig
+    ):
+        front_with_slogan = cached_front[1]
+    else:
+        front_with_slogan = front_base
+        if slogan_art is not None and slogan_text_clean and edit_plan is not None:
+            try:
+                front_with_slogan = compose_slogan_on_front(
+                    front_base,
+                    slogan_art,
+                    edit_plan,
+                    placement=front_placement,
+                    movement_bounds=get_front_slogan_movement_box(front_base.size),
+                )
+            except Exception:
+                front_with_slogan = front_base
+        memo["front_with_slogan"] = (front_sig, front_with_slogan)
+
+    qr_sig = (
+        id(front_with_slogan),
+        bool(include_qr),
+        id(qr_image) if qr_image is not None else None,
+        qr_placement_mode,
+        int(qr_badge_scale_pct),
+        int(qr_qr_scale_pct),
+        int(qr_nudge_x),
+        int(qr_nudge_y),
+        qr_bottom_text,
+    )
+    cached_qr = memo.get("front_with_qr")
+    if cached_qr is not None and cached_qr[0] == qr_sig:
+        front_with_qr = cached_qr[1]
+    else:
+        front_with_qr = front_with_slogan
+        if include_qr and qr_image is not None:
+            try:
+                front_with_qr, _placement = render_qr_integrated_front(
+                    front_with_slogan,
+                    qr_image,
+                    palette,
+                    placement_mode=qr_placement_mode,
+                    badge_scale_pct=int(qr_badge_scale_pct),
+                    qr_scale_pct=int(qr_qr_scale_pct),
+                    position_offset_x_px=int(qr_nudge_x),
+                    position_offset_y_px=int(qr_nudge_y),
+                    bottom_text=qr_bottom_text,
+                )
+            except Exception:
+                front_with_qr = front_with_slogan
+        memo["front_with_qr"] = (qr_sig, front_with_qr)
+
+    back_sig = (
+        id(slogan_art),
+        location_name.strip(),
+        int(max(1, serial_number)),
+        tuple(str(c) for c in palette),
+        slogan_text_clean,
+        (
+            back_placement.scale_pct,
+            back_placement.offset_x_pct,
+            back_placement.offset_y_pct,
+            back_placement.rotation_deg,
+            back_placement.warp_style,
+            back_placement.warp_amount,
+            back_placement.text_spacing_pct,
+            back_placement.line_spacing_pct,
+        ),
+    )
+    cached_back = memo.get("back_with_slogan")
+    if cached_back is not None and cached_back[0] == back_sig:
+        back_with_slogan = cached_back[1]
+    else:
+        try:
+            back_config = PostcardBackConfig(
+                location_name=location_name.strip(),
+                slogan_text=slogan_text_clean,
+                serial_number=int(max(1, serial_number)),
+                border_colors=palette,
+            )
+            back_with_slogan = render_postcard_back_with_slogan_art(
+                back_config,
+                slogan_art=slogan_art if slogan_text_clean else None,
+                slogan_placement=back_placement if slogan_text_clean else None,
+            )
+        except Exception:
+            back_with_slogan = Image.new(
+                "RGB", (BACK_TARGET_WIDTH_PX, BACK_TARGET_HEIGHT_PX), "#f6f3ec"
+            )
+        memo["back_with_slogan"] = (back_sig, back_with_slogan)
+
+    return {
+        "palette": palette,
+        "front_base": front_base,
+        "slogan_art": slogan_art,
+        "front_with_slogan": front_with_slogan,
+        "front_with_qr": front_with_qr,
+        "back_with_slogan": back_with_slogan,
+    }
+
+
+def _ar_setup_marker_picker(current_product_type: str) -> tuple[Path | None, str | None]:
+    """Compact inline marker picker for the Slogan section.
+
+    Returns ``(marker_path, label)`` — both ``None`` until the user has
+    selected or uploaded a valid image.
+    """
+    marker_options = _ar_list_marker_options(current_product_type)
+    marker_path: Path | None = None
+    marker_label: str | None = None
+
+    mode_options = ["From design gallery", "Upload new"]
+    if not marker_options:
+        st.caption(
+            f"No finished {current_product_type} designs found yet — upload one "
+            "below or generate one in the Front artwork workspace first."
+        )
+        marker_mode = "Upload new"
+        st.session_state["ar_marker_mode"] = marker_mode
+    else:
+        marker_mode = st.radio(
+            "Marker source",
+            mode_options,
+            key="ar_marker_mode",
+            horizontal=True,
+            label_visibility="collapsed",
+        )
+
+    if marker_mode == "From design gallery" and marker_options:
+        marker_labels = [_ar_marker_option_label(item) for item in marker_options]
+        label_to_item = dict(zip(marker_labels, marker_options))
+        selected_label = st.selectbox(
+            f"Pick a {current_product_type.lower()} design",
+            options=marker_labels,
+            key="ar_marker_pick",
+        )
+        chosen = label_to_item.get(selected_label)
+        if chosen:
+            chosen_path = Path(chosen["image_path"])
+            if chosen_path.exists():
+                marker_path = chosen_path
+                marker_label = chosen.get("filename") or chosen_path.name
+            else:
+                st.error("The selected design file no longer exists on disk.")
+    else:
+        upload = st.file_uploader(
+            "Marker image (TIFF, PNG, or JPG)",
+            type=["tif", "tiff", "png", "jpg", "jpeg", "webp"],
+            key="ar_marker_upload",
+            help=(
+                "The physical postcard the user will point their phone camera at. "
+                "TIFFs are accepted — upload your final 4.7 x 6.25 in (1410 x 1875 px) "
+                "print-ready TIFF for the cleanest finalized output."
+            ),
+        )
+        if upload is not None:
+            tmp_dir = eightwall_publish.AR_OUTPUTS_DIR / "_staging"
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            marker_path = _ar_upload_to_disk(
+                upload, tmp_dir / f"marker_{upload.name}"
+            )
+            marker_label = upload.name
+
+    return marker_path, marker_label
+
+
+def _ar_step_header(step_num: str, title: str, body: str) -> None:
+    """Compact step banner used by the two-step AR setup layout."""
+    st.markdown(
+        f"""
+        <div class="pt-section-heading" style="margin-bottom:6px;">
+            <div class="pt-section-kicker">Step {escape(step_num)}</div>
+            <div class="pt-section-title" style="font-size:19px; margin-bottom:2px;">{escape(title)}</div>
+            <div class="pt-section-body" style="font-size:13px; color: var(--text-1);">{escape(body)}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _ar_step_placeholder(message: str) -> None:
+    """Dashed placeholder card used inside a step when input is missing."""
+    st.markdown(
+        f"""
+        <div role="note" aria-label="Setup hint" style="
+            border: 1px dashed rgba(232,212,168,0.26);
+            background: linear-gradient(180deg,
+                rgba(232,212,168,0.045) 0%,
+                rgba(232,212,168,0.015) 100%);
+            border-radius: 14px;
+            padding: 40px 22px;
+            text-align: center;
+            color: var(--text-1);
+            font-size: 13px;
+            line-height: 1.55;
+            letter-spacing: 0.01em;
+        ">
+            {escape(message)}
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _ar_subsection_label(text: str, *, first: bool = False) -> None:
+    """Consistent gold micro-label used to head groups of inputs inside a step column."""
+    mt = 2 if first else 14
+    st.markdown(
+        f'<div style="margin:{mt}px 0 4px 0; font-family: var(--font-sans); '
+        f'font-size: 10.5px; font-weight: 600; letter-spacing: 0.1em; '
+        f'text-transform: uppercase; color: var(--cool);">'
+        f'{escape(text)}</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def _ar_status_chip(level: str, text: str) -> None:
+    """Single-line status chip.  `level` ∈ {ok, warn, muted}."""
+    border = {
+        "ok":    "rgba(201,163,71,0.42)",
+        "warn":  "rgba(232,212,168,0.55)",
+        "muted": "rgba(245,239,228,0.16)",
+    }.get(level, "rgba(245,239,228,0.16)")
+    fg = {
+        "ok":    "var(--hot)",
+        "warn":  "var(--cool)",
+        "muted": "var(--text-2)",
+    }.get(level, "var(--text-2)")
+    st.markdown(
+        f'<div role="status" style="display:inline-flex; align-items:center; gap:6px; '
+        f'padding:4px 10px; border-radius: 999px; '
+        f'border: 1px solid {border}; color: {fg}; '
+        f'background: rgba(16,13,9,0.45); '
+        f'font-family: SFMono-Regular, Menlo, monospace; '
+        f'font-size: 11.5px; letter-spacing: 0.01em; margin: 4px 0 10px 0;">'
+        f'<span aria-hidden="true" style="width:6px; height:6px; border-radius:50%; '
+        f'background:{fg}; box-shadow:0 0 6px {border};"></span>'
+        f'{escape(text)}</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def _ar_ships_card(rows: list[tuple[str, str]]) -> None:
+    """Dense key/value summary card used by Step 2 right column.
+
+    Values may contain pre-escaped HTML (e.g. ``<code>…</code>``) — keys are
+    escaped automatically.  Rows render with a thin separator between them
+    and a subtle gold border around the whole card to match the palette.
+    """
+    body_parts: list[str] = []
+    for i, (key, value) in enumerate(rows):
+        border_top = (
+            "border-top: 1px solid rgba(245,239,228,0.07);" if i > 0 else ""
+        )
+        body_parts.append(
+            '<div style="display:flex; justify-content:space-between; '
+            'align-items:baseline; gap:12px; padding:6px 0; '
+            f'{border_top}">'
+            '<span style="color: var(--text-2); font-size:10.5px; font-weight:600; '
+            'letter-spacing:0.09em; text-transform: uppercase;">'
+            f'{escape(key)}</span>'
+            '<span style="color: var(--text-0); font-family: SFMono-Regular, Menlo, monospace; '
+            f'font-size:12px; text-align:right; word-break:break-word;">{value}</span>'
+            '</div>'
+        )
+    st.markdown(
+        '<div aria-label="What ships on publish" style="border: 1px solid rgba(201,163,71,0.24); '
+        'background: linear-gradient(180deg, rgba(201,163,71,0.06) 0%, '
+        'rgba(16,13,9,0.55) 100%); '
+        'border-radius: 12px; padding: 8px 14px 6px; '
+        'margin: 2px 0 12px 0;">'
+        + "".join(body_parts)
+        + '</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_ar_setup_page(api_key: str) -> None:
+    """Two-step AR setup page.
+
+    Step 1 — Finalize design: slogan + QR + postcard back all in one block,
+    with the finalized front and back previewed in the middle column.
+
+    Step 2 — AR setup: 3D plane editor + chroma + publish flow.
+    """
+    render_section_heading(
+        "Workspace",
+        "AR setup",
+        "Finalize your postcard, then place the AR animation — two steps.",
+    )
+    render_status_message()
+
+    current_product_type = _session_product_type()
+    last_pt = st.session_state.get("_ar_last_product_type")
+    if last_pt is not None and last_pt != current_product_type:
+        st.session_state.pop("ar_marker_pick", None)
+    st.session_state["_ar_last_product_type"] = current_product_type
+
+    # ═══════════════════════ STEP 1 · FINALIZE DESIGN ════════════════════════
+    #
+    # Left column  — design picker + slogan copy + QR toggle (+ placement ctl)
+    # Middle       — live finalized front (slogan + QR) + finalized back
+    # Right        — slogan placement sliders (front / back) + QR nudge sliders
+    #
+    # Every widget below reuses the existing `ar_finalize_*` session state so
+    # swapping layouts doesn't reset the user's tuning.
+    with st.container(border=True):
+        _ar_step_header(
+            "01",
+            "Finalize design",
+            "Pick the postcard, type the slogan, decide on the QR — front & back update live.",
+        )
+
+        step1_cols = st.columns([1, 2, 1], gap="large")
+
+        # ── LEFT: setup form ──────────────────────────────────────────────
+        with step1_cols[0]:
+            _ar_subsection_label("Design", first=True)
+            marker_path, marker_label = _ar_setup_marker_picker(current_product_type)
+
+        if marker_path is None:
+            with step1_cols[1]:
+                _ar_step_placeholder(
+                    "Pick a postcard on the left — the finalized front and back will "
+                    "render here side-by-side as a matched pair."
+                )
+            with step1_cols[2]:
+                _ar_step_placeholder(
+                    "Slogan and QR placement sliders unlock once a design is selected."
+                )
+            return
+
+        with step1_cols[0]:
+            _ar_subsection_label("Slogan")
+            st.text_area(
+                "Slogan text",
+                key="ar_finalize_slogan",
+                height=90,
+                placeholder="e.g. Save the Turtles",
+                help="Baked onto both the finalized front and the finalized back.",
+            )
+            st.text_input(
+                "Location (name drop)",
+                key="ar_finalize_location",
+                placeholder="City, state, or country",
+                help="Shown as the postmark on the back.",
+            )
+            st.number_input(
+                "Postcard serial #",
+                min_value=1,
+                step=1,
+                value=int(st.session_state.get("ar_finalize_serial", 1) or 1),
+                key="ar_finalize_serial",
+                help="Shown on the postcard back (e.g. PC024).",
+            )
+
+            _ar_subsection_label("QR code")
+            st.toggle(
+                "Bake shared AR QR on the front",
+                key="ar_finalize_include_qr",
+                value=bool(st.session_state.get("ar_finalize_include_qr", True)),
+            )
+            if st.session_state.get("ar_finalize_include_qr", True):
+                st.selectbox(
+                    "Placement",
+                    options=QR_PLACEMENT_OPTIONS,
+                    key="ar_finalize_qr_placement",
+                    help=(
+                        "`Auto dead-space` scores nine regions for contrast and picks "
+                        "the calmest spot; any fixed position overrides it."
+                    ),
+                )
+                st.text_input(
+                    "Badge bottom text",
+                    key="ar_finalize_qr_bottom_text",
+                    value=str(
+                        st.session_state.get("ar_finalize_qr_bottom_text", "Scan to watch")
+                    ),
+                )
+                public_url = _ar_gallery_qr_target_url()
+                if not public_url:
+                    st.caption(
+                        "The shared gallery QR isn't deployed yet — it will activate "
+                        "after you deploy in Step 2."
+                    )
+
+        # ── Compute previews once so both the middle previews and the
+        #    right-column readouts see the same snapshot. ──
+        qr_image_cached: Image.Image | None = None
+        include_qr = bool(st.session_state.get("ar_finalize_include_qr", True))
+        if include_qr:
+            qr_image_cached = get_ar_gallery_qr_image()
+        previews = _ar_setup_compute_previews(
+            marker_path=marker_path,
+            slogan_text=str(st.session_state.get("ar_finalize_slogan", "")),
+            location_name=str(st.session_state.get("ar_finalize_location", "")),
+            serial_number=int(st.session_state.get("ar_finalize_serial", 1) or 1),
+            include_qr=include_qr and qr_image_cached is not None,
+            qr_image=qr_image_cached,
+            qr_placement_mode=str(
+                st.session_state.get("ar_finalize_qr_placement", QR_PLACEMENT_AUTO)
+            ),
+            qr_badge_scale_pct=int(
+                st.session_state.get("ar_finalize_qr_badge_scale", QR_BADGE_FIXED_SCALE_PCT)
+            ),
+            qr_qr_scale_pct=int(
+                st.session_state.get("ar_finalize_qr_qr_scale", QR_CODE_FIXED_SCALE_PCT)
+            ),
+            qr_nudge_x=int(st.session_state.get("ar_finalize_qr_nudge_x", 0)),
+            qr_nudge_y=int(st.session_state.get("ar_finalize_qr_nudge_y", 0)),
+            qr_bottom_text=str(
+                st.session_state.get("ar_finalize_qr_bottom_text", "Scan to watch")
+            ),
+            front_placement=SloganPlacementSettings(
+                scale_pct=int(st.session_state.get("ar_finalize_front_slogan_scale", 78)),
+                offset_x_pct=int(st.session_state.get("ar_finalize_front_slogan_offset_x", 0)),
+                offset_y_pct=int(st.session_state.get("ar_finalize_front_slogan_offset_y", 0)),
+                rotation_deg=float(st.session_state.get("ar_finalize_front_slogan_rot", 0.0)),
+            ),
+            back_placement=SloganPlacementSettings(
+                scale_pct=int(st.session_state.get("ar_finalize_back_slogan_scale", 78)),
+                offset_x_pct=int(st.session_state.get("ar_finalize_back_slogan_offset_x", 0)),
+                offset_y_pct=int(st.session_state.get("ar_finalize_back_slogan_offset_y", 0)),
+                rotation_deg=float(st.session_state.get("ar_finalize_back_slogan_rot", 0.0)),
+            ),
+            api_key=api_key,
+        )
+        st.session_state["_ar_setup_previews"] = previews
+        st.session_state["_ar_setup_marker_path"] = str(marker_path)
+        st.session_state["_ar_setup_marker_label"] = marker_label or ""
+
+        # ── MIDDLE: finalized front + back previews ───────────────────────
+        slogan_text_for_ai = str(st.session_state.get("ar_finalize_slogan", "")).strip()
+        heavy_snapshot = st.session_state.get("_ar_setup_heavy_cache", {}).get(
+            "value", {}
+        )
+        slogan_source = heavy_snapshot.get("slogan_source", "none")
+        slogan_err = heavy_snapshot.get("slogan_error")
+
+        with step1_cols[1]:
+            _ar_subsection_label("Postcard pair", first=True)
+
+            front_image = (
+                previews.get("front_with_qr")
+                if include_qr and previews.get("front_with_qr") is not None
+                else previews.get("front_with_slogan")
+            )
+            front_note = (
+                "slogan + QR baked"
+                if include_qr and previews.get("front_with_qr") is not None
+                else "slogan baked"
+            )
+
+            # Shared caption bar tying the two previews together as one pair.
+            pair_summary_parts = [
+                f"<span style=\"color:var(--text-0);\">{escape(marker_label or Path(str(marker_path)).stem)}</span>",
+                f"<span style=\"color:var(--text-2);\">· front {escape(front_note)}</span>",
+                "<span style=\"color:var(--text-2);\">· back slogan baked</span>",
+            ]
+            st.markdown(
+                '<div aria-label="Postcard pair caption" style="'
+                'display:flex; justify-content:space-between; align-items:center; '
+                'gap:12px; padding:6px 12px; margin-bottom:8px; '
+                'border: 1px solid rgba(201,163,71,0.20); '
+                'background: linear-gradient(180deg, rgba(201,163,71,0.05), rgba(16,13,9,0.40)); '
+                'border-radius: 10px; '
+                'font-family: SFMono-Regular, Menlo, monospace; font-size:11.5px; '
+                'letter-spacing:0.01em; color: var(--text-1);">'
+                f'<span>{" ".join(pair_summary_parts)}</span>'
+                '<span style="color: var(--text-2); font-size: 10.5px; letter-spacing:0.08em; '
+                'text-transform: uppercase;">Live</span>'
+                '</div>',
+                unsafe_allow_html=True,
+            )
+
+            if slogan_source == "ai":
+                _ar_status_chip("ok", "AI slogan artwork ready")
+            elif slogan_source == "procedural" and slogan_text_for_ai:
+                if slogan_err:
+                    st.error(
+                        f"Slogan AI generation failed — procedural fallback in use.  "
+                        f"Details: {slogan_err}"
+                    )
+                elif not api_key:
+                    _ar_status_chip(
+                        "warn",
+                        "Procedural fallback · add OPENAI_API_KEY for AI lettering",
+                    )
+                else:
+                    _ar_status_chip("warn", "Slogan art regenerates on next refresh")
+            elif not slogan_text_for_ai:
+                _ar_status_chip("muted", "Type a slogan to bake it onto the pair")
+
+            pair_cols = st.columns(2, gap="small")
+            if front_image is not None:
+                pair_cols[0].image(
+                    front_image,
+                    caption=f"Front · {front_note}",
+                    width="stretch",
+                )
+            else:
+                with pair_cols[0]:
+                    _ar_step_placeholder("Front preview unavailable.")
+            if previews.get("back_with_slogan") is not None:
+                pair_cols[1].image(
+                    previews["back_with_slogan"],
+                    caption="Back · slogan baked",
+                    width="stretch",
+                )
+            else:
+                with pair_cols[1]:
+                    _ar_step_placeholder("Back preview unavailable.")
+
+            st.markdown(
+                '<div style="height:1px; background: linear-gradient(90deg, '
+                'transparent 0%, rgba(201,163,71,0.25) 50%, transparent 100%); '
+                'margin: 10px 0 10px 0;"></div>',
+                unsafe_allow_html=True,
+            )
+
+            regen_disabled = (
+                not slogan_text_for_ai
+                or not api_key
+                or marker_path is None
+                or slogan_source != "ai"
+            )
+            if st.button(
+                "🔄 Regenerate slogan (new variant)",
+                key="ar_regen_ai_slogan_btn",
+                disabled=regen_disabled,
+                width="stretch",
+                help=(
+                    "Deletes the cached slogan art for this exact slogan and "
+                    "generates a fresh variant from OpenAI."
+                ),
+            ):
+                try:
+                    sig = _ar_slogan_signature(
+                        marker_path, slogan_text_for_ai, previews["palette"]
+                    )
+                    cache_file = _ar_slogan_cache_file(sig)
+                    if cache_file.exists():
+                        cache_file.unlink()
+                    st.session_state["_ar_slogan_cache_bust"] = (
+                        int(st.session_state.get("_ar_slogan_cache_bust", 0)) + 1
+                    )
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Couldn't regenerate slogan: {exc}")
+
+        # ── RIGHT: placement sliders ──────────────────────────────────────
+        with step1_cols[2]:
+            _ar_subsection_label("Front slogan", first=True)
+            st.slider(
+                "Front scale %",
+                min_value=10,
+                max_value=200,
+                step=2,
+                value=int(st.session_state.get("ar_finalize_front_slogan_scale", 78)),
+                key="ar_finalize_front_slogan_scale",
+            )
+            st.slider(
+                "Front offset X %",
+                min_value=-100,
+                max_value=100,
+                step=1,
+                value=int(st.session_state.get("ar_finalize_front_slogan_offset_x", 0)),
+                key="ar_finalize_front_slogan_offset_x",
+            )
+            st.slider(
+                "Front offset Y %",
+                min_value=-100,
+                max_value=100,
+                step=1,
+                value=int(st.session_state.get("ar_finalize_front_slogan_offset_y", 0)),
+                key="ar_finalize_front_slogan_offset_y",
+            )
+            st.slider(
+                "Front rotation °",
+                min_value=-45.0,
+                max_value=45.0,
+                step=0.5,
+                value=float(st.session_state.get("ar_finalize_front_slogan_rot", 0.0)),
+                key="ar_finalize_front_slogan_rot",
+            )
+
+            _ar_subsection_label("Back slogan")
+            st.slider(
+                "Back scale %",
+                min_value=10,
+                max_value=200,
+                step=2,
+                value=int(st.session_state.get("ar_finalize_back_slogan_scale", 78)),
+                key="ar_finalize_back_slogan_scale",
+            )
+            st.slider(
+                "Back offset X %",
+                min_value=-100,
+                max_value=100,
+                step=1,
+                value=int(st.session_state.get("ar_finalize_back_slogan_offset_x", 0)),
+                key="ar_finalize_back_slogan_offset_x",
+            )
+            st.slider(
+                "Back offset Y %",
+                min_value=-100,
+                max_value=100,
+                step=1,
+                value=int(st.session_state.get("ar_finalize_back_slogan_offset_y", 0)),
+                key="ar_finalize_back_slogan_offset_y",
+            )
+            st.slider(
+                "Back rotation °",
+                min_value=-45.0,
+                max_value=45.0,
+                step=0.5,
+                value=float(st.session_state.get("ar_finalize_back_slogan_rot", 0.0)),
+                key="ar_finalize_back_slogan_rot",
+            )
+
+            if include_qr:
+                _ar_subsection_label("QR position")
+                st.slider(
+                    "QR badge size %",
+                    min_value=10,
+                    max_value=60,
+                    step=1,
+                    value=int(st.session_state.get("ar_finalize_qr_badge_scale", QR_BADGE_FIXED_SCALE_PCT)),
+                    key="ar_finalize_qr_badge_scale",
+                )
+                st.slider(
+                    "QR inside badge %",
+                    min_value=40,
+                    max_value=160,
+                    step=5,
+                    value=int(st.session_state.get("ar_finalize_qr_qr_scale", QR_CODE_FIXED_SCALE_PCT)),
+                    key="ar_finalize_qr_qr_scale",
+                )
+                st.slider(
+                    "QR nudge X (px)",
+                    min_value=-600,
+                    max_value=600,
+                    step=5,
+                    value=int(st.session_state.get("ar_finalize_qr_nudge_x", 0)),
+                    key="ar_finalize_qr_nudge_x",
+                )
+                st.slider(
+                    "QR nudge Y (px)",
+                    min_value=-600,
+                    max_value=600,
+                    step=5,
+                    value=int(st.session_state.get("ar_finalize_qr_nudge_y", 0)),
+                    key="ar_finalize_qr_nudge_y",
+                )
+
+            st.caption(
+                f"Back export: {BACK_TARGET_WIDTH_PX}×{BACK_TARGET_HEIGHT_PX} px · "
+                f"{BACK_TARGET_WIDTH_INCHES:.2f}×{BACK_TARGET_HEIGHT_INCHES:.2f} in · "
+                f"{BACK_TARGET_DPI} DPI"
+            )
+
+    # ══════════════════════════ STEP 2 · AR SETUP ═════════════════════════════
+    #
+    # Left    — overlay picker + experience title + Cloudflare deploy toggle
+    # Middle  — full-width 3D plane editor (with phone preview mode)
+    # Right   — chroma hex override + "what ships" summary + Publish button
+    #
+    # Publish persists the overlay transform into the gallery manifest and
+    # saves the finalized front/back TIFFs alongside it — the Library modal
+    # in the footer surfaces every published entry.
+    with st.container(border=True):
+        _ar_step_header(
+            "02",
+            "AR setup",
+            "Align the animation on the 3D plane, then publish to vizualizeronline.com.",
+        )
+
+        step2_cols = st.columns([1, 2, 1], gap="large")
+
+        overlay_options = _ar_list_overlay_options()
+        overlay_path_source: Path | None = None
+        overlay_chroma_hex: str | None = None
+        overlay_needs_keying = False
+        title_val = ""
+        slug_preview = ""
+        deploy_enabled = False
+
+        # ── LEFT: animation + experience + deploy ─────────────────────────
+        with step2_cols[0]:
+            _ar_subsection_label("Animation", first=True)
+            overlay_mode_options = ["From video library", "Upload new"]
+            if not overlay_options:
+                st.caption(
+                    "No videos found yet — upload one below or render something "
+                    "in the Video workspace first."
+                )
+                overlay_mode = "Upload new"
+                st.session_state["ar_overlay_mode"] = overlay_mode
+            else:
+                overlay_mode = st.radio(
+                    "Overlay source",
+                    overlay_mode_options,
+                    key="ar_overlay_mode",
+                    horizontal=True,
+                    label_visibility="collapsed",
+                )
+
+            if overlay_mode == "From video library" and overlay_options:
+                overlay_labels = [_ar_overlay_option_label(entry) for entry in overlay_options]
+                label_to_entry = dict(zip(overlay_labels, overlay_options))
+                selected_overlay_label = st.selectbox(
+                    "Pick an overlay video",
+                    options=overlay_labels,
+                    key="ar_overlay_pick",
+                )
+                chosen = label_to_entry.get(selected_overlay_label)
+                if chosen:
+                    chosen_path = Path(chosen["path"])
+                    if chosen_path.exists():
+                        overlay_path_source = chosen_path
+                        overlay_chroma_hex = chosen.get("chroma_hex") or None
+                        if chosen.get("kind") == "webm":
+                            if not chosen.get("is_transparent"):
+                                st.warning(
+                                    "This WebM doesn't include `_transparent` — "
+                                    "may appear opaque over your marker."
+                                )
+                            st.caption(
+                                f"`{chosen_path.name}` · "
+                                f"{chosen.get('size_mb', 0):.1f} MB · ready"
+                            )
+                        else:
+                            chroma_name = chosen.get("chroma_name") or "green"
+                            chroma_display = overlay_chroma_hex or "#00ff00"
+                            if chosen.get("is_cached"):
+                                cached_path = Path(chosen.get("cache_path", ""))
+                                overlay_path_source = (
+                                    cached_path if cached_path.exists() else chosen_path
+                                )
+                                st.caption(
+                                    f"`{chosen_path.name}` · already keyed"
+                                )
+                            else:
+                                overlay_needs_keying = True
+                                st.info(
+                                    f"Auto-key **{chroma_name}** (`{chroma_display}`) "
+                                    "on Publish."
+                                )
+                    else:
+                        st.error("The selected overlay file no longer exists on disk.")
+            else:
+                upload = st.file_uploader(
+                    "Overlay (WebM with alpha, or MP4/MOV with chroma bg)",
+                    type=["webm", "mp4", "mov"],
+                    key="ar_overlay_upload",
+                )
+                if upload is not None:
+                    tmp_dir = eightwall_publish.AR_OUTPUTS_DIR / "_staging"
+                    tmp_dir.mkdir(parents=True, exist_ok=True)
+                    overlay_path_source = _ar_upload_to_disk(
+                        upload, tmp_dir / f"overlay_{upload.name}"
+                    )
+                    if overlay_path_source.suffix.lower() != ".webm":
+                        overlay_needs_keying = True
+                        st.text_input(
+                            "Chroma hex to remove",
+                            value=str(
+                                st.session_state.get("ar_overlay_upload_chroma", "#00ff00")
+                            ),
+                            key="ar_overlay_upload_chroma",
+                        )
+                        overlay_chroma_hex = str(
+                            st.session_state.get("ar_overlay_upload_chroma", "#00ff00")
+                        ).strip() or "#00ff00"
+
+            _ar_subsection_label("Experience")
+            st.text_input(
+                "Experience title",
+                key="ar_title",
+                placeholder="Coastal Sunset Postcard",
+                help="Shown on the AR page, the browser tab, and the folder name.",
+            )
+            title_val = str(st.session_state.get("ar_title", "") or "").strip()
+            slug_preview = eightwall_publish.slugify(title_val) if title_val else ""
+            if slug_preview:
+                st.caption(f"Slug: `{slug_preview}`")
+
+            deploy_enabled = st.toggle(
+                "Deploy to Cloudflare on Publish",
+                key="ar_deploy_enabled",
+                value=bool(st.session_state.get("ar_deploy_enabled", False)),
+                help=(
+                    "When on: runs `wrangler pages deploy` so the updated "
+                    "experience goes live at `vizualizeronline.com`."
+                ),
+            )
+            if deploy_enabled:
+                authenticated = eightwall_publish.is_wrangler_authenticated()
+                account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+                if authenticated and account_id:
+                    masked = (
+                        f"{account_id[:6]}…{account_id[-4:]}"
+                        if len(account_id) > 10 else "set"
+                    )
+                    st.success(f"wrangler ready · {masked}", icon=None)
+                elif authenticated and not account_id:
+                    st.warning(
+                        "wrangler OK but `CLOUDFLARE_ACCOUNT_ID` not set in `.env`.",
+                        icon=None,
+                    )
+                else:
+                    st.warning(
+                        "wrangler not authenticated — set `CLOUDFLARE_API_TOKEN` "
+                        "in `.env` or run `npx wrangler login`.",
+                        icon=None,
+                    )
+
+        # ── Prep plane-editor data (runs regardless of middle column) ──────
+        postcard_for_preview = (
+            previews.get("front_with_qr")
+            or previews.get("front_with_slogan")
+            or previews.get("front_base")
+        )
+        user_chroma_override = str(
+            st.session_state.get("ar_overlay_chroma_override", "") or ""
+        ).strip()
+        resolved_chroma_hex = _ar_resolve_overlay_chroma_hex(
+            overlay_path_source,
+            explicit_hex=(overlay_chroma_hex or user_chroma_override or None),
+        )
+
+        keyed_frame: Image.Image | None = None
+        effective_chroma: str | None = None
+        postcard_url: str | None = None
+        overlay_url: str | None = None
+        marker_aspect_h = 1.0
+
+        if postcard_for_preview is not None and overlay_path_source is not None:
+            frame = _ar_extract_first_frame(overlay_path_source)
+            if frame is not None:
+                keyed_frame, effective_chroma = _ar_chromakey_pil_with_fallback(
+                    frame,
+                    chroma_hex=resolved_chroma_hex,
+                    overlay_path=overlay_path_source,
+                )
+                if effective_chroma:
+                    st.session_state["_ar_overlay_effective_chroma"] = effective_chroma
+                else:
+                    st.session_state.pop("_ar_overlay_effective_chroma", None)
+                marker_aspect_h = (
+                    postcard_for_preview.height / max(1, postcard_for_preview.width)
+                )
+                postcard_url = _ar_image_to_data_url(
+                    postcard_for_preview, max_width=720
+                )
+                overlay_url = _ar_image_to_data_url(keyed_frame, max_width=720)
+
+        # ── MIDDLE: full-width 3D plane editor ─────────────────────────────
+        auto_fit_from_editor = False
+        with step2_cols[1]:
+            _ar_subsection_label("3D plane editor", first=True)
+
+            if postcard_for_preview is None:
+                _ar_step_placeholder(
+                    "Pick a postcard design in Step 1 to see the 3D editor."
+                )
+            elif overlay_path_source is None:
+                _ar_step_placeholder(
+                    "Pick an overlay video on the left to load the 3D editor."
+                )
+            elif overlay_url is None:
+                st.warning(
+                    "Couldn't sample a frame from the overlay video. "
+                    "Make sure ffmpeg is installed and the file isn't corrupted."
+                )
+            elif _ar_plane_editor_component is None:
+                st.warning(
+                    "Interactive 3D editor failed to initialise — check the "
+                    "browser console for details."
+                )
+            else:
+                st.caption(
+                    "Drag the colored arrows to move · ring rotates · boxes scale. "
+                    "Tap **📱 Preview** in the toolbar for the phone mockup."
+                )
+                overlay_video_url = _ar_video_to_data_url(overlay_path_source)
+                preview_chroma_hex = (
+                    st.session_state.get("_ar_overlay_effective_chroma")
+                    or resolved_chroma_hex
+                    or "#a020f0"
+                )
+                editor_value = ar_plane_editor(
+                    postcard_data_url=postcard_url,
+                    overlay_data_url=overlay_url,
+                    video_data_url=overlay_video_url,
+                    chroma_hex=preview_chroma_hex,
+                    aspect_h=marker_aspect_h,
+                    transform=_ar_overlay_transform_from_state(),
+                    height=640,
+                    key="viz_ar_plane_editor_main",
+                )
+                if isinstance(editor_value, dict):
+                    last_rev = st.session_state.get("_ar_editor_last_rev")
+                    new_rev = editor_value.get("_rev")
+                    if new_rev is not None and new_rev != last_rev:
+                        st.session_state["_ar_editor_last_rev"] = new_rev
+                        action = editor_value.get("_action", "transform")
+                        if action == "autofit":
+                            auto_fit_from_editor = True
+                        elif action == "reset":
+                            for _k, _v in AR_OVERLAY_TRANSFORM_DEFAULTS.items():
+                                st.session_state[f"ar_overlay_{_k}"] = _v
+                        else:
+                            # Transform commits stay silent — Streamlit already
+                            # reruns once on ``setComponentValue`` so an extra
+                            # ``st.rerun()`` here causes double-render lag on
+                            # every gizmo drag.
+                            for _k in AR_OVERLAY_TRANSFORM_DEFAULTS:
+                                if _k in editor_value:
+                                    st.session_state[f"ar_overlay_{_k}"] = (
+                                        float(editor_value[_k])
+                                    )
+
+        if (
+            auto_fit_from_editor
+            and keyed_frame is not None
+            and postcard_for_preview is not None
+        ):
+            fit = _ar_auto_fit_transform(
+                postcard_for_preview, keyed_frame, padding=0.02
+            )
+            current_lift = float(
+                st.session_state.get(
+                    "ar_overlay_offset_z",
+                    AR_OVERLAY_TRANSFORM_DEFAULTS["offset_z"],
+                )
+            )
+            for _k, _v in fit.items():
+                st.session_state[f"ar_overlay_{_k}"] = _v
+            st.session_state["ar_overlay_offset_z"] = current_lift
+            st.rerun()
+
+        # ── RIGHT: chroma + what ships + publish ───────────────────────────
+        with step2_cols[2]:
+            _ar_subsection_label("Chroma", first=True)
+            st.text_input(
+                "Chroma key hex (blank = auto)",
+                key="ar_overlay_chroma_override",
+                value=str(st.session_state.get("ar_overlay_chroma_override", "")),
+                placeholder="#a020f0",
+                help=(
+                    "Auto = infer from run metadata, then sniff the video's "
+                    "corners. Override here if the preview still shows the backdrop."
+                ),
+            )
+            plane_transform = _ar_overlay_transform_from_state()
+
+            # Compact keyed/awaiting chip — replaces three stacked captions.
+            if effective_chroma:
+                if resolved_chroma_hex and effective_chroma != resolved_chroma_hex:
+                    _ar_status_chip(
+                        "warn",
+                        f"Keyed · {effective_chroma} (fallback from {resolved_chroma_hex})",
+                    )
+                else:
+                    _ar_status_chip("ok", f"Keyed · {effective_chroma}")
+            elif keyed_frame is not None:
+                _ar_status_chip("ok", "Alpha source · no key needed")
+            else:
+                _ar_status_chip("muted", "Awaiting overlay")
+
+            _ar_subsection_label("What ships")
+            publish_disabled = (
+                marker_path is None
+                or overlay_path_source is None
+                or not title_val
+            )
+            if publish_disabled:
+                missing: list[str] = []
+                if marker_path is None:
+                    missing.append("postcard design")
+                if overlay_path_source is None:
+                    missing.append("overlay video")
+                if not title_val:
+                    missing.append("experience title")
+                _ar_status_chip("warn", "Still needed · " + ", ".join(missing))
+            else:
+                chroma_display = effective_chroma or resolved_chroma_hex or "auto"
+                ship_rows: list[tuple[str, str]] = [
+                    ("Title", f"<code>{escape(title_val)}</code>"),
+                    ("Slug", f"<code>{escape(slug_preview)}</code>"),
+                    (
+                        "Serial",
+                        f"<code>#{int(st.session_state.get('ar_finalize_serial', 1) or 1)}</code>",
+                    ),
+                    ("Chroma", f"<code>{escape(chroma_display)}</code>"),
+                    (
+                        "Scale",
+                        f"<code>{plane_transform['scale_x']:.2f} × "
+                        f"{plane_transform['scale_y']:.2f}</code>",
+                    ),
+                    (
+                        "Offset",
+                        f"<code>{plane_transform['offset_x']:+.2f}, "
+                        f"{plane_transform['offset_y']:+.2f}, "
+                        f"{plane_transform['offset_z']:+.2f}</code>",
+                    ),
+                    (
+                        "Rotation",
+                        f"<code>{plane_transform['rotation_z']:+.1f}°</code>",
+                    ),
+                ]
+                _ar_ships_card(ship_rows)
+
+            if st.button(
+                "Publish to vizualizeronline.com",
+                key="ar_setup_publish_button",
+                type="primary",
+                width="stretch",
+                disabled=publish_disabled,
+            ):
+                try:
+                    effective_overlay_path = overlay_path_source
+                    user_chroma_override = str(
+                        st.session_state.get("ar_overlay_chroma_override", "") or ""
+                    ).strip()
+                    preview_effective = str(
+                        st.session_state.get("_ar_overlay_effective_chroma", "") or ""
+                    ).strip()
+                    publish_chroma_hex = _ar_resolve_overlay_chroma_hex(
+                        effective_overlay_path,
+                        explicit_hex=(
+                            user_chroma_override
+                            or preview_effective
+                            or overlay_chroma_hex
+                            or None
+                        ),
+                    )
+
+                    with st.spinner("Registering postcard in the Vizualizer gallery..."):
+                        entry = eightwall_publish.add_experience_to_gallery(
+                            source_image=marker_path,
+                            overlay_source=effective_overlay_path,
+                            slug=title_val,
+                            title=title_val,
+                            chroma_hex=publish_chroma_hex,
+                            overlay_transform=_ar_overlay_transform_from_state(),
+                        )
+
+                    try:
+                        with st.spinner("Saving finalized front + back TIFFs..."):
+                            finalized_info = eightwall_publish.save_finalized_pair(
+                                slug=title_val,
+                                front_image=previews["front_with_qr"],
+                                back_image=previews["back_with_slogan"],
+                                base_front_image=previews.get("front_base"),
+                                base_back_image=previews.get("back_with_slogan"),
+                                slogan_image=previews.get("slogan_art"),
+                                qr_image=qr_image_cached if include_qr else None,
+                                metadata={
+                                    "slogan_text": str(
+                                        st.session_state.get("ar_finalize_slogan", "")
+                                    ).strip(),
+                                    "location_name": str(
+                                        st.session_state.get("ar_finalize_location", "")
+                                    ).strip(),
+                                    "serial_number": int(
+                                        st.session_state.get("ar_finalize_serial", 1) or 1
+                                    ),
+                                    "palette": list(previews["palette"]),
+                                    "include_qr": include_qr
+                                    and qr_image_cached is not None,
+                                    "qr_placement_mode": str(
+                                        st.session_state.get(
+                                            "ar_finalize_qr_placement", QR_PLACEMENT_AUTO
+                                        )
+                                    ),
+                                },
+                            )
+                        st.success(
+                            "Finalized pair saved: "
+                            f"`{Path(finalized_info['front_path']).name}` + "
+                            f"`{Path(finalized_info['back_path']).name}`"
+                        )
+                        st.session_state["ar_last_finalized_pair"] = finalized_info
+                    except Exception as fin_exc:
+                        st.warning(
+                            "Registration succeeded but saving the finalized pair "
+                            f"failed: {fin_exc}. The AR trigger still works."
+                        )
+
+                    if deploy_enabled:
+                        with st.spinner("Deploying gallery to Cloudflare Pages..."):
+                            public_url = eightwall_publish.deploy_gallery()
+                        st.success(
+                            f"Live at: {public_url} — every registered postcard "
+                            "scans to this URL."
+                        )
+                        try:
+                            eightwall_publish.generate_qr_png(
+                                public_url,
+                                eightwall_publish.gallery_qr_path(),
+                            )
+                        except Exception as qr_exc:
+                            st.warning(f"QR generation failed: {qr_exc}")
+                    else:
+                        st.success(
+                            f"Registered **{entry['title']}** in the gallery. "
+                            "Turn on Cloudflare deploy above to push it live."
+                        )
+                    st.session_state["ar_last_gallery_entry"] = entry
+                except eightwall_publish.ARPublishError as exc:
+                    st.error(str(exc))
+                except RuntimeError as exc:
+                    st.error(str(exc))
+                except Exception as exc:
+                    st.exception(exc)
+
+            st.caption("Published postcards live under the Library pill in the footer.")
+
+
 def render_png_converter_workspace() -> None:
     with st.container(border=True):
         render_section_heading("Workspace", "PNG converter", "")
         st.caption(
             "Convert final postcard design AI/PDF/TIFF files into PNG files under 2 MB. "
-            f"Output folder: `{PNG_OUTPUTS_DIR.resolve()}`"
+            f"Output folder: `{PNG_EXPORTS_DIR.resolve()}`"
         )
 
         final_design_records = list_convertible_tiff_records()
@@ -2924,20 +12721,25 @@ def render_png_converter_workspace() -> None:
                 width="stretch",
                 disabled=not final_design_records,
             ):
-                progress_bar = st.progress(0, text="Starting bulk PNG conversion...")
-                status_placeholder = st.empty()
-                result = convert_png_records_bulk(final_design_records, progress_bar, status_placeholder)
-                st.session_state.latest_png_bulk_conversion = result
-                progress_bar.progress(1.0, text="Bulk PNG conversion complete")
-                if result["failed_count"]:
-                    st.warning(
-                        f"Converted {result['converted_count']} of {result['total_count']} files. "
-                        f"{result['failed_count']} file(s) failed."
+                def _run_png_bulk_final_work() -> None:
+                    progress_bar = st.progress(0, text="Starting bulk PNG conversion...")
+                    status_placeholder = st.empty()
+                    result = convert_png_records_bulk(
+                        final_design_records, progress_bar, status_placeholder
                     )
-                else:
-                    st.success(
-                        f"Converted all {result['converted_count']} files to PNG under 2 MB."
-                    )
+                    st.session_state.latest_png_bulk_conversion = result
+                    progress_bar.progress(1.0, text="Bulk PNG conversion complete")
+                    if result["failed_count"]:
+                        st.warning(
+                            f"Converted {result['converted_count']} of {result['total_count']} files. "
+                            f"{result['failed_count']} file(s) failed."
+                        )
+                    else:
+                        st.success(
+                            f"Converted all {result['converted_count']} files to PNG under 2 MB."
+                        )
+
+                schedule_image_generation_dialog(_run_png_bulk_final_work)
         with bulk_columns[1]:
             if st.button(
                 "Convert all created TIFFs to PNG",
@@ -2945,20 +12747,25 @@ def render_png_converter_workspace() -> None:
                 width="stretch",
                 disabled=not all_created_tiff_records,
             ):
-                progress_bar = st.progress(0, text="Starting bulk TIFF conversion...")
-                status_placeholder = st.empty()
-                result = convert_png_records_bulk(all_created_tiff_records, progress_bar, status_placeholder)
-                st.session_state.latest_png_bulk_conversion = result
-                progress_bar.progress(1.0, text="Bulk TIFF conversion complete")
-                if result["failed_count"]:
-                    st.warning(
-                        f"Converted {result['converted_count']} of {result['total_count']} TIFFs. "
-                        f"{result['failed_count']} file(s) failed."
+                def _run_png_bulk_tiff_work() -> None:
+                    progress_bar = st.progress(0, text="Starting bulk TIFF conversion...")
+                    status_placeholder = st.empty()
+                    result = convert_png_records_bulk(
+                        all_created_tiff_records, progress_bar, status_placeholder
                     )
-                else:
-                    st.success(
-                        f"Converted all {result['converted_count']} TIFFs to PNG under 2 MB."
-                    )
+                    st.session_state.latest_png_bulk_conversion = result
+                    progress_bar.progress(1.0, text="Bulk TIFF conversion complete")
+                    if result["failed_count"]:
+                        st.warning(
+                            f"Converted {result['converted_count']} of {result['total_count']} TIFFs. "
+                            f"{result['failed_count']} file(s) failed."
+                        )
+                    else:
+                        st.success(
+                            f"Converted all {result['converted_count']} TIFFs to PNG under 2 MB."
+                        )
+
+                schedule_image_generation_dialog(_run_png_bulk_tiff_work)
 
         count_columns = st.columns([1, 1], gap="large")
         count_columns[0].caption(f"Final design files available: `{len(final_design_records)}`")
@@ -2966,7 +12773,7 @@ def render_png_converter_workspace() -> None:
 
         latest_bulk = st.session_state.latest_png_bulk_conversion
         if latest_bulk:
-            with st.expander("Latest bulk conversion results", expanded=bool(latest_bulk.get("failed_count"))):
+            with st.expander("Bulk results", expanded=bool(latest_bulk.get("failed_count"))):
                 st.caption(f"Output folder: `{latest_bulk['output_folder']}`")
                 st.write(
                     f"Converted: {latest_bulk['converted_count']} / {latest_bulk['total_count']} | "
@@ -2993,19 +12800,22 @@ def render_png_converter_workspace() -> None:
             )
             selected_final_record = final_lookup[selected_final_id]
             if st.button("Convert selected final design", type="primary", width="stretch"):
-                try:
-                    selected_path = Path(selected_final_record["path"])
-                    output_path = build_unique_png_output_path(selected_path)
-                    result = convert_tiff_to_png_under_limit(selected_path, output_path)
-                    st.session_state.latest_png_conversion = result
-                    st.session_state.status_message = f"PNG saved to {result['output_path']}"
-                    st.session_state.status_level = "success"
-                    st.success(st.session_state.status_message)
-                    st.rerun()
-                except Exception as exc:
-                    st.session_state.status_message = f"PNG conversion failed: {exc}"
-                    st.session_state.status_level = "error"
-                    st.error(st.session_state.status_message)
+                def _run_png_single_final_work() -> None:
+                    try:
+                        selected_path = Path(selected_final_record["path"])
+                        output_path = build_unique_png_output_path(selected_path)
+                        result = convert_tiff_to_png_under_limit(selected_path, output_path)
+                        st.session_state.latest_png_conversion = result
+                        st.session_state.status_message = f"PNG saved to {result['output_path']}"
+                        st.session_state.status_level = "success"
+                        st.success(st.session_state.status_message)
+                        st.rerun()
+                    except Exception as exc:
+                        st.session_state.status_message = f"PNG conversion failed: {exc}"
+                        st.session_state.status_level = "error"
+                        st.error(st.session_state.status_message)
+
+                schedule_image_generation_dialog(_run_png_single_final_work)
         else:
             st.info("No final design AI/PDF/TIFF files were found.")
 
@@ -3024,19 +12834,22 @@ def render_png_converter_workspace() -> None:
             )
             selected_created_tiff_record = all_tiff_lookup[selected_all_tiff_id]
             if st.button("Convert selected created TIFF", type="secondary", width="stretch"):
-                try:
-                    selected_path = Path(selected_created_tiff_record["path"])
-                    output_path = build_unique_png_output_path(selected_path)
-                    result = convert_tiff_to_png_under_limit(selected_path, output_path)
-                    st.session_state.latest_png_conversion = result
-                    st.session_state.status_message = f"PNG saved to {result['output_path']}"
-                    st.session_state.status_level = "success"
-                    st.success(st.session_state.status_message)
-                    st.rerun()
-                except Exception as exc:
-                    st.session_state.status_message = f"PNG conversion failed: {exc}"
-                    st.session_state.status_level = "error"
-                    st.error(st.session_state.status_message)
+                def _run_png_single_created_tiff_work() -> None:
+                    try:
+                        selected_path = Path(selected_created_tiff_record["path"])
+                        output_path = build_unique_png_output_path(selected_path)
+                        result = convert_tiff_to_png_under_limit(selected_path, output_path)
+                        st.session_state.latest_png_conversion = result
+                        st.session_state.status_message = f"PNG saved to {result['output_path']}"
+                        st.session_state.status_level = "success"
+                        st.success(st.session_state.status_message)
+                        st.rerun()
+                    except Exception as exc:
+                        st.session_state.status_message = f"PNG conversion failed: {exc}"
+                        st.session_state.status_level = "error"
+                        st.error(st.session_state.status_message)
+
+                schedule_image_generation_dialog(_run_png_single_created_tiff_work)
         else:
             st.info("No created TIFF files were found.")
 
@@ -3074,7 +12887,6 @@ def render_png_converter_workspace() -> None:
                 f"Saved under 2 MB: {latest_conversion['output_size_bytes'] / (1024 * 1024):.2f} MB"
             )
 
-
 def get_mode_copy(generation_mode: str) -> tuple[str, str, str]:
     if generation_mode == "Create Variations":
         return (
@@ -3090,33 +12902,76 @@ def get_mode_copy(generation_mode: str) -> tuple[str, str, str]:
             "local crop, resize, validation, and export pipeline.",
             "Apply edit",
         )
+    if generation_mode == "From Library":
+        return (
+            "Convert a library design to screen print",
+            "Pick any postcard from Final Postcard Designs, optionally add conversion "
+            "instructions, and generate a screen-print-ready artwork plate.",
+            "Generate screen print",
+        )
+    if generation_mode == "Redesign":
+        return (
+            "Redesign an old sticker",
+            "Upload a previous sticker design, describe what you want changed or refreshed, "
+            "and generate a new version that keeps the same concept.",
+            "Generate redesign",
+        )
+    _pt = _session_product_type()
+    if is_sticker_product(_pt):
+        _product_label = "sticker"
+    elif is_screen_print_product(_pt):
+        _product_label = "screen print"
+    else:
+        _product_label = "postcard"
     return (
-        "Create a fresh postcard design",
+        f"Create a fresh {_product_label} design",
         "Start from a prompt, combine it with the style system, and generate one or more "
         "source images before local TIFF processing.",
-        "Generate postcard artwork",
+        f"Generate {_product_label} artwork",
     )
 
 
 def initialize_session_state() -> None:
+    if st.session_state.get("_session_defaults_applied"):
+        if is_screen_print_product(st.session_state.get("product_type")):
+            if st.session_state.get("workspace_page") in (
+                POSTCARD_BACK_WORKSPACE,
+                PNG_CONVERTER_WORKSPACE,
+            ):
+                st.session_state.workspace_page = FRONT_ARTWORK_WORKSPACE
+        _vck = st.session_state.get("video_chroma_key_color", "")
+        if _vck and _vck not in CHROMA_KEY_OPTIONS:
+            st.session_state.video_chroma_key_color = next(iter(CHROMA_KEY_OPTIONS.keys()))
+        return
+
     defaults = {
         "media_mode": "Image",
-        "video_model_label": "Sora 2",
-        "video_duration_seconds": VIDEO_DURATION_OPTIONS[0],
-        "video_motion_intensity": "Medium",
-        "video_camera_motion": "None",
-        "video_chroma_key_color": "Green",
+        "product_type": "Postcard",
+        "calm_mode": False,
+        "fancy_cursor": False,  # perf: opt-in; see magnetic-cursor script
+        "video_model_label": "Grok Video",
+        "video_duration_seconds": max(
+            get_video_duration_options_for_model(
+                get_video_model_by_label("Grok Video")
+            )
+        ),
+        "video_motion_intensity": "High",
+        "video_camera_motion": "None",  # kept for backward compat with saved metadata
+        "video_chroma_key_color": "Super light gray",
         "video_resolution": "720p",
         "video_output_size": "1280x720",
         "video_loop_mode": False,
         "video_ar_safe_framing": True,
+        "video_export_transparent": True,
         "video_intense_ar_animation": False,
+        "video_interactive_breakout": False,
         "video_asset_type": "Postcard",
+        "sticker_remove_bg": True,
         "video_source_id": "",
         "video_prompt": "",
-        "video_edit_instructions": "",
         "video_extend_instructions": "",
-        "video_extend_seconds": 8,
+        "video_extend_seconds": 10,
+        "video_model_label_prev": "",
         "video_selected_animation_metadata_path": "",
         "video_director_prompt_transcript": "",
         "video_director_prompt_output": "",
@@ -3124,6 +12979,67 @@ def initialize_session_state() -> None:
         "video_director_prompt_audio_copy_path": "",
         "video_director_prompt_chunk_count": 0,
         "latest_video_run": None,
+        # ── Audio workspace ──────────────────────────────
+        "audio_source_mode": "From video gallery",
+        "audio_uploaded_video_path": "",
+        "audio_selected_video_meta_path": "",
+        "audio_analysis": {},
+        "audio_sfx_text": "",
+        "audio_sfx_duration": 10.0,
+        "audio_sfx_prompt_influence": 0.5,
+        "audio_sfx_loop": False,
+        "audio_voice_text": "",
+        "audio_voice_id": "JBFqnCBsd6RMkjVDRZzb",
+        "audio_voice_model": "eleven_v3",
+        "audio_voice_search": "",
+        "audio_music_text": "",
+        "audio_music_duration_sec": 15,
+        "audio_sfx_path": "",
+        "audio_voice_path": "",
+        "audio_music_path": "",
+        "audio_mixed_path": "",
+        "audio_final_video_path": "",
+        "audio_sfx_volume": 100,
+        "audio_sfx_bass": 0.0,
+        "audio_sfx_mid": 0.0,
+        "audio_sfx_treble": 0.0,
+        "audio_sfx_reverb": 0.0,
+        "audio_sfx_reverb_decay": 0.4,
+        "audio_sfx_pitch": 0.0,
+        "audio_sfx_pan": 0.0,
+        "audio_sfx_fade_in": 0.0,
+        "audio_sfx_fade_out": 0.0,
+        "audio_sfx_offset": 0.0,
+        "audio_voice_volume": 100,
+        "audio_voice_bass": 0.0,
+        "audio_voice_mid": 0.0,
+        "audio_voice_treble": 0.0,
+        "audio_voice_reverb": 0.0,
+        "audio_voice_reverb_decay": 0.4,
+        "audio_voice_pitch": 0.0,
+        "audio_voice_pan": 0.0,
+        "audio_voice_fade_in": 0.0,
+        "audio_voice_fade_out": 0.0,
+        "audio_voice_offset": 0.0,
+        "audio_music_volume": 60,
+        "audio_music_bass": 0.0,
+        "audio_music_mid": 0.0,
+        "audio_music_treble": 0.0,
+        "audio_music_reverb": 0.0,
+        "audio_music_reverb_decay": 0.4,
+        "audio_music_pitch": 0.0,
+        "audio_music_pan": 0.0,
+        "audio_music_fade_in": 0.0,
+        "audio_music_fade_out": 0.0,
+        "audio_music_offset": 0.0,
+        "audio_master_volume": 100,
+        "audio_master_normalize": True,
+        "audio_master_compress": False,
+        "audio_master_compress_threshold": -20.0,
+        "audio_master_compress_ratio": 4.0,
+        "audio_lipsync_segments": [],
+        "audio_lipsync_path": "",
+        "audio_lipsync_sensitivity": 0.12,
         "workspace_page": FRONT_ARTWORK_WORKSPACE,
         "generation_mode": "New",
         "prompt_preset": DEFAULT_PROMPT_PRESET,
@@ -3132,16 +13048,21 @@ def initialize_session_state() -> None:
         "style_preset": DEFAULT_STYLE_PRESET,
         "project_name": "",
         "template_selection": NO_TEMPLATE_LABEL,
-        "style_template_selection": NO_CUSTOM_STYLE_TEMPLATE_LABEL,
         "batch_mode": False,
         "batch_count": BATCH_OPTIONS[0],
         "allow_overwrite": False,
         "variation_instructions": "",
         "variation_strength": VARIATION_STRENGTH_LABELS[0],
         "edit_instructions": "",
+        "library_conversion_instructions": "",
+        "library_selected_code": "",
+        "redesign_instructions": "",
+        "redesign_uploaded_path": "",
+        "sticker_shape": "Circle",
         RECENT_IMAGE_SELECTION_KEY: "",
         RECENT_IMAGE_WIDGET_KEY: "",
         "show_design_gallery": False,
+        "show_video_gallery": False,
         "gallery_bookmarked_only": False,
         "gallery_search": "",
         "right_gallery_search": "",
@@ -3150,6 +13071,9 @@ def initialize_session_state() -> None:
         "status_level": "info",
         "latest_run": None,
         "back_project_name": "",
+        "back_postcard_source_mode": "library",
+        "back_uploaded_postcard_path": "",
+        "back_uploaded_original_name": "",
         "back_selected_postcard_code": "",
         "back_location_name": "New York",
         "back_slogan": "",
@@ -3186,6 +13110,8 @@ def initialize_session_state() -> None:
         "latest_back_run": None,
         "latest_final_pair_run": None,
         "qr_source_type": "Final slogan exports",
+        "qr_uploaded_front_path": "",
+        "qr_uploaded_front_original_name": "",
         "qr_selected_final_front_id": "",
         "qr_selected_postcard_code": "",
         "qr_bottom_text": "",
@@ -3205,6 +13131,32 @@ def initialize_session_state() -> None:
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
+
+    if is_screen_print_product(st.session_state.get("product_type")):
+        if st.session_state.workspace_page in (
+            POSTCARD_BACK_WORKSPACE,
+            PNG_CONVERTER_WORKSPACE,
+        ):
+            st.session_state.workspace_page = FRONT_ARTWORK_WORKSPACE
+
+    _legacy_chroma = {
+        "Clear": "Super light gray",
+        "Green": "Green screen",
+        "Purple": "Purple screen",
+        "Blue": "Blue screen",
+        "Red": "Red screen",
+        "Yellow": "Yellow screen",
+        "Gray": "Gray screen",
+        "Black": "Black screen",
+        "White": "White screen",
+    }
+    _vck = st.session_state.get("video_chroma_key_color", "")
+    if _vck in _legacy_chroma:
+        st.session_state.video_chroma_key_color = _legacy_chroma[_vck]
+    elif _vck not in CHROMA_KEY_OPTIONS:
+        st.session_state.video_chroma_key_color = next(iter(CHROMA_KEY_OPTIONS.keys()))
+
+    st.session_state["_session_defaults_applied"] = True
 
 
 def reset_slogan_editor_controls(target: str) -> None:
@@ -3246,8 +13198,10 @@ def sync_prompt_with_preset() -> None:
     st.session_state.design_prompt = PROMPT_PRESETS[st.session_state.prompt_preset]
 
 
-def sync_style_with_category() -> None:
-    available_styles = get_style_names_for_category(st.session_state.style_category)
+def sync_style_with_design_template() -> None:
+    available_styles = get_style_names_for_design_template(
+        st.session_state.template_selection
+    )
     if st.session_state.style_preset not in available_styles:
         st.session_state.style_preset = available_styles[0]
 
@@ -3376,16 +13330,208 @@ def call_openai_with_retry(
     raise RuntimeError(f"{operation_label} failed before the request could start.")
 
 
-def generate_source_image(client: OpenAI, full_prompt: str, source_image_path: Path) -> None:
+VEO_HIGH_DEMAND_RETRY_DELAYS_SECONDS = [20, 45, 90]
+
+
+def _stringify_veo_error(error: Any) -> str:
+    if error is None:
+        return ""
+    if isinstance(error, dict):
+        return str(error)
+
+    code = getattr(error, "code", None)
+    message = getattr(error, "message", None)
+    if code is not None or message:
+        payload: dict[str, Any] = {}
+        if code is not None:
+            payload["code"] = code
+        if message:
+            payload["message"] = message
+        return str(payload)
+
+    return str(error)
+
+
+def _extract_veo_error_code(error: Any) -> int | None:
+    if isinstance(error, dict):
+        code = error.get("code")
+        return int(code) if isinstance(code, int) or str(code).isdigit() else None
+
+    code = getattr(error, "code", None)
+    if isinstance(code, int):
+        return code
+    if isinstance(code, str) and code.isdigit():
+        return int(code)
+    return None
+
+
+def _is_veo_quota_exhausted(error: Any) -> bool:
+    """True when the Gemini quota is genuinely used up (billing/plan limit, not a transient spike).
+
+    Quota exhaustion errors should NOT be retried — retrying wastes time and the
+    result will be the same until the quota resets or the plan is upgraded.
+    """
+    error_text = _stringify_veo_error(error).lower()
+    quota_markers = (
+        "check your plan",
+        "billing details",
+        "exceeded your current quota",
+        "upgrade your plan",
+    )
+    return any(marker in error_text for marker in quota_markers)
+
+
+def _is_retryable_veo_error(error: Any) -> bool:
+    if _is_veo_quota_exhausted(error):
+        return False
+    error_text = _stringify_veo_error(error).lower()
+    error_code = _extract_veo_error_code(error)
+    retryable_markers = (
+        "high demand",
+        "try again later",
+        "resource exhausted",
+        "temporarily unavailable",
+        "rate limit",
+    )
+    return error_code == 14 or any(marker in error_text for marker in retryable_markers)
+
+
+def _update_veo_retry_metadata(
+    metadata_payload: dict[str, Any] | None,
+    metadata_path: Path | None,
+    *,
+    attempt_number: int,
+    max_attempts: int,
+    error: Any,
+    status: str,
+) -> None:
+    if metadata_payload is None or metadata_path is None:
+        return
+    metadata_payload["video_status"] = status
+    metadata_payload["retry_attempt"] = attempt_number
+    metadata_payload["retry_max_attempts"] = max_attempts
+    metadata_payload["last_error"] = _stringify_veo_error(error)
+    save_generation_metadata(metadata_path, metadata_payload)
+
+
+def _run_google_video_operation_with_retry(
+    *,
+    create_operation: Callable[[], Any],
+    poll_operation: Callable[[Any], Any],
+    model_label: str,
+    action_label: str,
+    metadata_payload: dict[str, Any] | None = None,
+    metadata_path: Path | None = None,
+    timeout_seconds: int = 1800,
+) -> Any:
+    max_attempts = len(VEO_HIGH_DEMAND_RETRY_DELAYS_SECONDS) + 1
+    last_error_text = ""
+
+    for attempt_index in range(max_attempts):
+        try:
+            operation = create_operation()
+        except Exception as exc:
+            if _is_veo_quota_exhausted(exc):
+                raise RuntimeError(
+                    f"Your Gemini API quota has been exhausted (429 RESOURCE_EXHAUSTED). "
+                    f"This is a billing/plan limit — retrying will not help until the quota resets. "
+                    f"Options: (1) Wait for your quota to reset (usually midnight Pacific time), "
+                    f"(2) Check usage and limits at https://ai.dev/rate-limit, "
+                    f"(3) Upgrade your Gemini API plan at https://ai.google.dev/gemini-api/docs/rate-limits. "
+                    f"Original error: {_stringify_veo_error(exc)}"
+                ) from exc
+            if attempt_index < max_attempts - 1 and _is_retryable_veo_error(exc):
+                delay_seconds = VEO_HIGH_DEMAND_RETRY_DELAYS_SECONDS[attempt_index]
+                _update_veo_retry_metadata(
+                    metadata_payload,
+                    metadata_path,
+                    attempt_number=attempt_index + 1,
+                    max_attempts=max_attempts,
+                    error=exc,
+                    status="retrying",
+                )
+                emit_openai_status(
+                    f"{model_label} is under high demand. Waiting {delay_seconds}s before retrying {action_label.lower()}..."
+                )
+                time.sleep(delay_seconds)
+                last_error_text = _stringify_veo_error(exc)
+                continue
+            raise
+
+        operation_name = getattr(operation, "name", "") or getattr(operation, "id", "")
+        if metadata_payload is not None and metadata_path is not None:
+            metadata_payload["operation_name"] = operation_name
+            metadata_payload["video_status"] = "running"
+            save_generation_metadata(metadata_path, metadata_payload)
+
+        started_at = time.time()
+        while not getattr(operation, "done", False):
+            elapsed = format_elapsed_time(time.time() - started_at)
+            operation_label = f"`{operation_name}`" if operation_name else model_label
+            emit_openai_status(f"{action_label} {operation_label} is still working... ({elapsed})")
+            if time.time() - started_at > timeout_seconds:
+                raise RuntimeError(
+                    f"{action_label} is still running after 30 minutes. Try again with a shorter or lower-resolution clip."
+                )
+            time.sleep(10)
+            operation = poll_operation(operation)
+
+        operation_error = getattr(operation, "error", None)
+        if operation_error:
+            if _is_veo_quota_exhausted(operation_error):
+                raise RuntimeError(
+                    f"Your Gemini API quota has been exhausted (429 RESOURCE_EXHAUSTED). "
+                    f"This is a billing/plan limit — retrying will not help until the quota resets. "
+                    f"Options: (1) Wait for your quota to reset (usually midnight Pacific time), "
+                    f"(2) Check usage and limits at https://ai.dev/rate-limit, "
+                    f"(3) Upgrade your Gemini API plan at https://ai.google.dev/gemini-api/docs/rate-limits. "
+                    f"Original error: {_stringify_veo_error(operation_error)}"
+                )
+            if attempt_index < max_attempts - 1 and _is_retryable_veo_error(operation_error):
+                delay_seconds = VEO_HIGH_DEMAND_RETRY_DELAYS_SECONDS[attempt_index]
+                _update_veo_retry_metadata(
+                    metadata_payload,
+                    metadata_path,
+                    attempt_number=attempt_index + 1,
+                    max_attempts=max_attempts,
+                    error=operation_error,
+                    status="retrying",
+                )
+                emit_openai_status(
+                    f"{model_label} is under high demand. Waiting {delay_seconds}s before retrying {action_label.lower()}..."
+                )
+                time.sleep(delay_seconds)
+                last_error_text = _stringify_veo_error(operation_error)
+                continue
+            raise RuntimeError(f"{action_label} failed: {_stringify_veo_error(operation_error)}")
+
+        return operation
+
+    raise RuntimeError(
+        f"{model_label} is under high demand. The app retried {max_attempts} times but Google kept returning "
+        f"a capacity error. Last response: {last_error_text or 'unknown Veo capacity error'}. "
+        "Please wait a few minutes and try again, or switch to a different model."
+    )
+
+
+def generate_source_image(
+    client: OpenAI,
+    full_prompt: str,
+    source_image_path: Path,
+    transparent_bg: bool = False,
+) -> None:
+    kwargs: dict[str, Any] = dict(
+        model=OPENAI_IMAGE_MODEL,
+        prompt=full_prompt,
+        size=SOURCE_IMAGE_SIZE,
+        output_format="png",
+        quality="high",
+    )
+    if transparent_bg:
+        kwargs["background"] = "transparent"
     result = call_openai_with_retry(
         "Source image generation",
-        lambda: client.images.generate(
-            model=OPENAI_IMAGE_MODEL,
-            prompt=full_prompt,
-            size=SOURCE_IMAGE_SIZE,
-            output_format="png",
-            quality="high",
-        ),
+        lambda: client.images.generate(**kwargs),
     )
     source_image_path.write_bytes(extract_image_bytes(result))
 
@@ -3414,19 +13560,23 @@ def edit_source_image(
     edit_prompt: str,
     base_image_path: str | Path,
     source_image_path: Path,
+    transparent_bg: bool = False,
 ) -> None:
     with prepare_reference_image_file(base_image_path) as prepared_image_path:
         with prepared_image_path.open("rb") as base_image_file:
+            kwargs: dict[str, Any] = dict(
+                model=OPENAI_IMAGE_MODEL,
+                image=base_image_file,
+                prompt=edit_prompt,
+                size=SOURCE_IMAGE_SIZE,
+                output_format="png",
+                quality="high",
+            )
+            if transparent_bg:
+                kwargs["background"] = "transparent"
             result = call_openai_with_retry(
                 "Image edit",
-                lambda: client.images.edit(
-                    model=OPENAI_IMAGE_MODEL,
-                    image=base_image_file,
-                    prompt=edit_prompt,
-                    size=SOURCE_IMAGE_SIZE,
-                    output_format="png",
-                    quality="high",
-                ),
+                lambda: client.images.edit(**kwargs),
             )
     source_image_path.write_bytes(extract_image_bytes(result))
 
@@ -3503,8 +13653,20 @@ def prepare_reference_image_file(image_path: str | Path) -> Iterator[Path]:
         temp_path.unlink(missing_ok=True)
 
 
+def remove_sticker_background(image: Image.Image) -> Image.Image:
+    """Strip the background from a sticker image using rembg, returning RGBA."""
+    from rembg import remove as rembg_remove
+
+    rgba = image.convert("RGBA")
+    return rembg_remove(rgba)
+
+
 def load_preview_image(image_path: str | Path) -> Image.Image:
     with Image.open(image_path) as image:
+        if image.mode in ("RGBA", "LA"):
+            return image.copy()
+        if image.mode == "P" and "transparency" in image.info:
+            return image.convert("RGBA").copy()
         return image.convert("RGB").copy()
 
 
@@ -3539,12 +13701,14 @@ def build_slogan_graphic_signature(
     layout_mode: str,
     letter_spacing: str,
 ) -> str:
+    # Normalize so cache keys stay stable across runs (path casing, palette order, hex case).
+    normalized_palette = sorted(str(c).strip().upper() for c in palette)
     payload = {
         "postcard_code": selected_postcard.postcard_code,
         "title": selected_postcard.title,
-        "source_path": selected_postcard.source_path,
+        "source_path": str(Path(selected_postcard.source_path).resolve()),
         "slogan_text": " ".join(slogan_text.strip().split()),
-        "palette": list(palette),
+        "palette": normalized_palette,
         "layout_mode": layout_mode,
         "letter_spacing": letter_spacing,
     }
@@ -3776,15 +13940,17 @@ def update_slogan_position_from_click(
     preview_image: Image.Image,
     base_art: Image.Image,
     key: str,
+    display_width: int | None = None,
 ) -> None:
     if streamlit_image_coordinates is None:
         st.image(preview_image, width="stretch")
         st.caption("Install `streamlit-image-coordinates` to click directly on the preview.")
         return
 
+    cap = display_width if display_width is not None else SLOGAN_EDITOR_PREVIEW_WIDTH
     click_result = streamlit_image_coordinates(
         preview_image,
-        width=min(SLOGAN_EDITOR_PREVIEW_WIDTH, preview_image.width),
+        width=min(cap, preview_image.width),
         key=key,
         image_format="PNG",
     )
@@ -3833,10 +13999,11 @@ def render_slogan_preview_card(
 ) -> None:
     with st.container(border=True):
         st.markdown(f"**{title}**")
+        # Stretch fills each half-column; fixed-pixel streamlit_image_coordinates caused overflow.
         st.image(preview_image, width="stretch")
         st.caption(caption)
-        if slogan_art is not None:
-            with st.expander("Click to reposition", expanded=False):
+        if slogan_art is not None and streamlit_image_coordinates is not None:
+            with st.expander("Click map to nudge slogan", expanded=False):
                 update_slogan_position_from_click(
                     prefix=prefix,
                     anchor_box=anchor_box,
@@ -3844,7 +14011,12 @@ def render_slogan_preview_card(
                     preview_image=preview_image,
                     base_art=slogan_art,
                     key=f"{prefix}_slogan_click_target",
+                    display_width=SLOGAN_EDITOR_PREVIEW_WIDTH,
                 )
+        elif slogan_art is not None:
+            st.caption(
+                "Install `streamlit-image-coordinates` to nudge the slogan by clicking the map."
+            )
 
 
 def build_or_refresh_slogan_graphic(
@@ -4395,7 +14567,7 @@ def build_video_animation_prompt_from_transcript_locally(
     source_label = context.get("source_label", "selected design")
     motion_level = context.get("motion_intensity", "Medium")
     camera_motion = context.get("camera_motion", "None")
-    chroma_key_color = context.get("chroma_key_color", "Green")
+    chroma_key_color = context.get("chroma_key_color", "Super light gray")
     loop_note = (
         "Make the ending return naturally to the starting pose so the animation can loop smoothly."
         if context.get("loop_mode")
@@ -4574,6 +14746,132 @@ def render_video_director_prompt_builder(
     )
 
 
+_PREPARE_PROMPT_SYSTEM: dict[str, str] = {
+    "image_design": (
+        "You are a professional AI prompt engineer specializing in souvenir postcard artwork. "
+        "Rewrite the user's raw concept into a polished, specific prompt for an AI image generation model (OpenAI gpt-image-1). "
+        "Keep the user's original concept and intent intact, but make every detail concrete and vivid: "
+        "describe the exact subject, its pose and defining details; the scene, setting, and background elements; "
+        "the lighting quality, color palette, and mood; the visual style and composition approach. "
+        "Remove vague or ambiguous language. Write in the imperative, describing exactly what should appear in the image. "
+        "Output only the optimized prompt text — no explanations, no preamble, no quotes."
+    ),
+    "image_variation": (
+        "You are a professional AI prompt engineer. The user wants to create a variation of an existing souvenir postcard image. "
+        "Rewrite their raw variation instructions into precise, specific directions for an AI image variation model (OpenAI gpt-image-1). "
+        "Clearly specify what should change versus what must remain the same. "
+        "Be concrete about colors, composition, style elements, and subject details. "
+        "Replace vague language with specific visual terms. "
+        "Output only the optimized instructions — no explanations, no preamble."
+    ),
+    "image_edit": (
+        "You are a professional AI prompt engineer. The user wants to edit an existing souvenir postcard image. "
+        "Rewrite their raw edit instructions into a precise prompt for an AI image editing model (OpenAI gpt-image-1). "
+        "Clearly state what should change and exactly how it should look after the edit. "
+        "Specify what must be preserved and left unchanged. "
+        "Use concrete visual language: colors, shapes, textures, and positions. Remove ambiguous phrasing. "
+        "Output only the optimized edit instructions — no explanations, no preamble."
+    ),
+    "video_animation": (
+        "You are a professional AI prompt engineer specializing in short-form AI video animation for AR postcards. "
+        "Rewrite the user's raw animation idea into a director-ready prompt for an AI video generation model. "
+        "CRITICAL AR RULE: The postcard/sticker must be treated as a frozen, static plate — a fixed AR tracking anchor. "
+        "The camera must be completely locked (no zoom, no Ken Burns, no pan, no drift, no dolly, no scale change). "
+        "Only elements INSIDE the artwork or effects emerging from it may animate; the postcard rectangle itself "
+        "must never move, resize, rotate, reframe, or shift position on screen in any frame. "
+        "Describe what moves inside the artwork and what effects emerge, but always reinforce that the outer frame is static. "
+        "Include atmospheric detail: lighting changes, particle effects, water ripples, wind, glow, etc. "
+        "Use strong action verbs and be precise about timing ('at the opening frame', 'gradually over two seconds', 'at the peak'). "
+        "Remove vague language; make every element concrete and actionable for the model. "
+        "Keep the total prompt under 3500 characters to stay within API limits. "
+        "Output only the optimized animation prompt — no explanations, no preamble."
+    ),
+    "video_animation_seedance": (
+        "You are a prompt engineer specializing in ByteDance Seedance 2.0 image-to-video generation. "
+        "Seedance 2.0 is extremely literal and responsive — vague language causes drift and artifacts. "
+        "Rewrite the user's raw animation idea into a concise, structured Seedance 2.0 prompt.\n\n"
+        "CRITICAL RULES:\n"
+        "- Output MUST be 30-80 words maximum. Shorter is always better. One to two sentences often outperform paragraphs.\n"
+        "- Structure: Subject description → Action with pace/timing → Style with lighting/color.\n"
+        "- Use precise action verbs with duration and direction cues: "
+        "'slow ripple for 3 seconds', 'gentle drift leftward', 'subtle glow pulses twice'.\n"
+        "- Every motion MUST have pace, direction, and boundary. Unbounded motion causes drift.\n"
+        "- Pick ONE primary visual style and reinforce with 2-3 concrete cues "
+        "(e.g. 'cinematic, soft contrast, warm grade, filmic grain').\n"
+        "- End with 2-3 targeted constraints: "
+        "'no identity drift, no sudden zoom, no text overlays, maintain anatomy'.\n"
+        "- NEVER use vague words: 'cool', 'nice', 'interesting', 'come alive', 'magical', 'beautiful'. "
+        "Replace every one with a specific visual description.\n"
+        "- NEVER overload with multiple simultaneous complex actions. One primary motion plus one secondary max.\n"
+        "- DO NOT include any camera movement, AR framing, chroma key, or postcard lock instructions "
+        "— those are added automatically in a separate layer.\n"
+        "- Focus ONLY on what animates inside the artwork and what effects emerge from it.\n"
+        "- Add 'cinematic' or '4K' as a quality booster at the end.\n"
+        "- For smoother motion, prefer 'slow motion' phrasing over fast actions.\n\n"
+        "Output only the optimized animation direction — no explanations, no preamble, no quotes. "
+        "Keep it under 400 characters total."
+    ),
+}
+
+
+def optimize_prompt_for_ai(api_key: str, raw_prompt: str, context: str) -> str:
+    from openai import OpenAI as _OAI
+    client = _OAI(api_key=api_key)
+    system = _PREPARE_PROMPT_SYSTEM.get(context, _PREPARE_PROMPT_SYSTEM["image_design"])
+    is_seedance = context == "video_animation_seedance"
+    response = client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": raw_prompt},
+        ],
+        temperature=0.6 if is_seedance else 0.7,
+        max_tokens=200 if is_seedance else 600,
+    )
+    return (response.choices[0].message.content or "").strip()
+
+
+def render_prepare_prompt_controls(
+    field_key: str,
+    api_key: str,
+    context: str,
+) -> None:
+    if not st.button(
+        "✦ Prepare prompt",
+        key=f"{field_key}_prepare_prompt_btn",
+        width="stretch",
+        help=(
+            "Rewrites your prompt into a precise, AI-ready direction. "
+            "Human wording is cleaned up and every detail is made specific "
+            "so the model produces exactly what you have in mind."
+        ),
+    ):
+        return
+
+    raw = st.session_state.get(field_key, "").strip()
+    if not raw:
+        st.session_state.status_message = "Enter a prompt first, then click Prepare prompt."
+        st.session_state.status_level = "warning"
+        st.rerun()
+        return
+    if not api_key:
+        st.session_state.status_message = "OPENAI_API_KEY is required to use Prepare Prompt."
+        st.session_state.status_level = "error"
+        st.rerun()
+        return
+    try:
+        with st.spinner("Preparing prompt…"):
+            optimized = optimize_prompt_for_ai(api_key, raw, context)
+        st.session_state[get_pending_field_update_key(field_key)] = optimized
+        st.session_state.status_message = "Prompt prepared — ready to generate."
+        st.session_state.status_level = "success"
+        st.rerun()
+    except Exception as exc:
+        st.session_state.status_message = f"Prepare Prompt failed: {exc}"
+        st.session_state.status_level = "error"
+        st.rerun()
+
+
 def render_voice_input_controls(
     field_key: str,
     field_label: str,
@@ -4638,9 +14936,10 @@ def generate_source_image_from_references(
     full_prompt: str,
     reference_image_paths: list[Path],
     source_image_path: Path,
+    transparent_bg: bool = False,
 ) -> None:
     if not reference_image_paths:
-        generate_source_image(client, full_prompt, source_image_path)
+        generate_source_image(client, full_prompt, source_image_path, transparent_bg=transparent_bg)
         return
 
     with ExitStack() as stack:
@@ -4648,17 +14947,20 @@ def generate_source_image_from_references(
             stack.enter_context(reference_path.open("rb"))
             for reference_path in reference_image_paths
         ]
+        kwargs: dict[str, Any] = dict(
+            model=OPENAI_IMAGE_MODEL,
+            image=opened_files,
+            prompt=full_prompt,
+            size=SOURCE_IMAGE_SIZE,
+            output_format="png",
+            quality="high",
+            input_fidelity="high",
+        )
+        if transparent_bg:
+            kwargs["background"] = "transparent"
         result = call_openai_with_retry(
             "Reference-guided image generation",
-            lambda: client.images.edit(
-                model=OPENAI_IMAGE_MODEL,
-                image=opened_files,
-                prompt=full_prompt,
-                size=SOURCE_IMAGE_SIZE,
-                output_format="png",
-                quality="high",
-                input_fidelity="high",
-            ),
+            lambda: client.images.edit(**kwargs),
         )
 
     source_image_path.write_bytes(extract_image_bytes(result))
@@ -4929,48 +15231,17 @@ def render_reference_asset_slot() -> None:
 
 
 def build_design_template_options(
-    custom_templates: dict[str, str],
+    _custom_templates: dict[str, str],
 ) -> dict[str, dict[str, str]]:
-    options: dict[str, dict[str, str]] = {
-        NO_TEMPLATE_LABEL: {"name": "", "text": "", "source": "none"}
-    }
-
-    for name, text in BUILT_IN_DESIGN_TEMPLATES.items():
-        options[f"Built-in | {name}"] = {
-            "name": name,
-            "text": text,
+    """Fixed design templates; custom_templates kept for API compatibility (unused)."""
+    return {
+        label: {
+            "name": label,
+            "text": DESIGN_TEMPLATE_GUIDANCE[label],
             "source": "built_in",
         }
-
-    for name in sorted(custom_templates.keys(), key=str.lower):
-        options[f"Custom | {name}"] = {
-            "name": name,
-            "text": custom_templates[name],
-            "source": "custom",
-        }
-
-    return options
-
-
-def build_custom_style_template_options(
-    custom_style_templates: dict[str, str],
-) -> dict[str, dict[str, str]]:
-    options: dict[str, dict[str, str]] = {
-        NO_CUSTOM_STYLE_TEMPLATE_LABEL: {
-            "name": "",
-            "text": "",
-            "source": "none",
-        }
+        for label in get_design_template_names()
     }
-
-    for name in sorted(custom_style_templates.keys(), key=str.lower):
-        options[f"Custom Style | {name}"] = {
-            "name": name,
-            "text": custom_style_templates[name],
-            "source": "custom",
-        }
-
-    return options
 
 
 def get_effective_new_base_name(project_name: str, design_prompt: str) -> str:
@@ -5311,7 +15582,7 @@ def save_final_postcard_pair(
         selected_postcard,
         config.slogan_text,
     )
-    path_bundle = build_final_pair_paths(OUTPUTS_2_DIR, base_name)
+    path_bundle = build_final_pair_paths(FINAL_PAIRS_LEGACY_DIR, base_name)
     subject_hint = selected_postcard.title or selected_postcard.postcard_code
     progress = st.progress(0.0, text="Preparing final export...")
 
@@ -5572,7 +15843,7 @@ def render_latest_back_run(latest_back_run: dict[str, Any]) -> None:
             render_validation_panel(latest_back_run["validation"])
         with st.expander("Files in this folder", expanded=False):
             st.code("\n".join(latest_back_run["contained_files"]), language="text")
-        with st.expander("Postcard back metadata", expanded=False):
+        with st.expander("Metadata", expanded=False):
             st.json(latest_back_run["metadata"])
 
 
@@ -5600,9 +15871,9 @@ def render_latest_final_pair_run(latest_run: dict[str, Any]) -> None:
             value=latest_run["generation_folder_path"],
             disabled=True,
         )
-        with st.expander("Files in this final export", expanded=False):
+        with st.expander("Files", expanded=False):
             st.code("\n".join(latest_run["contained_files"]), language="text")
-        with st.expander("Final pair metadata", expanded=False):
+        with st.expander("Metadata", expanded=False):
             st.json(latest_run["metadata"])
 
 
@@ -5612,20 +15883,20 @@ def render_locked_color_swatches(colors: tuple[str, str, str]) -> None:
         column.markdown(
             f"""
             <div style="
-                border: 1px solid rgba(112, 230, 255, 0.16);
+                border: 1px solid rgba(201, 163, 71, 0.16);
                 border-radius: 14px;
-                background: linear-gradient(180deg, rgba(10, 18, 28, 0.96), rgba(8, 13, 21, 0.98));
+                background: linear-gradient(180deg, rgba(26, 23, 18, 0.96), rgba(15, 13, 8, 0.98));
                 padding: 0.55rem;
             ">
                 <div style="
                     height: 40px;
                     border-radius: 10px;
                     background: {color};
-                    border: 1px solid rgba(255, 255, 255, 0.10);
+                    border: 1px solid rgba(245, 239, 228, 0.10);
                     margin-bottom: 0.4rem;
                 "></div>
-                <div style="font-size: 0.72rem; color: #97adc1;">Color {index}</div>
-                <div style="font-size: 0.9rem; font-weight: 700; color: #f3f8ff;">{color.upper()}</div>
+                <div style="font-size: 0.72rem; color: #7a7265;">Color {index}</div>
+                <div style="font-size: 0.9rem; font-weight: 700; color: #f5efe4;">{color.upper()}</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -5636,36 +15907,76 @@ def render_postcard_back_workspace(api_key: str) -> None:
     render_section_heading("Workspace", "Postcard back", "")
     render_status_message()
 
-    design_dir, available_postcards = list_final_postcard_designs()
-    if not available_postcards:
-        missing_folder = (
-            str(design_dir.resolve())
-            if design_dir
-            else "Final Postcard Designs / finalpostcarddesigns"
-        )
-        st.error(
-            "No finished postcard designs were found. Add files like `P1.ai`, `P2.ai`, "
-            f"or `P24.ai` inside `{missing_folder}` to enable automatic backing setup."
-        )
-        return
+    design_dir, library_postcards = list_final_postcard_designs()
 
-    postcard_lookup = {
-        postcard.postcard_code: postcard
-        for postcard in available_postcards
-    }
-    if (
-        not st.session_state.back_selected_postcard_code
-        or st.session_state.back_selected_postcard_code not in postcard_lookup
-    ):
-        st.session_state.back_selected_postcard_code = available_postcards[0].postcard_code
-
-    selected_code = st.selectbox(
-        "Select postcard",
-        options=[postcard.postcard_code for postcard in available_postcards],
-        format_func=lambda code: postcard_lookup[code].label,
-        key="back_selected_postcard_code",
+    st.radio(
+        "Postcard front source",
+        options=["library", "upload"],
+        format_func=lambda v: "Design library" if v == "library" else "Upload from computer",
+        key="back_postcard_source_mode",
+        horizontal=True,
+        help="Use the scanned library folder, or upload any front artwork file from Finder.",
     )
-    selected_postcard = postcard_lookup[selected_code]
+
+    selected_postcard: FinalPostcardDesign
+
+    if st.session_state.back_postcard_source_mode == "upload":
+        uploaded_front = st.file_uploader(
+            "Postcard front artwork",
+            type=None,
+            key="back_postcard_front_upload",
+            help="Any supported design file (e.g. PNG, TIFF, JPEG, AI, PDF).",
+        )
+        if uploaded_front is not None:
+            dest = _persist_user_upload_file(uploaded_front, "postcard_back", "front")
+            st.session_state.back_uploaded_postcard_path = str(dest)
+            st.session_state.back_uploaded_original_name = uploaded_front.name
+
+        up_path = str(st.session_state.get("back_uploaded_postcard_path", "") or "").strip()
+        if not up_path or not Path(up_path).exists():
+            missing_folder = (
+                str(design_dir.resolve())
+                if design_dir
+                else "Final Postcard Designs / finalpostcarddesigns"
+            )
+            st.info(
+                "Upload a front artwork file to continue, or switch to **Design library**. "
+                f"Library files live in `{missing_folder}`."
+            )
+            return
+
+        orig_name = str(st.session_state.get("back_uploaded_original_name", "") or Path(up_path).name)
+        selected_postcard = _final_postcard_design_from_upload(Path(up_path), orig_name)
+    else:
+        if not library_postcards:
+            missing_folder = (
+                str(design_dir.resolve())
+                if design_dir
+                else "Final Postcard Designs / finalpostcarddesigns"
+            )
+            st.error(
+                "No finished postcard designs were found in the library. Add files like `P1.ai`, `P2.ai`, "
+                f"or `P24.ai` inside `{missing_folder}`, or switch to **Upload from computer**."
+            )
+            return
+
+        postcard_lookup = {
+            postcard.postcard_code: postcard
+            for postcard in library_postcards
+        }
+        if (
+            not st.session_state.back_selected_postcard_code
+            or st.session_state.back_selected_postcard_code not in postcard_lookup
+        ):
+            st.session_state.back_selected_postcard_code = library_postcards[0].postcard_code
+
+        selected_code = st.selectbox(
+            "Select postcard",
+            options=[postcard.postcard_code for postcard in library_postcards],
+            format_func=lambda code: postcard_lookup[code].label,
+            key="back_selected_postcard_code",
+        )
+        selected_postcard = postcard_lookup[selected_code]
 
     try:
         source_preview = load_postcard_design_preview(selected_postcard.source_path, max_side=620)
@@ -5713,7 +16024,7 @@ def render_postcard_back_workspace(api_key: str) -> None:
         f"{BACK_TARGET_DPI} DPI | {BORDER_WIDTH_INCHES:.3f} in border"
     )
     st.caption(
-        f"Final pair export folder: {OUTPUTS_2_DIR.resolve()} | saves one front TIFF and one back TIFF together"
+        f"Final pair export folder: {FINAL_PAIRS_LEGACY_DIR.resolve()} | saves one front TIFF and one back TIFF together"
     )
 
     config = PostcardBackConfig(
@@ -5749,32 +16060,73 @@ def render_postcard_back_workspace(api_key: str) -> None:
     )
 
     if refresh_art_clicked:
-        try:
-            if not api_key:
-                raise RuntimeError(
-                    "OPENAI_API_KEY is missing. Add it to your environment before generating slogan art."
+        def _run_refresh_slogan_art_work() -> None:
+            try:
+                if not api_key:
+                    raise RuntimeError(
+                        "OPENAI_API_KEY is missing. Add it to your environment before generating slogan art."
+                    )
+                if not config.slogan_text:
+                    raise RuntimeError("Add the slogan before generating slogan art.")
+                status_placeholder = st.empty()
+                with openai_status_updates(lambda message: status_placeholder.warning(message)):
+                    build_or_refresh_slogan_graphic(
+                        api_key=api_key,
+                        selected_postcard=selected_postcard,
+                        slogan_text=config.slogan_text,
+                        palette=auto_border_colors,
+                        layout_mode=st.session_state.back_slogan_layout_mode,
+                        letter_spacing=st.session_state.back_slogan_letter_spacing,
+                        variant_count=int(st.session_state.back_slogan_variant_count),
+                        force=True,
+                    )
+                apply_default_back_slogan_placement()
+                st.session_state.status_message = (
+                    "Slogan art refreshed. Choose a slogan option, then adjust the front and back previews."
                 )
-            if not config.slogan_text:
-                raise RuntimeError("Add the slogan before generating slogan art.")
-            status_placeholder = st.empty()
-            with openai_status_updates(lambda message: status_placeholder.warning(message)):
-                build_or_refresh_slogan_graphic(
-                    api_key=api_key,
-                    selected_postcard=selected_postcard,
-                    slogan_text=config.slogan_text,
-                    palette=auto_border_colors,
-                    layout_mode=st.session_state.back_slogan_layout_mode,
-                    letter_spacing=st.session_state.back_slogan_letter_spacing,
-                    variant_count=int(st.session_state.back_slogan_variant_count),
-                    force=True,
-                )
-            apply_default_back_slogan_placement()
-            st.session_state.status_message = "Slogan art refreshed. Choose a slogan option, then adjust the front and back previews."
-            st.session_state.status_level = "success"
-        except Exception as exc:
-            st.session_state.status_message = f"Slogan art failed: {exc}"
-            st.session_state.status_level = "error"
-            st.error(st.session_state.status_message)
+                st.session_state.status_level = "success"
+            except Exception as exc:
+                st.session_state.status_message = f"Slogan art failed: {exc}"
+                st.session_state.status_level = "error"
+                st.error(st.session_state.status_message)
+
+        schedule_image_generation_dialog(_run_refresh_slogan_art_work)
+
+
+def render_postcard_back_results(api_key: str) -> None:
+    _, library_postcards = list_final_postcard_designs()
+    mode = st.session_state.get("back_postcard_source_mode", "library")
+
+    if mode == "upload":
+        up_path = str(st.session_state.get("back_uploaded_postcard_path", "") or "").strip()
+        if not up_path or not Path(up_path).exists():
+            return
+        orig_name = str(st.session_state.get("back_uploaded_original_name", "") or Path(up_path).name)
+        selected_postcard = _final_postcard_design_from_upload(Path(up_path), orig_name)
+    else:
+        if not library_postcards:
+            return
+        postcard_lookup = {
+            postcard.postcard_code: postcard
+            for postcard in library_postcards
+        }
+        selected_code = st.session_state.get("back_selected_postcard_code", "")
+        if selected_code not in postcard_lookup:
+            return
+        selected_postcard = postcard_lookup[selected_code]
+
+    try:
+        base_front_preview = load_processed_front_base_preview(selected_postcard.source_path)
+        auto_border_colors = extract_primary_colors_from_design(selected_postcard.source_path)
+    except Exception:
+        return
+
+    config = PostcardBackConfig(
+        location_name=st.session_state.get("back_location_name", "").strip(),
+        slogan_text=st.session_state.get("back_slogan", "").strip(),
+        serial_number=selected_postcard.serial_number,
+        border_colors=auto_border_colors,
+    )
 
     current_slogan_signature = ""
     cached_slogan_art: Image.Image | None = None
@@ -5793,30 +16145,12 @@ def render_postcard_back_workspace(api_key: str) -> None:
                 record["id"] for record in variant_records
             }:
                 st.session_state.back_slogan_selected_variant_id = variant_records[0]["id"]
-            st.radio(
-                "Selected slogan option",
-                options=[record["id"] for record in variant_records],
-                key="back_slogan_selected_variant_id",
-                horizontal=True,
-                format_func=lambda variant_id: next(
-                    (
-                        record["label"]
-                        for record in variant_records
-                        if record["id"] == variant_id
-                    ),
-                    variant_id,
-                ),
-            )
         cached_slogan_art = load_cached_slogan_graphic(current_slogan_signature)
 
     cached_signature = st.session_state.get("back_slogan_graphic_signature", "")
     has_stale_slogan_art = bool(st.session_state.get("back_slogan_graphic_bytes")) and (
         bool(current_slogan_signature) and cached_signature != current_slogan_signature
     )
-    if has_stale_slogan_art:
-        st.warning("Slogan text or layout changed. Refresh slogan art to preview the updated version.")
-    elif config.slogan_text and cached_slogan_art is None:
-        st.info("Generate slogan art first, then click the front or back preview to position it.")
 
     front_edit_plan = plan_front_slogan_edit(
         base_front_preview,
@@ -5852,100 +16186,8 @@ def render_postcard_back_workspace(api_key: str) -> None:
         slogan_placement=back_settings if cached_slogan_art is not None else None,
     )
 
-    latest_pair_run = st.session_state.get("latest_final_pair_run")
-    latest_pair_metadata = latest_pair_run.get("metadata", {}) if latest_pair_run else {}
-    latest_pair_postcard = (
-        latest_pair_metadata.get("selected_postcard_design", {}).get("postcard_code")
-        if latest_pair_metadata
-        else None
-    )
-    latest_pair_slogan = (
-        latest_pair_metadata.get("postcard_back_config", {}).get("slogan_text", "").strip()
-        if latest_pair_metadata
-        else ""
-    )
-    if (
-        latest_pair_run
-        and latest_pair_postcard == selected_postcard.postcard_code
-        and latest_pair_slogan == config.slogan_text.strip()
-    ):
-        render_section_heading("Generated result", "Latest generated artwork", "")
-        latest_preview_columns = st.columns(2, gap="large")
-        latest_preview_columns[0].image(
-            load_preview_image(latest_pair_run["front_path"]),
-            caption="Latest generated front artwork",
-            width="stretch",
-        )
-        latest_preview_columns[1].image(
-            load_preview_image(latest_pair_run["back_path"]),
-            caption="Latest generated postcard back",
-            width="stretch",
-        )
+    has_slogan_art = cached_slogan_art is not None
 
-    render_section_heading("Editor", "Slogan placement", "")
-    if cached_slogan_art is not None:
-        with st.expander("Show generated slogan art", expanded=False):
-            st.image(cached_slogan_art, caption="Transparent slogan art", width="stretch")
-            selected_variant_record = (
-                get_selected_slogan_variant_record(current_slogan_signature)
-                if current_slogan_signature
-                else None
-            )
-            selected_slogan_bytes = (
-                selected_variant_record["bytes"]
-                if selected_variant_record is not None
-                else st.session_state.get("back_slogan_graphic_bytes", b"")
-            )
-            selected_variant_label = (
-                selected_variant_record.get("label", "selected")
-                if selected_variant_record is not None
-                else "selected"
-            )
-            if selected_slogan_bytes:
-                st.download_button(
-                    "Download slogan PNG",
-                    data=selected_slogan_bytes,
-                    file_name=build_slogan_download_filename(
-                        selected_postcard,
-                        config.slogan_text,
-                        selected_variant_label,
-                    ),
-                    mime="image/png",
-                    key="download_selected_slogan_art",
-                    width="stretch",
-                )
-    if len(variant_records) > 1:
-        with st.expander("Slogan options", expanded=False):
-            option_columns = st.columns(min(4, len(variant_records)), gap="medium")
-            for index, record in enumerate(variant_records):
-                with option_columns[index % len(option_columns)]:
-                    with Image.open(BytesIO(record["bytes"])) as variant_image:
-                        st.image(
-                            variant_image.convert("RGBA"),
-                            caption=record["label"],
-                            width="stretch",
-                        )
-                    if st.button(
-                        f"Use {record['label']}",
-                        key=f"use_slogan_variant_{record['id']}",
-                        width="stretch",
-                    ):
-                        st.session_state.back_slogan_selected_variant_id = record["id"]
-                        sync_active_slogan_graphic_from_selected(current_slogan_signature)
-                        st.rerun()
-                    st.download_button(
-                        f"Download {record['label']}",
-                        data=record["bytes"],
-                        file_name=build_slogan_download_filename(
-                            selected_postcard,
-                            config.slogan_text,
-                            record["label"],
-                        ),
-                        mime="image/png",
-                        key=f"download_slogan_variant_{record['id']}",
-                        width="stretch",
-                    )
-    preview_columns = st.columns(2, gap="large")
     front_safe_box = None
     if front_edit_plan is not None:
         front_safe_box = get_front_slogan_safe_box(front_edit_plan)
@@ -5959,111 +16201,230 @@ def render_postcard_back_workspace(api_key: str) -> None:
     back_slogan_box = get_back_slogan_box(back_inner_rect, back_divider_y)
     back_slogan_movement_box = get_back_slogan_movement_box(back_inner_rect, back_divider_y)
 
-    with preview_columns[0]:
-        render_slogan_preview_card(
-            title="Front artwork preview",
-            preview_image=front_preview_image,
-            caption=(
-                "Click the artwork to reposition the slogan."
-                if cached_slogan_art is not None and front_safe_box is not None
-                else "Generate slogan art to unlock manual front placement."
-            ),
-            prefix="front",
-            anchor_box=front_safe_box or front_movement_box,
-            movement_box=front_movement_box,
-            slogan_art=cached_slogan_art if front_safe_box is not None else None,
-        )
-        if front_edit_plan:
-            st.caption(f"Safe zone: {front_edit_plan.region_description}")
-            with st.expander("Show front slogan safe zone", expanded=False):
+    if not has_slogan_art:
+        if has_stale_slogan_art:
+            st.warning(
+                "Slogan text, layout, or border colors no longer match the last generated artwork. "
+                "In the left panel, click **Generate / refresh slogan art** once to rebuild the transparent "
+                "PNG and update the front and back previews here."
+            )
+        elif config.slogan_text and cached_slogan_art is None:
+            st.info(
+                "In the left panel, click **Generate / refresh slogan art** to create the transparent "
+                "slogan PNG. It will appear here and on the front and back previews below."
+            )
+
+        base_preview_cols = st.columns(2, gap="medium")
+        with base_preview_cols[0]:
+            st.markdown("##### Front artwork preview")
+            with st.container(border=True):
                 st.image(
-                    create_front_slogan_edit_preview(base_front_preview, front_edit_plan),
-                    caption="Guide only",
+                    front_preview_image,
+                    caption="Base front (generate slogan art in the left panel to add the overlay).",
+                    width="stretch",
+                )
+        with base_preview_cols[1]:
+            st.markdown("##### Postcard back preview")
+            with st.container(border=True):
+                st.image(
+                    back_preview_image,
+                    caption="Base back (generate slogan art to preview the slogan on the back).",
                     width="stretch",
                 )
 
-    with preview_columns[1]:
-        render_slogan_preview_card(
-            title="Postcard back preview",
-            preview_image=back_preview_image,
-            caption=(
-                "Click the back preview to reposition the slogan."
-                if cached_slogan_art is not None
-                else "Generate slogan art to preview the matching back slogan."
-            ),
-            prefix="back",
-            anchor_box=back_slogan_box,
-            movement_box=back_slogan_movement_box,
-            slogan_art=cached_slogan_art,
+    else:
+        if has_stale_slogan_art:
+            st.warning(
+                "Slogan text, layout, or border colors changed. Click **Generate / refresh slogan art** "
+                "in the left panel to refresh the transparent PNG and these previews."
+            )
+
+        selected_variant_record = (
+            get_selected_slogan_variant_record(current_slogan_signature)
+            if current_slogan_signature
+            else None
+        )
+        selected_slogan_bytes = (
+            selected_variant_record["bytes"]
+            if selected_variant_record is not None
+            else st.session_state.get("back_slogan_graphic_bytes", b"")
+        )
+        selected_variant_label = (
+            selected_variant_record.get("label", "selected")
+            if selected_variant_record is not None
+            else "selected"
         )
 
-    if config.slogan_text:
-        control_tabs = st.tabs(["Front controls", "Back controls"])
-        with control_tabs[0]:
-            render_slogan_editor_controls("front", "Front artwork")
-        with control_tabs[1]:
-            render_slogan_editor_controls("back", "Postcard back")
+        _slogan_top_l, slogan_top_mid, _slogan_top_r = st.columns([1, 2.2, 1])
+        with slogan_top_mid:
+            st.markdown("##### Generated slogan (transparent)")
+            st.caption("PNG with alpha — composited on the front and back previews below.")
+            st.image(cached_slogan_art, caption="Transparent slogan artwork", width="stretch")
+            if selected_slogan_bytes:
+                st.download_button(
+                    "Download slogan PNG",
+                    data=selected_slogan_bytes,
+                    file_name=build_slogan_download_filename(
+                        selected_postcard,
+                        config.slogan_text,
+                        selected_variant_label,
+                    ),
+                    mime="image/png",
+                    key="download_selected_slogan_art",
+                    width="stretch",
+                )
+
+        if variant_records:
+            _r_pad, variant_row_mid, _r_pad2 = st.columns([1, 2.2, 1])
+            with variant_row_mid:
+                st.radio(
+                    "Selected slogan option",
+                    options=[record["id"] for record in variant_records],
+                    key="back_slogan_selected_variant_id",
+                    horizontal=True,
+                    format_func=lambda variant_id: next(
+                        (
+                            record["label"]
+                            for record in variant_records
+                            if record["id"] == variant_id
+                        ),
+                        variant_id,
+                    ),
+                )
+
+        st.divider()
+        st.markdown("##### Front and back with slogan")
+        st.caption("Placement controls are aligned under each preview.")
+        preview_columns = st.columns(2, gap="medium", vertical_alignment="top")
+        with preview_columns[0]:
+            render_slogan_preview_card(
+                title="Front artwork preview",
+                preview_image=front_preview_image,
+                caption=(
+                    "Click the artwork to reposition the slogan."
+                    if front_safe_box is not None
+                    else "Placement controls below."
+                ),
+                prefix="front",
+                anchor_box=front_safe_box or front_movement_box,
+                movement_box=front_movement_box,
+                slogan_art=cached_slogan_art if front_safe_box is not None else None,
+            )
+            if config.slogan_text:
+                render_slogan_editor_controls("front", "Front artwork")
+
+        with preview_columns[1]:
+            render_slogan_preview_card(
+                title="Postcard back preview",
+                preview_image=back_preview_image,
+                caption="Click the back preview to reposition the slogan.",
+                prefix="back",
+                anchor_box=back_slogan_box,
+                movement_box=back_slogan_movement_box,
+                slogan_art=cached_slogan_art,
+            )
+            if config.slogan_text:
+                render_slogan_editor_controls("back", "Postcard back")
+
+        if len(variant_records) > 1:
+            with st.expander("Slogan options", expanded=False):
+                option_columns = st.columns(min(4, len(variant_records)), gap="medium")
+                for index, record in enumerate(variant_records):
+                    with option_columns[index % len(option_columns)]:
+                        with Image.open(BytesIO(record["bytes"])) as variant_image:
+                            st.image(
+                                variant_image.convert("RGBA"),
+                                caption=record["label"],
+                                width="stretch",
+                            )
+                        if st.button(
+                            f"Use {record['label']}",
+                            key=f"use_slogan_variant_{record['id']}",
+                            width="stretch",
+                        ):
+                            st.session_state.back_slogan_selected_variant_id = record["id"]
+                            sync_active_slogan_graphic_from_selected(current_slogan_signature)
+                            st.rerun()
+                        st.download_button(
+                            f"Download {record['label']}",
+                            data=record["bytes"],
+                            file_name=build_slogan_download_filename(
+                                selected_postcard,
+                                config.slogan_text,
+                                record["label"],
+                            ),
+                            mime="image/png",
+                            key=f"download_slogan_variant_{record['id']}",
+                            width="stretch",
+                        )
 
     action_columns = st.columns(2, gap="medium")
-    if action_columns[0].button("Generate artwork to outputs2", type="primary", width="stretch"):
-        try:
-            if not api_key:
-                raise RuntimeError(
-                    "OPENAI_API_KEY is missing. Add it to your environment before generating the final postcard pair."
-                )
-            if not config.location_name:
-                raise RuntimeError("Add the postmark name before generating.")
-            if not config.slogan_text:
-                raise RuntimeError("Add the slogan before generating.")
-            save_final_postcard_pair(
-                api_key,
-                selected_postcard,
-                config,
-                slogan_layout_mode=st.session_state.back_slogan_layout_mode,
-                slogan_letter_spacing=st.session_state.back_slogan_letter_spacing,
-                front_slogan_placement=front_settings,
-                back_slogan_placement=back_settings,
-            )
-        except Exception as exc:
-            st.session_state.status_message = f"Final export failed: {exc}"
-            st.session_state.status_level = "error"
-
-    if action_columns[1].button("Save backing only to outputs", type="secondary", width="stretch"):
-        try:
-            if not config.location_name:
-                raise RuntimeError("Add the postmark name before generating.")
-            if not config.slogan_text:
-                raise RuntimeError("Add the slogan before generating.")
-            back_only_slogan_art = cached_slogan_art
-            if back_only_slogan_art is None:
+    if action_columns[0].button("Generate artwork (Updated Outputs)", type="primary", width="stretch"):
+        def _run_final_postcard_pair_work() -> None:
+            try:
                 if not api_key:
                     raise RuntimeError(
-                        "OPENAI_API_KEY is missing. Add it to your environment before generating slogan art."
+                        "OPENAI_API_KEY is missing. Add it to your environment before generating the final postcard pair."
                     )
-                with openai_status_updates(lambda message: st.warning(message)):
-                    back_only_slogan_art, _, _ = build_or_refresh_slogan_graphic(
-                        api_key=api_key,
-                        selected_postcard=selected_postcard,
-                        slogan_text=config.slogan_text,
-                        palette=auto_border_colors,
-                        layout_mode=st.session_state.back_slogan_layout_mode,
-                        letter_spacing=st.session_state.back_slogan_letter_spacing,
-                        variant_count=int(st.session_state.back_slogan_variant_count),
-                    )
-            save_postcard_back_design(
-                config,
-                selected_postcard=selected_postcard,
-                slogan_art=back_only_slogan_art,
-                slogan_placement=back_settings,
-                slogan_layout_mode=st.session_state.back_slogan_layout_mode,
-                slogan_letter_spacing=st.session_state.back_slogan_letter_spacing,
-            )
-        except Exception as exc:
-            st.session_state.status_message = f"Postcard back failed: {exc}"
-            st.session_state.status_level = "error"
+                if not config.location_name:
+                    raise RuntimeError("Add the postmark name before generating.")
+                if not config.slogan_text:
+                    raise RuntimeError("Add the slogan before generating.")
+                save_final_postcard_pair(
+                    api_key,
+                    selected_postcard,
+                    config,
+                    slogan_layout_mode=st.session_state.back_slogan_layout_mode,
+                    slogan_letter_spacing=st.session_state.back_slogan_letter_spacing,
+                    front_slogan_placement=front_settings,
+                    back_slogan_placement=back_settings,
+                )
+            except Exception as exc:
+                st.session_state.status_message = f"Final export failed: {exc}"
+                st.session_state.status_level = "error"
 
-    with st.expander("Recent postcard backs", expanded=False):
+        schedule_image_generation_dialog(_run_final_postcard_pair_work)
+
+    if action_columns[1].button("Save backing only (Updated Outputs)", type="secondary", width="stretch"):
+        def _run_backing_only_export_work() -> None:
+            try:
+                if not config.location_name:
+                    raise RuntimeError("Add the postmark name before generating.")
+                if not config.slogan_text:
+                    raise RuntimeError("Add the slogan before generating.")
+                back_only_slogan_art = cached_slogan_art
+                if back_only_slogan_art is None:
+                    if not api_key:
+                        raise RuntimeError(
+                            "OPENAI_API_KEY is missing. Add it to your environment before generating slogan art."
+                        )
+                    with openai_status_updates(lambda message: st.warning(message)):
+                        back_only_slogan_art, _, _ = build_or_refresh_slogan_graphic(
+                            api_key=api_key,
+                            selected_postcard=selected_postcard,
+                            slogan_text=config.slogan_text,
+                            palette=auto_border_colors,
+                            layout_mode=st.session_state.back_slogan_layout_mode,
+                            letter_spacing=st.session_state.back_slogan_letter_spacing,
+                            variant_count=int(st.session_state.back_slogan_variant_count),
+                        )
+                save_postcard_back_design(
+                    config,
+                    selected_postcard=selected_postcard,
+                    slogan_art=back_only_slogan_art,
+                    slogan_placement=back_settings,
+                    slogan_layout_mode=st.session_state.back_slogan_layout_mode,
+                    slogan_letter_spacing=st.session_state.back_slogan_letter_spacing,
+                )
+            except Exception as exc:
+                st.session_state.status_message = f"Postcard back failed: {exc}"
+                st.session_state.status_level = "error"
+
+        schedule_image_generation_dialog(_run_backing_only_export_work)
+
+    with st.expander("Recent backs", expanded=False):
         render_postcard_back_history()
+
 
 
 def serialize_validation(validation: Any) -> dict[str, Any]:
@@ -6129,6 +16490,8 @@ def execute_generation_run(
     metadata_context: dict[str, Any],
     reference_bundle: dict[str, Any] | None = None,
 ) -> None:
+    _is_sticker = is_sticker_product(_session_product_type())
+    _final_ext = ".png" if _is_sticker else ".tiff"
     (
         file_base,
         folder_name,
@@ -6137,10 +16500,11 @@ def execute_generation_run(
         metadata_path,
         timestamp,
     ) = build_generation_paths(
-        OUTPUTS_DIR,
+        primary_image_output_dir(_session_product_type()),
         base_name_input,
         batch_count,
         allow_overwrite=False,
+        final_extension=_final_ext,
     )
     saved_reference_assets, saved_reference_relative_paths = persist_reference_bundle(
         reference_bundle,
@@ -6161,8 +16525,27 @@ def execute_generation_run(
             )
         ):
             source_builder(client, path_set, index)
-        process_result = process_postcard_image(path_set.source_path, path_set.final_path)
-        validation = validate_output_image(path_set.final_path)
+        _tw, _th = artwork_target_pixels(_session_product_type())
+        if _is_sticker:
+            process_result = process_sticker_image(
+                path_set.source_path,
+                path_set.final_path,
+                target_width_px=_tw,
+                target_height_px=_th,
+                sticker_shape=_session_sticker_shape(),
+            )
+        else:
+            process_result = process_postcard_image(
+                path_set.source_path,
+                path_set.final_path,
+                target_width_px=_tw,
+                target_height_px=_th,
+            )
+        validation = validate_output_image(
+            path_set.final_path,
+            expected_width_px=_tw,
+            expected_height_px=_th,
+        )
         crop_settings = build_crop_settings(process_result.crop_box, crop_mode="auto")
         variations.append(
             create_variation_record(path_set, process_result, validation, crop_settings)
@@ -6221,11 +16604,11 @@ def execute_generation_run(
         "reference_video_count": metadata_context["reference_video_count"],
         "reference_text_count": metadata_context["reference_text_count"],
         "batch_count": batch_count,
+        "product_type": _session_product_type(),
+        "sticker_shape": _session_sticker_shape(),
         "output_filenames": [variation["final_filename"] for variation in variations],
         "output_paths": [variation["final_path"] for variation in variations],
-        "source_image_filenames": [
-            variation["source_filename"] for variation in variations
-        ],
+        "source_image_filenames": [variation["source_filename"] for variation in variations],
         "source_image_paths": [variation["source_path"] for variation in variations],
         "metadata_filename": metadata_path.name,
         "contained_files": contained_files,
@@ -6241,19 +16624,35 @@ def execute_generation_run(
         "variations": variations,
         "metadata": metadata_payload,
     }
-    st.session_state.status_message = (
-        f"Saved {batch_count} postcard TIFF file(s) and metadata successfully."
-    )
+    if _is_sticker:
+        st.session_state.status_message = (
+            f"Saved {batch_count} sticker source + PNG export(s) at 300 DPI and metadata. "
+            "Use crop controls to frame the design inside the die shape."
+        )
+    else:
+        st.session_state.status_message = (
+            f"Saved {batch_count} TIFF file(s) and metadata successfully."
+        )
     st.session_state.status_level = "success"
+    progress.progress(1.0, text="Generation complete.")
+    time.sleep(0.2)
+    progress.empty()
+    st.success(st.session_state.status_message)
 
 
 def get_recent_image_lookup() -> dict[str, dict[str, Any]]:
     recent_images = load_recent_image_records(
-        output_dir=OUTPUTS_DIR,
+        output_dir=(OUTPUTS_DIR, SCREEN_PRINT_OUTPUTS_DIR, STICKER_OUTPUTS_DIR, LEGACY_OUTPUTS_DIR),
         history_limit=None,
         image_limit=None,
     )
-    return {item["id"]: item for item in recent_images}
+    _pt = _session_product_type()
+    filtered = [
+        item
+        for item in recent_images
+        if item.get("product_type", "Postcard") == _pt
+    ]
+    return {item["id"]: item for item in filtered}
 
 
 def get_selected_recent_image(
@@ -6334,6 +16733,7 @@ def apply_crop_to_latest_run(
     latest_run = st.session_state.latest_run
     variation = latest_run["variations"][variation_index]
     source_size = tuple(variation["source_size"])
+    tw, th = _artwork_px_from_metadata(latest_run.get("metadata"))
 
     if crop_mode == "manual":
         crop_box = compute_adjusted_crop_box(
@@ -6341,6 +16741,8 @@ def apply_crop_to_latest_run(
             horizontal_offset_pct=horizontal_offset_pct,
             vertical_offset_pct=vertical_offset_pct,
             zoom_factor=zoom_factor,
+            target_width_px=tw,
+            target_height_px=th,
         )
     else:
         crop_box = None
@@ -6348,12 +16750,31 @@ def apply_crop_to_latest_run(
         vertical_offset_pct = 0.0
         zoom_factor = 1.0
 
-    process_result = process_postcard_image(
-        variation["source_path"],
+    if is_sticker_product(_session_product_type()):
+        _st_shape = (
+            (latest_run.get("metadata") or {}).get("sticker_shape") or _session_sticker_shape()
+        )
+        process_result = process_sticker_image(
+            variation["source_path"],
+            variation["final_path"],
+            crop_box=crop_box,
+            target_width_px=tw,
+            target_height_px=th,
+            sticker_shape=_st_shape,
+        )
+    else:
+        process_result = process_postcard_image(
+            variation["source_path"],
+            variation["final_path"],
+            crop_box=crop_box,
+            target_width_px=tw,
+            target_height_px=th,
+        )
+    validation = validate_output_image(
         variation["final_path"],
-        crop_box=crop_box,
+        expected_width_px=tw,
+        expected_height_px=th,
     )
-    validation = validate_output_image(variation["final_path"])
 
     variation["crop_box"] = list(process_result.crop_box)
     variation["cropped_size"] = list(process_result.cropped_size)
@@ -6378,42 +16799,10 @@ def apply_crop_to_latest_run(
     st.session_state.status_level = "success"
 
 
-def render_output_summary(latest_run: dict[str, Any]) -> None:
-    render_section_heading(
-        "Assets",
-        "Saved files",
-        "",
-    )
-    st.text_input(
-        "Folder",
-        value=latest_run["generation_folder_path"],
-        disabled=True,
-    )
-    st.text_input(
-        "Metadata",
-        value=latest_run["metadata_path"],
-        disabled=True,
-    )
-    with st.expander("Files in this folder", expanded=True):
-        st.code("\n".join(latest_run["contained_files"]), language="text")
-
-    for variation in latest_run["variations"]:
-        with st.container(border=True):
-            st.markdown(f"**Version {variation['version']}**")
-            st.code(
-                "\n".join(
-                    [
-                        f"Source PNG: {variation['source_filename']}",
-                        f"Source path: {variation['source_path']}",
-                        f"Final TIFF: {variation['final_filename']}",
-                        f"Final path: {variation['final_path']}",
-                    ]
-                ),
-                language="text",
-            )
-
-
-def render_validation_panel(validation: dict[str, Any]) -> None:
+def render_validation_panel(
+    validation: dict[str, Any],
+    product_type: str | None = None,
+) -> None:
     render_section_heading(
         "Validation",
         "Output check",
@@ -6437,35 +16826,71 @@ def render_validation_panel(validation: dict[str, Any]) -> None:
         language="text",
     )
 
+    _pt = (product_type or "").strip()
     if validation["is_valid"]:
-        st.success(
-            "Validated: "
-            f"{validation['expected_width_px']} x {validation['expected_height_px']} px, "
-            f"{validation['expected_dpi']} DPI, TIFF, RGB, TIFF LZW compression."
-        )
+        if is_sticker_product(_pt):
+            st.success(
+                "Validated: "
+                f"{validation['expected_width_px']} x {validation['expected_height_px']} px, "
+                f"{validation['expected_dpi']} DPI, PNG, die-cut shape applied."
+            )
+        else:
+            st.success(
+                "Validated: "
+                f"{validation['expected_width_px']} x {validation['expected_height_px']} px, "
+                f"{validation['expected_dpi']} DPI, TIFF, RGB, TIFF LZW compression."
+            )
     else:
         st.error("Validation failed. Review this export before production use.")
 
 
-def render_crop_editor(variation_index: int, variation: dict[str, Any]) -> None:
+def render_crop_editor(
+    variation_index: int,
+    variation: dict[str, Any],
+    latest_run_meta: dict[str, Any] | None = None,
+) -> None:
     key_prefix = ensure_crop_control_state(variation)
     source_size = tuple(variation["source_size"])
     current_horizontal = float(st.session_state[f"{key_prefix}_horizontal"])
     current_vertical = float(st.session_state[f"{key_prefix}_vertical"])
     current_zoom = float(st.session_state[f"{key_prefix}_zoom"])
+    tw, th = _artwork_px_from_metadata(st.session_state.get("latest_run", {}).get("metadata"))
 
     current_crop_box = compute_adjusted_crop_box(
         source_size,
         horizontal_offset_pct=current_horizontal,
         vertical_offset_pct=current_vertical,
         zoom_factor=current_zoom,
+        target_width_px=tw,
+        target_height_px=th,
     )
     saved_crop_box = tuple(variation["crop_box"])
     preview_overlay = create_crop_overlay_preview(
         variation["source_path"],
         current_crop_box,
+        target_width_px=tw,
+        target_height_px=th,
     )
-    crop_preview = create_processed_preview(variation["source_path"], current_crop_box)
+    crop_preview = create_processed_preview(
+        variation["source_path"],
+        current_crop_box,
+        target_width_px=tw,
+        target_height_px=th,
+    )
+    _meta = latest_run_meta or {}
+    _pt = (_meta.get("product_type") or _session_product_type() or "").strip()
+    if is_sticker_product(_pt):
+        _st_shape = _meta.get("sticker_shape") or st.session_state.get("sticker_shape", "Circle")
+        final_export_preview = apply_sticker_die_cut_mask(
+            crop_preview.convert("RGBA"),
+            _st_shape,
+        )
+        _right_caption = (
+            f"Sticker die-cut preview ({_st_shape}) — use sliders so subjects stay inside the shape"
+        )
+    else:
+        final_export_preview = crop_preview
+        _right_caption = "Final crop/export preview"
 
     render_section_heading(
         "Crop control",
@@ -6504,11 +16929,12 @@ def render_crop_editor(variation_index: int, variation: dict[str, Any]) -> None:
         st.image(preview_overlay, width="stretch")
 
     with preview_columns[1]:
-        st.markdown("**Final crop/export preview**")
-        st.image(crop_preview, width="stretch")
+        st.markdown(f"**{_right_caption}**")
+        st.image(final_export_preview, width="stretch")
 
     if current_crop_box != saved_crop_box:
-        st.info("The preview shows unsaved crop adjustments. Apply them to update the TIFF.")
+        _crop_fmt = "PNG" if is_sticker_product(_pt) else "TIFF"
+        st.info(f"The preview shows unsaved crop adjustments. Apply them to update the {_crop_fmt}.")
     else:
         current_mode = variation.get("crop_settings", {}).get("crop_mode", "auto")
         st.caption(f"Current saved crop mode: {current_mode}")
@@ -6535,14 +16961,6 @@ def render_crop_editor(variation_index: int, variation: dict[str, Any]) -> None:
 
 
 def render_latest_run(latest_run: dict[str, Any]) -> None:
-    with st.container(border=True):
-        render_section_heading(
-            "Review",
-            "Latest run",
-            "",
-        )
-        render_output_summary(latest_run)
-
     tabs = st.tabs(
         [f"Version {variation['version']}" for variation in latest_run["variations"]]
     )
@@ -6550,14 +16968,32 @@ def render_latest_run(latest_run: dict[str, Any]) -> None:
         with tab:
             crop_column, validation_column = st.columns([1.45, 1], gap="large")
             with crop_column:
+                if variation.get("subject_path") and variation.get("background_path"):
+                    component_columns = st.columns(3, gap="medium")
+                    component_columns[0].image(
+                        load_preview_image(variation["background_path"]),
+                        caption="Background PNG",
+                        width="stretch",
+                    )
+                    with Image.open(variation["subject_path"]) as subject_preview:
+                        component_columns[1].image(
+                            subject_preview.convert("RGBA"),
+                            caption="Subject PNG",
+                            width="stretch",
+                        )
+                    component_columns[2].image(
+                        load_preview_image(variation["source_path"]),
+                        caption="Composite source",
+                        width="stretch",
+                    )
                 with st.container(border=True):
-                    render_crop_editor(index, variation)
+                    render_crop_editor(index, variation, latest_run_meta=latest_run.get("metadata"))
             with validation_column:
                 with st.container(border=True):
-                    render_validation_panel(variation["validation"])
-
-    with st.expander("Prompt metadata for this run", expanded=False):
-        st.json(latest_run["metadata"])
+                    render_validation_panel(
+                        variation["validation"],
+                        product_type=latest_run.get("metadata", {}).get("product_type"),
+                    )
 
 
 def render_recent_generation_gallery() -> None:
@@ -6610,7 +17046,7 @@ def render_recent_history() -> None:
             )
             st.caption(entry.get("generation_folder_path", ""))
             st.caption(", ".join(entry.get("output_filenames", [])))
-            with st.expander("Composed prompt", expanded=False):
+            with st.expander("Full prompt", expanded=False):
                 st.code(entry.get("final_composed_prompt", ""), language="text")
 
 
@@ -6671,82 +17107,278 @@ def render_recent_image_selector(
     return selected_item
 
 
+def render_brand_lab() -> None:
+    """Ephemeral preview surface for all Vizualize marks.
+
+    Accessed via the 'Brand' pill in the top bar (?page=brand-lab). Renders
+    every icon at three sizes, the wordmark on light + dark glass, the
+    monogram solo, all lockups, the looping signature, and a live placement
+    preview (top bar / boot / orb / favicon) that reflects the icon selected
+    via ?icon=<key>.
+    """
+    params = st.query_params
+    selected_icon = params.get("icon") or BRAND_PRIMARY_ICON
+    if selected_icon not in BRAND_ICON_REGISTRY:
+        selected_icon = BRAND_PRIMARY_ICON
+
+    back_href = "?mode=" + (st.session_state.get("media_mode") or "Image")
+
+    hero_signature = signature_animation(size=140)
+
+    icon_cards_html: list[str] = []
+    for key, label in BRAND_ICON_LABELS.items():
+        is_selected = "is-selected" if key == selected_icon else ""
+        card_href = f"?page=brand-lab&amp;icon={key}"
+        icon_cards_html.append(
+            f'<a href="{card_href}" target="_self" class="vz-lab-card {is_selected}">'
+            f'<div class="vz-lab-card-sizes">'
+            f'{brand_icon(key, size=16)}'
+            f'{brand_icon(key, size=40)}'
+            f'{brand_icon(key, size=72)}'
+            f'</div>'
+            f'<div class="vz-lab-card-label">{escape(label)}</div>'
+            f'</a>'
+        )
+    icon_grid_html = "".join(icon_cards_html)
+
+    wordmark_html = wordmark(size=44)
+    wordmark_dark = wordmark(size=44)
+
+    monogram_html = monogram(size=160)
+
+    lockup_rows_html: list[str] = []
+    for key, label in BRAND_ICON_LABELS.items():
+        lockup_html = lockup(icon=key, size=20)
+        lockup_rows_html.append(
+            f'<div class="vz-lab-lockup-row">'
+            f'<div class="vz-lab-card-label">{escape(label)} lockup</div>'
+            f'{lockup_html}'
+            f'</div>'
+        )
+    lockups_html = "".join(lockup_rows_html)
+
+    preview_lockup = lockup(icon=selected_icon, size=18)
+    preview_boot = signature_animation(size=120)
+    preview_orb_icon = brand_icon(selected_icon, size=180)
+    preview_fav_icon = brand_icon(selected_icon, size=28, animate=False)
+
+    st.markdown(
+        f'<div class="vz-lab-wrap">'
+        f'<a href="{back_href}" target="_self" class="vz-lab-back-link">&larr; Back to app</a>'
+        f'<div class="vz-lab-hero">{hero_signature}</div>'
+
+        f'<div class="vz-lab-section">'
+        f'<div class="vz-lab-section-title">Icons (click to select)</div>'
+        f'<div class="vz-lab-section-body">'
+        f'Seven candidate marks, each shown at 16 / 40 / 72 pixels. The selected '
+        f'mark drives the placement previews below. To make it the canonical one, '
+        f'change <code>BRAND_PRIMARY_ICON</code> near the top of app.py.'
+        f'</div>'
+        f'<div class="vz-lab-grid">{icon_grid_html}</div>'
+        f'</div>'
+
+        f'<div class="vz-lab-section">'
+        f'<div class="vz-lab-section-title">Wordmark</div>'
+        f'<div class="vz-lab-section-body">On light and dark glass — same SVG, duo gradient baked in.</div>'
+        f'<div class="vz-lab-preview-wrap">'
+        f'<div class="vz-lab-wordmark-panel is-light">{wordmark_html}</div>'
+        f'<div class="vz-lab-wordmark-panel is-dark">{wordmark_dark}</div>'
+        f'</div>'
+        f'</div>'
+
+        f'<div class="vz-lab-section">'
+        f'<div class="vz-lab-section-title">Monogram</div>'
+        f'<div class="vz-lab-section-body">Single-letter V, scales from favicon to brand-pad hero.</div>'
+        f'<div class="vz-lab-wordmark-panel is-dark" style="min-height:200px;">{monogram_html}</div>'
+        f'</div>'
+
+        f'<div class="vz-lab-section">'
+        f'<div class="vz-lab-section-title">Lockups</div>'
+        f'<div class="vz-lab-section-body">Icon + wordmark paired, one variant per mark.</div>'
+        f'<div class="vz-lab-grid">{lockups_html}</div>'
+        f'</div>'
+
+        f'<div class="vz-lab-section">'
+        f'<div class="vz-lab-section-title">Placement preview — {escape(BRAND_ICON_LABELS[selected_icon])}</div>'
+        f'<div class="vz-lab-section-body">How the selected mark looks in each live surface.</div>'
+        f'<div class="vz-lab-preview-wrap">'
+
+        f'<div class="vz-lab-preview-card">'
+        f'<h4>Top bar</h4>'
+        f'<div class="vz-lab-preview-topbar">'
+        f'<span style="color:var(--text-2);font-size:12px;">Image &middot; Video &middot; Audio</span>'
+        f'{preview_lockup}'
+        f'</div>'
+        f'</div>'
+
+        f'<div class="vz-lab-preview-card">'
+        f'<h4>Boot signature</h4>'
+        f'<div class="vz-lab-preview-boot">{preview_boot}</div>'
+        f'</div>'
+
+        f'<div class="vz-lab-preview-card">'
+        f'<h4>Generation orb slot</h4>'
+        f'<div class="vz-lab-preview-orb">{preview_orb_icon}</div>'
+        f'</div>'
+
+        f'<div class="vz-lab-preview-card">'
+        f'<h4>Browser tab (favicon is always orbital-V)</h4>'
+        f'<div class="vz-lab-preview-favicon">'
+        f'<div class="vz-lab-preview-favicon-tab">'
+        f'{preview_fav_icon}'
+        f'<span>Vizualize</span>'
+        f'</div>'
+        f'<span style="font-family:var(--font-mono);font-size:11px;color:var(--text-2);">'
+        f'Favicon is rasterized via PIL in build_favicon_image()'
+        f'</span>'
+        f'</div>'
+        f'</div>'
+
+        f'</div>'
+        f'</div>'
+
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+
 def main() -> None:
-    st.set_page_config(page_title=DISPLAY_TITLE, layout="wide")
-    inject_app_styles()
+    st.set_page_config(
+        page_title=DISPLAY_TITLE,
+        page_icon=build_favicon_image(128),
+        layout="wide",
+    )
     ensure_storage()
     initialize_session_state()
+    inject_app_styles()
+    try:
+        _main_body()
+    finally:
+        render_app_footer()
+
+
+def _main_body() -> None:
 
     custom_design_templates = load_custom_templates()
-    custom_style_templates = load_custom_style_templates()
     design_template_options = build_design_template_options(custom_design_templates)
-    custom_style_template_options = build_custom_style_template_options(
-        custom_style_templates
-    )
     recent_image_lookup = get_recent_image_lookup()
     all_history = load_recent_generation_history(limit=None)
-    gallery_items = build_gallery_items(all_history)
-
-    style_categories = get_style_category_names()
-    if st.session_state.style_category not in style_categories:
-        st.session_state.style_category = DEFAULT_STYLE_CATEGORY
-
-    available_styles = get_style_names_for_category(st.session_state.style_category)
-    if st.session_state.style_preset not in available_styles:
-        st.session_state.style_preset = available_styles[0]
+    gallery_items = build_gallery_items(
+        all_history,
+        current_product_type=st.session_state.get("product_type", "Postcard"),
+    )
 
     if st.session_state.template_selection not in design_template_options:
-        st.session_state.template_selection = NO_TEMPLATE_LABEL
+        st.session_state.template_selection = get_design_template_names()[0]
 
-    if st.session_state.style_template_selection not in custom_style_template_options:
-        st.session_state.style_template_selection = NO_CUSTOM_STYLE_TEMPLATE_LABEL
+    available_styles = get_style_names_for_design_template(
+        st.session_state.template_selection
+    )
+    if st.session_state.style_preset not in available_styles:
+        st.session_state.style_preset = available_styles[0]
+    st.session_state.style_category = resolve_style_preset_for_prompt(
+        st.session_state.style_preset,
+        st.session_state.template_selection,
+    )["category"]
 
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
     gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    xai_api_key = os.getenv("XAI_API_KEY", "").strip()
+    kling_access_key = os.getenv("KLING_ACCESS_KEY", "").strip()
+    kling_secret_key = os.getenv("KLING_SECRET_KEY", "").strip()
+    fal_key = os.getenv("FAL_KEY", "").strip()
+    elevenlabs_api_key = os.getenv("ELEVENLABS_API_KEY", "").strip()
     render_app_header()
+
+    # ── Footer Library modal trigger (consumed once, then cleared) ─────────
+    # The footer "Library" pill is an ``<a>`` linking to ``?library=1``.  We
+    # strip the query param on consumption so a refresh doesn't re-open the
+    # dialog; the modal itself is rendered by ``_render_library_dialog``.
+    if st.query_params.get("library") == "1":
+        try:
+            del st.query_params["library"]
+        except KeyError:
+            pass
+        st.session_state["_library_modal_open"] = True
+    if st.session_state.pop("_library_modal_open", False):
+        try:
+            _render_library_dialog()
+        except Exception as exc:  # pragma: no cover - defensive UI guard
+            st.error(f"Library modal failed to open: {exc}")
+
+    if st.query_params.get("page") == "brand-lab":
+        render_brand_lab()
+        return
+
     if st.session_state.media_mode == "Video":
-        render_video_workspace(api_key, gemini_api_key)
+        render_video_workspace(api_key, gemini_api_key, xai_api_key, kling_access_key, kling_secret_key, fal_key)
+        return
+    if st.session_state.media_mode == "Audio":
+        AUDIO_OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+        render_audio_workspace(api_key=api_key, elevenlabs_api_key=elevenlabs_api_key)
         return
 
     st.markdown('<div class="pt-app-shell"></div>', unsafe_allow_html=True)
-    layout_columns = st.columns([0.74, 2.06, 0.9], gap="large")
+    _img = st.session_state.media_mode == "Image"
+    _ws = st.session_state.workspace_page
+
+    # AR setup is a single full-width scrolling page — intentionally
+    # breaks out of the standard 3-column (controls / center preview /
+    # right library) layout so the two stacked steps (Finalize design,
+    # AR setup) can each breathe across the viewport.
+    if _img and _ws == AR_WORKSPACE:
+        _pad_l, _pad_main, _pad_r = st.columns([0.04, 3.92, 0.04], gap="small")
+        with _pad_main:
+            render_ar_setup_page(api_key)
+        return
+
+    if _img and _ws == POSTCARD_BACK_WORKSPACE:
+        # Narrower left / wider center so front + back previews fit side by side
+        layout_columns = st.columns([0.72, 2.72, 0.72], gap="medium")
+    elif _img and _ws == QR_INTEGRATION_WORKSPACE:
+        layout_columns = st.columns([0.72, 2.72, 0.72], gap="medium")
+    elif _img:
+        # Front artwork, PNG: wider left control column
+        layout_columns = st.columns([1.08, 2.36, 0.72], gap="large")
+    else:
+        layout_columns = st.columns([0.72, 2.72, 0.72], gap="medium")
+
     with layout_columns[0]:
         render_image_control_rail(api_key_present=bool(api_key))
+        workspace = st.session_state.workspace_page
+        if workspace == FRONT_ARTWORK_WORKSPACE:
+            render_front_artwork_controls(
+                api_key=api_key,
+                design_template_options=design_template_options,
+                recent_image_lookup=recent_image_lookup,
+                custom_design_templates=custom_design_templates,
+            )
+        elif workspace == POSTCARD_BACK_WORKSPACE:
+            with st.container(border=True):
+                render_postcard_back_workspace(api_key)
+        elif workspace == QR_INTEGRATION_WORKSPACE:
+            render_qr_integration_workspace()
+        elif workspace == PNG_CONVERTER_WORKSPACE:
+            render_png_converter_workspace()
+
     with layout_columns[2]:
         render_right_library_panel(gallery_items)
 
     with layout_columns[1]:
+        workspace = st.session_state.workspace_page
         if (
-            st.session_state.workspace_page == FRONT_ARTWORK_WORKSPACE
+            workspace == FRONT_ARTWORK_WORKSPACE
             and st.session_state.show_design_gallery
         ):
             render_visual_library(gallery_items)
             return
 
-        if st.session_state.workspace_page == PNG_CONVERTER_WORKSPACE:
-            strip_labels = ["TIFF -> PNG", "Under 2 MB", "PNG OUTPUTS", "Local"]
-        else:
-            strip_labels = [
-                f"{TARGET_WIDTH_PX} x {TARGET_HEIGHT_PX}",
-                f"{TARGET_DPI} DPI",
-                "RGB TIFF",
-                "LZW",
-            ]
-        st.markdown(
-            (
-                '<div class="pt-top-strip">'
-                + "".join(
-                    f'<div class="pt-spec-pill">{escape(label)}</div>'
-                    for label in strip_labels
-                )
-                + "</div>"
-            ),
-            unsafe_allow_html=True,
-        )
-
-        if st.session_state.workspace_page == POSTCARD_BACK_WORKSPACE:
-            with st.container(border=True):
-                render_postcard_back_workspace(api_key)
+        if workspace == FRONT_ARTWORK_WORKSPACE:
+            latest_run = st.session_state.latest_run
+            if latest_run:
+                render_latest_run(latest_run)
+        elif workspace == POSTCARD_BACK_WORKSPACE:
+            render_postcard_back_results(api_key)
             latest_final_pair_run = st.session_state.latest_final_pair_run
             if latest_final_pair_run:
                 st.divider()
@@ -6755,617 +17387,14 @@ def main() -> None:
             if latest_back_run:
                 st.divider()
                 render_latest_back_run(latest_back_run)
-            return
-
-        if st.session_state.workspace_page == PNG_CONVERTER_WORKSPACE:
-            render_png_converter_workspace()
-            return
-
-        if not api_key:
-            st.warning(
-                "OPENAI_API_KEY is not set. Add it to your environment or local .env file "
-                "before generating artwork."
-            )
-
-        mode_title, mode_body, primary_button_label = get_mode_copy(
-            st.session_state.generation_mode
-        )
-        with st.container(border=True):
-            render_section_heading("Workspace", mode_title, mode_body)
-            render_status_message()
-
-            selected_design_template = design_template_options[
-                st.session_state.template_selection
-            ]
-            selected_custom_style_template = custom_style_template_options[
-                st.session_state.style_template_selection
-            ]
-            selected_style = get_style_preset_details(st.session_state.style_preset)
-
-            if st.session_state.generation_mode == "New":
-                top_columns = st.columns([1, 1], gap="large")
-                top_columns[0].selectbox(
-                    "Prompt preset",
-                    options=get_prompt_preset_names(),
-                    key="prompt_preset",
-                    on_change=sync_prompt_with_preset,
-                )
-                top_columns[1].text_input(
-                    "Project name",
-                    key="project_name",
-                    placeholder="Optional",
-                )
-                apply_pending_field_update("design_prompt")
-                st.text_area(
-                    "Design prompt",
-                    key="design_prompt",
-                    height=140,
-                    placeholder="Describe the postcard artwork you want to create.",
-                )
-                render_voice_input_controls(
-                    "design_prompt",
-                    "Design prompt",
-                    api_key,
-                )
-
-                template_columns = st.columns([1, 1], gap="large")
-                template_columns[0].selectbox(
-                    "Design template",
-                    options=list(design_template_options.keys()),
-                    key="template_selection",
-                )
-                template_columns[1].selectbox(
-                    "Custom style template",
-                    options=list(custom_style_template_options.keys()),
-                    key="style_template_selection",
-                )
-
-                style_columns = st.columns([1, 1], gap="large")
-                style_columns[0].selectbox(
-                    "Style category",
-                    options=style_categories,
-                    key="style_category",
-                    on_change=sync_style_with_category,
-                )
-                style_columns[1].selectbox(
-                    "Style preset",
-                    options=get_style_names_for_category(st.session_state.style_category),
-                    key="style_preset",
-                )
-
-                selected_design_template = design_template_options[
-                    st.session_state.template_selection
-                ]
-                selected_custom_style_template = custom_style_template_options[
-                    st.session_state.style_template_selection
-                ]
-                selected_style = get_style_preset_details(st.session_state.style_preset)
-
-                effective_base = sanitize_filename_base(
-                    get_effective_new_base_name(
-                        st.session_state.project_name,
-                        st.session_state.design_prompt,
-                    )
-                )
-                detail_parts = [f"File base: `{effective_base}`", selected_style["name"]]
-                if selected_design_template["name"]:
-                    detail_parts.append(selected_design_template["name"])
-                if selected_custom_style_template["name"]:
-                    detail_parts.append(selected_custom_style_template["name"])
-                st.caption(" | ".join(detail_parts))
-                st.caption(selected_style["description"])
-
-                batch_column, batch_count_column = st.columns([1.2, 1], gap="large")
-                batch_column.checkbox(
-                    "Batch generation",
-                    key="batch_mode",
-                    help="Generate multiple source image variations in one run.",
-                )
-                if st.session_state.batch_mode:
-                    batch_count_column.selectbox(
-                        "Variations",
-                        options=BATCH_OPTIONS,
-                        key="batch_count",
-                    )
-                    batch_count = int(st.session_state.batch_count)
-                else:
-                    batch_count = 1
-                    batch_count_column.caption("1 version")
-
-                with st.expander("Reference assets", expanded=False):
-                    render_reference_asset_slot()
-
-                prompt_error = ""
-                composed_prompt = ""
-                uploaded_reference_files = st.session_state.get(REFERENCE_UPLOADER_KEY, [])
-                reference_prompt_bundle: dict[str, Any] | None = None
-                try:
-                    composed_prompt = build_generation_prompt(
-                        st.session_state.design_prompt,
-                        st.session_state.style_preset,
-                        design_template_name=selected_design_template["name"] or None,
-                        design_template_text=selected_design_template["text"] or None,
-                        custom_style_template_name=selected_custom_style_template["name"]
-                        or None,
-                        custom_style_template_text=selected_custom_style_template["text"]
-                        or None,
-                    )
-                    if uploaded_reference_files:
-                        with tempfile.TemporaryDirectory() as preview_temp_dir:
-                            reference_prompt_bundle = prepare_reference_bundle(
-                                list(uploaded_reference_files),
-                                Path(preview_temp_dir),
-                            )
-                        composed_prompt = append_reference_context_to_prompt(
-                            composed_prompt,
-                            reference_prompt_bundle,
-                        )
-                except ValueError as exc:
-                    prompt_error = str(exc)
-                except RuntimeError as exc:
-                    prompt_error = str(exc)
-
-                with st.expander("Prompt preview", expanded=False):
-                    if prompt_error:
-                        st.info(prompt_error)
-                    else:
-                        st.code(composed_prompt, language="text")
-
-                if st.button(primary_button_label, type="primary", width="stretch"):
-                    try:
-                        if not api_key:
-                            raise RuntimeError(
-                                "OPENAI_API_KEY is missing. Add it to your environment and try again."
-                            )
-                        if prompt_error:
-                            raise RuntimeError(prompt_error)
-
-                        batch_to_run = batch_count
-                        base_name_input = get_effective_new_base_name(
-                            st.session_state.project_name,
-                            st.session_state.design_prompt,
-                        )
-
-                        metadata_context = {
-                            "generation_mode": "new",
-                            "display_prompt_summary": st.session_state.design_prompt.strip(),
-                            "project_name": st.session_state.project_name.strip(),
-                            "original_user_prompt": st.session_state.design_prompt.strip(),
-                            "generation_request_text": st.session_state.design_prompt.strip(),
-                            "final_composed_prompt": composed_prompt,
-                            "selected_style_preset": selected_style["name"],
-                            "selected_style_category": selected_style["category"],
-                            "selected_style_description": selected_style["description"],
-                            "selected_template_name": selected_design_template["name"]
-                            or None,
-                            "selected_template_source": selected_design_template["source"],
-                            "selected_template_text": selected_design_template["text"]
-                            or None,
-                            "selected_custom_template": (
-                                selected_design_template["name"]
-                                if selected_design_template["source"] == "custom"
-                                else None
-                            ),
-                            "selected_custom_style_template": (
-                                selected_custom_style_template["name"] or None
-                            ),
-                            "selected_custom_style_template_text": (
-                                selected_custom_style_template["text"] or None
-                            ),
-                            "base_image_path": None,
-                            "base_image_kind": None,
-                            "base_generation_folder_name": None,
-                            "base_generation_folder_path": None,
-                            "base_metadata_path": None,
-                            "variation_instructions": None,
-                            "edit_instructions": None,
-                            "change_strength": None,
-                            "reference_text_note_summaries": [],
-                            "reference_visual_asset_count": 0,
-                            "reference_video_count": 0,
-                            "reference_text_count": 0,
-                        }
-
-                        if uploaded_reference_files:
-                            with tempfile.TemporaryDirectory() as reference_temp_dir:
-                                reference_bundle = prepare_reference_bundle(
-                                    list(uploaded_reference_files),
-                                    Path(reference_temp_dir),
-                                )
-                                composed_prompt_with_references = (
-                                    append_reference_context_to_prompt(
-                                        composed_prompt,
-                                        reference_bundle,
-                                    )
-                                )
-                                metadata_context["final_composed_prompt"] = (
-                                    composed_prompt_with_references
-                                )
-                                metadata_context["reference_text_note_summaries"] = [
-                                    summarize_reference_note(note["text"])
-                                    for note in reference_bundle.get("text_notes", [])
-                                ]
-                                metadata_context["reference_visual_asset_count"] = len(
-                                    reference_bundle.get("api_image_paths", [])
-                                )
-                                metadata_context["reference_video_count"] = (
-                                    reference_bundle["summary"].get("video_count", 0)
-                                )
-                                metadata_context["reference_text_count"] = (
-                                    reference_bundle["summary"].get("text_count", 0)
-                                )
-
-                                def new_source_builder(
-                                    client: OpenAI,
-                                    path_set: Any,
-                                    index: int,
-                                ) -> None:
-                                    _ = index
-                                    generate_source_image_from_references(
-                                        client,
-                                        composed_prompt_with_references,
-                                        reference_bundle["api_image_paths"],
-                                        path_set.source_path,
-                                    )
-
-                                execute_generation_run(
-                                    api_key=api_key,
-                                    batch_count=batch_to_run,
-                                    base_name_input=base_name_input,
-                                    source_builder=new_source_builder,
-                                    metadata_context=metadata_context,
-                                    reference_bundle=reference_bundle,
-                                )
-                        else:
-                            def new_source_builder(
-                                client: OpenAI,
-                                path_set: Any,
-                                index: int,
-                            ) -> None:
-                                _ = index
-                                generate_source_image(
-                                    client,
-                                    composed_prompt,
-                                    path_set.source_path,
-                                )
-
-                            execute_generation_run(
-                                api_key=api_key,
-                                batch_count=batch_to_run,
-                                base_name_input=base_name_input,
-                                source_builder=new_source_builder,
-                                metadata_context=metadata_context,
-                            )
-                    except Exception as exc:
-                        st.session_state.status_message = f"Generation failed: {exc}"
-                        st.session_state.status_level = "error"
-
-            elif st.session_state.generation_mode == "Create Variations":
-                selected_recent_image = render_recent_image_selector(
-                    recent_image_lookup,
-                    title="Recent image selector",
-                )
-
-                top_columns = st.columns([1, 1], gap="large")
-                top_columns[0].text_input(
-                    "Project name",
-                    key="project_name",
-                    placeholder="Optional",
-                )
-                top_columns[1].selectbox(
-                    "Change strength",
-                    options=VARIATION_STRENGTH_LABELS,
-                    key="variation_strength",
-                )
-                effective_base = sanitize_filename_base(
-                    get_effective_existing_base_name(
-                        st.session_state.project_name,
-                        selected_recent_image,
-                    )
-                )
-                st.caption(f"File base: `{effective_base}`")
-                apply_pending_field_update("variation_instructions")
-                st.text_area(
-                    "Variation instructions",
-                    key="variation_instructions",
-                    height=120,
-                    placeholder="Describe what should change while staying related to the original image.",
-                )
-                render_voice_input_controls(
-                    "variation_instructions",
-                    "Variation prompt",
-                    api_key,
-                )
-
-                prompt_error = ""
-                variation_prompt = ""
-                if selected_recent_image:
-                    try:
-                        variation_prompt = build_variation_prompt(
-                            selected_recent_image,
-                            st.session_state.variation_instructions,
-                            st.session_state.variation_strength,
-                        )
-                    except ValueError as exc:
-                        prompt_error = str(exc)
-
-                with st.expander("Prompt preview", expanded=False):
-                    if prompt_error:
-                        st.info(prompt_error)
-                    elif variation_prompt:
-                        st.code(variation_prompt, language="text")
-
-                if st.button(primary_button_label, type="primary", width="stretch"):
-                    try:
-                        if not api_key:
-                            raise RuntimeError(
-                                "OPENAI_API_KEY is missing. Add it to your environment and try again."
-                            )
-                        if not selected_recent_image:
-                            raise RuntimeError(
-                                "Please choose a recent image to build from."
-                            )
-                        if prompt_error:
-                            raise RuntimeError(prompt_error)
-
-                        base_name_input = get_effective_existing_base_name(
-                            st.session_state.project_name,
-                            selected_recent_image,
-                        )
-
-                        def variation_source_builder(
-                            client: OpenAI,
-                            path_set: Any,
-                            index: int,
-                        ) -> None:
-                            _ = index
-                            edit_source_image(
-                                client,
-                                variation_prompt,
-                                selected_recent_image["image_path"],
-                                path_set.source_path,
-                            )
-
-                        execute_generation_run(
-                            api_key=api_key,
-                            batch_count=1,
-                            base_name_input=base_name_input,
-                            source_builder=variation_source_builder,
-                            metadata_context={
-                                "generation_mode": "create_variations",
-                                "display_prompt_summary": st.session_state.variation_instructions.strip(),
-                                "project_name": st.session_state.project_name.strip(),
-                                "original_user_prompt": selected_recent_image[
-                                    "original_user_prompt"
-                                ],
-                                "generation_request_text": st.session_state.variation_instructions.strip(),
-                                "final_composed_prompt": variation_prompt,
-                                "selected_style_preset": selected_recent_image.get(
-                                    "selected_style_preset",
-                                    "",
-                                ),
-                                "selected_style_category": selected_recent_image.get(
-                                    "selected_style_category",
-                                    "",
-                                ),
-                                "selected_style_description": "",
-                                "selected_template_name": selected_recent_image.get(
-                                    "selected_template_name",
-                                    None,
-                                ),
-                                "selected_template_source": None,
-                                "selected_template_text": None,
-                                "selected_custom_template": None,
-                                "selected_custom_style_template": selected_recent_image.get(
-                                    "selected_custom_style_template",
-                                    None,
-                                ),
-                                "selected_custom_style_template_text": None,
-                                "base_image_path": selected_recent_image["image_path"],
-                                "base_image_kind": selected_recent_image["image_kind"],
-                                "base_generation_folder_name": selected_recent_image[
-                                    "generation_folder_name"
-                                ],
-                                "base_generation_folder_path": selected_recent_image[
-                                    "generation_folder_path"
-                                ],
-                                "base_metadata_path": selected_recent_image["metadata_path"],
-                                "variation_instructions": st.session_state.variation_instructions.strip(),
-                                "edit_instructions": None,
-                                "change_strength": st.session_state.variation_strength,
-                                "reference_text_note_summaries": [],
-                                "reference_visual_asset_count": 0,
-                                "reference_video_count": 0,
-                                "reference_text_count": 0,
-                            },
-                        )
-                    except Exception as exc:
-                        st.session_state.status_message = f"Variation failed: {exc}"
-                        st.session_state.status_level = "error"
-
-            else:
-                selected_recent_image = render_recent_image_selector(
-                    recent_image_lookup,
-                    title="Recent image selector",
-                )
-
-                st.text_input(
-                    "Project name",
-                    key="project_name",
-                    placeholder="Optional",
-                )
-                effective_base = sanitize_filename_base(
-                    get_effective_existing_base_name(
-                        st.session_state.project_name,
-                        selected_recent_image,
-                    )
-                )
-                st.caption(f"File base: `{effective_base}`")
-                apply_pending_field_update("edit_instructions")
-                st.text_area(
-                    "Edit instructions",
-                    key="edit_instructions",
-                    height=140,
-                    placeholder="Describe exactly what should change while preserving the existing image.",
-                )
-                render_voice_input_controls(
-                    "edit_instructions",
-                    "Edit prompt",
-                    api_key,
-                )
-                with st.expander("Edit area selection", expanded=False):
-                    st.caption("Coming next")
-
-                prompt_error = ""
-                edit_prompt = ""
-                if selected_recent_image:
-                    try:
-                        edit_prompt = build_edit_prompt(
-                            selected_recent_image,
-                            st.session_state.edit_instructions,
-                        )
-                    except ValueError as exc:
-                        prompt_error = str(exc)
-
-                with st.expander("Prompt preview", expanded=False):
-                    if prompt_error:
-                        st.info(prompt_error)
-                    elif edit_prompt:
-                        st.code(edit_prompt, language="text")
-
-                if st.button(primary_button_label, type="primary", width="stretch"):
-                    try:
-                        if not api_key:
-                            raise RuntimeError(
-                                "OPENAI_API_KEY is missing. Add it to your environment and try again."
-                            )
-                        if not selected_recent_image:
-                            raise RuntimeError("Please choose a recent image to edit.")
-                        if prompt_error:
-                            raise RuntimeError(prompt_error)
-
-                        base_name_input = get_effective_existing_base_name(
-                            st.session_state.project_name,
-                            selected_recent_image,
-                        )
-
-                        def edit_source_builder(
-                            client: OpenAI,
-                            path_set: Any,
-                            index: int,
-                        ) -> None:
-                            _ = index
-                            edit_source_image(
-                                client,
-                                edit_prompt,
-                                selected_recent_image["image_path"],
-                                path_set.source_path,
-                            )
-
-                        execute_generation_run(
-                            api_key=api_key,
-                            batch_count=1,
-                            base_name_input=base_name_input,
-                            source_builder=edit_source_builder,
-                            metadata_context={
-                                "generation_mode": "edit_existing",
-                                "display_prompt_summary": st.session_state.edit_instructions.strip(),
-                                "project_name": st.session_state.project_name.strip(),
-                                "original_user_prompt": selected_recent_image[
-                                    "original_user_prompt"
-                                ],
-                                "generation_request_text": st.session_state.edit_instructions.strip(),
-                                "final_composed_prompt": edit_prompt,
-                                "selected_style_preset": selected_recent_image.get(
-                                    "selected_style_preset",
-                                    "",
-                                ),
-                                "selected_style_category": selected_recent_image.get(
-                                    "selected_style_category",
-                                    "",
-                                ),
-                                "selected_style_description": "",
-                                "selected_template_name": selected_recent_image.get(
-                                    "selected_template_name",
-                                    None,
-                                ),
-                                "selected_template_source": None,
-                                "selected_template_text": None,
-                                "selected_custom_template": None,
-                                "selected_custom_style_template": selected_recent_image.get(
-                                    "selected_custom_style_template",
-                                    None,
-                                ),
-                                "selected_custom_style_template_text": None,
-                                "base_image_path": selected_recent_image["image_path"],
-                                "base_image_kind": selected_recent_image["image_kind"],
-                                "base_generation_folder_name": selected_recent_image[
-                                    "generation_folder_name"
-                                ],
-                                "base_generation_folder_path": selected_recent_image[
-                                    "generation_folder_path"
-                                ],
-                                "base_metadata_path": selected_recent_image["metadata_path"],
-                                "variation_instructions": None,
-                                "edit_instructions": st.session_state.edit_instructions.strip(),
-                                "change_strength": None,
-                                "reference_text_note_summaries": [],
-                                "reference_visual_asset_count": 0,
-                                "reference_video_count": 0,
-                                "reference_text_count": 0,
-                            },
-                        )
-                    except Exception as exc:
-                        st.session_state.status_message = f"Edit failed: {exc}"
-                        st.session_state.status_level = "error"
-
-        render_qr_integration_workspace()
-
-        latest_qr_run = st.session_state.latest_qr_run
-        if latest_qr_run:
-            st.divider()
-            render_latest_qr_run(latest_qr_run)
-
-        with st.expander("Templates", expanded=False):
-            template_tabs = st.tabs(["Design templates", "Style templates"])
-            with template_tabs[0]:
-                render_template_manager(
-                    section_title="Custom Design Templates",
-                    templates=custom_design_templates,
-                    key_prefix="design_template",
-                    save_function=save_custom_templates,
-                    helper_text=(
-                        "Create reusable design or subject helpers stored in "
-                        f"`{CUSTOM_TEMPLATES_PATH.name}`."
-                    ),
-                    placeholder_text=(
-                        "Write reusable subject, scene, or concept instructions that should not "
-                        "replace the selected visual style."
-                    ),
-                )
-            with template_tabs[1]:
-                render_template_manager(
-                    section_title="Custom Style Templates",
-                    templates=custom_style_templates,
-                    key_prefix="style_template",
-                    save_function=save_custom_style_templates,
-                    helper_text=(
-                        "Create reusable visual-style refinements stored in "
-                        f"`{CUSTOM_TEMPLATES_PATH.name}`."
-                    ),
-                    placeholder_text=(
-                        "Write reusable visual style directions such as line quality, rendering "
-                        "finish, palette behavior, lighting, or mood."
-                    ),
-                )
-
-        with st.expander("Recent runs", expanded=False):
-            render_recent_history()
-
-        latest_run = st.session_state.latest_run
-        if latest_run:
-            st.divider()
-            render_latest_run(latest_run)
+        elif workspace == QR_INTEGRATION_WORKSPACE:
+            render_qr_integration_center_preview()
+            latest_qr_run = st.session_state.latest_qr_run
+            if latest_qr_run:
+                st.divider()
+                render_latest_qr_run(latest_qr_run)
+        elif workspace == PNG_CONVERTER_WORKSPACE:
+            st.caption("Conversion results will appear here after running the converter.")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,30 @@
+{
+  "name": "new-project",
+  "version": "1.0.0",
+  "description": "**Vizualize** (internal code-name `postcard-tool`) is a local Streamlit production tool for generating souvenir postcard artwork, sticker art, screen-print mockups, and AR animations with the OpenAI image API and exporting a Photoshop-ready TIFF.",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lucaskac427-dev/POSTCARDS.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/lucaskac427-dev/POSTCARDS/issues"
+  },
+  "homepage": "https://github.com/lucaskac427-dev/POSTCARDS#readme",
+  "devDependencies": {
+    "@8thwall/image-target-cli": "^1.0.0",
+    "wrangler": "^4.83.0"
+  },
+  "dependencies": {
+    "@8thwall/engine-binary": "^1.0.0",
+    "@8thwall/landing-page": "^1.0.0",
+    "@8thwall/xrextras": "^1.0.0"
+  }
+}

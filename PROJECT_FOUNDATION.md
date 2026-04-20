@@ -1,6 +1,19 @@
-# Postcard Tool Foundation
+# Vizualize Foundation
 
-This is the locked foundation for `postcard-tool` going forward.
+This is the locked foundation for **Vizualize** (internal code-name `postcard-tool`) going forward.
+
+## Brand
+
+- The user-facing product name is **Vizualize** (intentional `z` spelling).
+- The single source of truth for the display name is `DISPLAY_TITLE` near the top of `app.py`.
+- All marks are inline SVG produced by helper functions in `app.py`:
+  - Icons: `mark_lens`, `mark_orbit`, `mark_prism`, `mark_eye`, `mark_gradient_v`, `mark_orbital_v`, `mark_infinity` (all registered in `BRAND_ICON_REGISTRY`).
+  - Type: `wordmark()`, `monogram()`, `lockup(icon=...)`.
+  - Boot: `signature_animation()` drives the crystalline assembly wordmark.
+  - Favicon: `build_favicon_image()` rasterizes a 128px orbital-V via PIL and is passed to `st.set_page_config(page_icon=...)`.
+- To switch the canonical icon (top-bar lockup), update `BRAND_PRIMARY_ICON` near the top of `app.py`. Valid values are keys in `BRAND_ICON_REGISTRY`.
+- Brand Lab: append `?page=brand-lab` to the URL (or click the `Brand` pill in the top bar) to preview every mark at multiple sizes, wordmarks on light + dark glass, all lockups, and live placement previews. Click an icon card to make that mark the preview target.
+- Calm mode and `@media (prefers-reduced-motion: reduce)` both suppress the signature stroke-draw, ring sweep, and orbit spins — marks hold a stable filled state.
 
 ## Front Artwork
 
@@ -9,6 +22,12 @@ This is the locked foundation for `postcard-tool` going forward.
 - Final front artwork export stays fixed at `1425 x 1875 px`, `300 DPI`, `RGB`, `TIFF`, `tiff_lzw`.
 - Photoshop size must remain `4.75 x 6.25 inches`.
 - Artwork stays full bleed with no border, padding, dead space, or mockup canvas.
+- `Front artwork > New design` supports a layered mode that keeps one postcard concept prompt in the UI while still exporting separate subject and background layers behind the scenes.
+- Layered mode must export three assets per version: transparent subject PNG, standalone background PNG, and final composited TIFF.
+- The subject PNG, background PNG, and final composited TIFF must all share the same locked front artwork canvas size and postcard aspect ratio.
+- The subject layer and background layer must be designed as matching parts of one postcard scene so they align cleanly when stacked together.
+- Layered mode saves into three dedicated roots: `SUBJECT IMAGES/`, `BACKGROUND IMAGES/`, and `FINAL CONCEPT IMAGES/`.
+- The final composited TIFF from layered mode still uses the same locked front artwork export spec and local crop/resize/validation pipeline.
 
 ## Postcard Back
 

@@ -1,6 +1,14 @@
-# postcard-tool
+# Vizualize
 
-`postcard-tool` is a local Streamlit production tool for generating souvenir postcard artwork with the OpenAI image API and exporting a Photoshop-ready TIFF.
+**Vizualize** (internal code-name `postcard-tool`) is a local Streamlit production tool for generating souvenir postcard artwork, sticker art, screen-print mockups, and AR animations with the OpenAI image API and exporting a Photoshop-ready TIFF.
+
+## Brand
+
+The product name is rendered everywhere from a single source of truth — `DISPLAY_TITLE` in `app.py`. The logo system (7 candidate icons, wordmark, monogram, lockup, animated boot signature, favicon) is built as inline SVG helpers in `app.py` (`mark_lens`, `mark_orbit`, `mark_prism`, `mark_eye`, `mark_gradient_v`, `mark_orbital_v`, `mark_infinity`, plus `wordmark()`, `monogram()`, `lockup()`, `signature_animation()`, `build_favicon_image()`).
+
+Open the **Brand Lab** (click `Brand` in the top bar, or append `?page=brand-lab` to the URL) to preview every mark at multiple sizes, see the wordmark on light and dark glass, inspect each lockup, and click any icon card to see it live-placed in the top bar, boot screen, generation-orb slot, and browser tab.
+
+To switch the canonical icon used by the top-bar lockup, change `BRAND_PRIMARY_ICON` near the top of `app.py` to any key in `BRAND_ICON_REGISTRY`.
 
 The OpenAI API is used only for source image generation. Cropping, resizing, validation, and final TIFF export all happen locally with Pillow so the production output stays consistent.
 
@@ -99,6 +107,9 @@ It supports:
 - Choosing `Postcard` or `Sticker` as the animation asset type
 - Selecting a finished postcard front from final slogan exports or the original design library
 - Uploading sticker artwork directly when `Sticker` is selected
+- Enabling `Separate subject and background` for postcard animations so the subject layer and background layer can be animated independently and then recombined
+- Selecting subject-layer sources directly from `SUBJECT IMAGES/`
+- Selecting background-layer sources directly from `BACKGROUND IMAGES/`
 - Creating a horizontal AR stage reference with the postcard centered
 - Creating a horizontal AR stage reference with the uploaded sticker centered while preserving transparent cutout shape when available
 - Filling the left and right side areas with a chroma-key color
@@ -148,6 +159,14 @@ Completed animations can be selected from the latest output panel or the recent-
 
 For sticker animation, use a transparent PNG when possible. With `AR safe framing` on, the prompt tells the video model to keep the sticker's size, position, silhouette, cutout edge, proportions, and outer shape locked while only animating details inside it or effects emerging from it.
 
+For postcard animation, layered mode now mirrors the split-image workflow:
+
+- One animated subject-layer export saved into `SUBJECT VIDEOS/`
+- One animated background-layer export saved into `BACKGROUND VIDEOS/`
+- One final combined animation saved into `FINAL CONCEPT VIDEOS/`
+
+Layered video mode keeps one animation prompt in the UI, then derives a subject-focused animation prompt and a background-focused animation prompt behind the scenes so the two clips still belong to the same postcard moment. After both provider jobs finish, the app composites the subject animation back over the background animation locally and saves the final combined MP4 as a separate production export.
+
 Video exports save to:
 
 ```text
@@ -159,6 +178,31 @@ outputs_video/
     metadata JSON
 ```
 
+Layered postcard video exports save to:
+
+```text
+SUBJECT VIDEOS/
+  animation_folder/
+    subject stage reference PNG
+    subject animation MP4
+    subject thumbnail PNG
+    subject metadata JSON
+
+BACKGROUND VIDEOS/
+  animation_folder/
+    background stage reference PNG
+    background animation MP4
+    background thumbnail PNG
+    background metadata JSON
+
+FINAL CONCEPT VIDEOS/
+  animation_folder/
+    final stage reference PNG
+    final combined animation MP4
+    final thumbnail PNG
+    metadata JSON
+```
+
 The app also has these image workspaces:
 
 1. `Front artwork`
@@ -166,6 +210,29 @@ The app also has these image workspaces:
 3. `PNG converter`
 
 `Front artwork` keeps the existing OpenAI image-generation workflow and now also includes the QR integration tool.
+
+In `Front artwork > New design`, you can now enable `Separate subject and background` to build layered postcard art in three pieces:
+
+- A transparent PNG containing only the hero subject
+- A standalone PNG containing only the postcard background/environment
+- The final locked postcard TIFF with both layers composited together
+
+Layered mode keeps a single postcard concept prompt in the UI. The app then derives matching subject-layer and background-layer generation prompts behind the scenes so both exports still belong to the same postcard concept.
+
+The app generates those layers separately, composites them locally, then runs the normal TIFF export pipeline on the combined result. The latest-run panel also shows separate previews for:
+
+- Background PNG
+- Subject PNG
+- Composite source PNG
+- Final TIFF
+
+The subject PNG, background PNG, and final TIFF are all processed to the same postcard canvas size: `1425 x 1875 px` at `300 DPI`. The two prompts are also composed as matching pieces of one postcard scene so the subject layer can stack directly onto the background layer.
+
+Layered mode now exports into three separate production roots instead of `outputs/`:
+
+- `SUBJECT IMAGES/` for subject PNG layers
+- `BACKGROUND IMAGES/` for background PNG layers
+- `FINAL CONCEPT IMAGES/` for the composite-source working files, final TIFFs, and metadata
 
 `Postcard back` is a fully local layout tool for the writable side of the postcard. It does not use the OpenAI image API.
 

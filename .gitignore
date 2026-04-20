@@ -21,6 +21,9 @@ __pycache__/
 .streamlit/
 
 # Generated artwork exports
+Updated Outputs/**
+!Updated Outputs/.gitkeep
+# Legacy export folders (older runs may still exist locally)
 outputs/*
 !outputs/.gitkeep
 outputs2/*
@@ -29,8 +32,50 @@ outputs_video/*
 !outputs_video/.gitkeep
 PNG OUTPUTS/*
 !PNG OUTPUTS/.gitkeep
+SUBJECT IMAGES/*
+!SUBJECT IMAGES/.gitkeep
+BACKGROUND IMAGES/*
+!BACKGROUND IMAGES/.gitkeep
+FINAL CONCEPT IMAGES/*
+!FINAL CONCEPT IMAGES/.gitkeep
+SUBJECT VIDEOS/*
+!SUBJECT VIDEOS/.gitkeep
+BACKGROUND VIDEOS/*
+!BACKGROUND VIDEOS/.gitkeep
+FINAL CONCEPT VIDEOS/*
+!FINAL CONCEPT VIDEOS/.gitkeep
 
 # Local design libraries and scratch previews
 finalpostcarddesigns/
 Final Postcard Designs/
 front_slogan_check_v3.png
+
+# Node / 8th Wall AR toolchain
+node_modules/
+
+# AR publish outputs (keep folder + small metadata, ignore generated assets)
+AR OUTPUTS/*
+!AR OUTPUTS/.gitkeep
+
+# Current-layout data roots (ignore contents, keep .gitkeep so structure is preserved)
+Designs/**
+!Designs/
+!Designs/*/
+!Designs/**/.gitkeep
+Animations/**
+!Animations/
+!Animations/*/
+!Animations/**/.gitkeep
+Live Products/**
+!Live Products/
+!Live Products/*/
+!Live Products/**/.gitkeep
+_user_uploads/**
+!_user_uploads/
+!_user_uploads/.gitkeep
+outputs_audio/**
+!outputs_audio/
+!outputs_audio/.gitkeep
+
+# Cloudflare wrangler state
+.wrangler/
