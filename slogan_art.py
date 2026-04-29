@@ -1493,15 +1493,38 @@ def _theme_prompt_guidance(theme: str) -> str:
 
 def _layout_mode_prompt_guidance(layout_mode: str) -> str:
     lowered = layout_mode.strip().lower()
+    postcard_fit = (
+        "Compose for a wide postcard title band: favor width over height, "
+        "keep the wordmark legible at small print sizes, and leave transparent margin so nothing clips."
+    )
     if lowered == "single line":
-        return "Keep the slogan on a single line if possible."
+        return (
+            "Layout: ONE horizontal line only — the full slogan as a single uninterrupted baseline, "
+            "no wrapping and no second line. "
+            "Size letters to read well across the width of a postcard front (landscape title strip), "
+            "not a tall poster stack. "
+            + postcard_fit
+        )
     if lowered == "two line":
-        return "Arrange the slogan cleanly over two lines."
+        return (
+            "Layout: exactly two lines — balanced breaks between words, roughly similar line lengths. "
+            + postcard_fit
+        )
     if lowered == "three line":
-        return "Arrange the slogan cleanly over three stacked lines."
+        return (
+            "Layout: exactly three stacked lines — clear hierarchy, even spacing, no extra lines. "
+            + postcard_fit
+        )
     if lowered == "stacked":
-        return "Use a bold stacked souvenir-title arrangement."
-    return "Choose the best line arrangement automatically while keeping the title readable and balanced."
+        return (
+            "Layout: bold stacked souvenir-title blocks (one word or tight phrase per row is fine). "
+            + postcard_fit
+        )
+    return (
+        "Layout: choose the best line breaks automatically for a wide postcard title — "
+        "readable, balanced, and compact in height. "
+        + postcard_fit
+    )
 
 
 def _letter_spacing_prompt_guidance(letter_spacing: str) -> str:

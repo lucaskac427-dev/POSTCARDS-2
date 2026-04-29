@@ -100,7 +100,10 @@ VIDEO_RESOLUTION_OPTIONS_BY_MODEL = {
     "nano-banana": ["720p", "1080p", "4K"],
     "veo-3.0-generate-001": ["720p", "1080p", "4K"],
     "veo-3.1-generate-preview": ["720p", "1080p", "4K"],
-    "grok-imagine-video": ["720p"],
+    # xAI docs: "480p: Standard definition, faster processing (default)"
+    # 480p is marked as the default AND faster option.  720p is available
+    # for higher-quality renders when speed is not a concern.
+    "grok-imagine-video": ["480p", "720p"],
     "kling-v2-6": ["720p", "1080p"],
     "bytedance/seedance-2.0/image-to-video": ["480p", "720p"],
 }
@@ -117,6 +120,7 @@ VIDEO_SIZE_BY_MODEL_AND_RESOLUTION = {
     ("veo-3.1-generate-preview", "720p"): "1280x720",
     ("veo-3.1-generate-preview", "1080p"): "1920x1080",
     ("veo-3.1-generate-preview", "4K"): "3840x2160",
+    ("grok-imagine-video", "480p"): "848x480",
     ("grok-imagine-video", "720p"): "1280x720",
     ("kling-v2-6", "720p"): "1280x720",
     ("kling-v2-6", "1080p"): "1920x1080",
@@ -134,7 +138,7 @@ GOOGLE_VIDEO_SIZE_OPTIONS_BY_MODEL = {
     "veo-3.1-generate-preview": ["1280x720", "1920x1080", "3840x2160"],
 }
 XAI_VIDEO_SIZE_OPTIONS_BY_MODEL = {
-    "grok-imagine-video": ["1280x720"],
+    "grok-imagine-video": ["848x480", "1280x720"],
 }
 KLING_VIDEO_SIZE_OPTIONS_BY_MODEL = {
     "kling-v2-6": ["1280x720", "1920x1080"],
@@ -223,128 +227,96 @@ def parse_video_size(size_label: str) -> tuple[int, int]:
         return VIDEO_STAGE_SIZE
 
 
+def ar_stage_canvas_size(
+    art_w: int,
+    art_h: int,
+    scene_scale: float | None = None,
+) -> tuple[int, int]:
+    """Return the SQUARE canvas dimensions for a given artwork size.
+
+    A square canvas is used instead of the old landscape (1792×1024) because:
+    - Portrait postcards filled only ~24 % of the 1792 px width, which caused
+      AI models to zoom in on the small subject and fill the empty space.
+    - A square canvas keeps the long side at ``scene_scale`` of the canvas,
+      so portrait postcards fill ~42 % of the canvas WIDTH and ~55 % of the
+      HEIGHT — a much more balanced composition that dramatically reduces the
+      zoom tendency.
+
+    The AR overlay scale values are derived from this canvas:
+      scale_x = canvas_side / art_w    (e.g. ~2.39 for 1000×1316 at 0.55)
+      scale_y = canvas_side / art_h    (≈ 1.818 = 1/scene_scale)
+    """
+    from chroma_pipeline import CHROMA_CANVAS_SCENE_SCALE_DEFAULT
+    ss = scene_scale if scene_scale is not None else CHROMA_CANVAS_SCENE_SCALE_DEFAULT
+    long_side = max(art_w, art_h)
+    side = max(64, int(round(long_side / ss)))
+    return (side, side)
+
+
 def create_ar_stage_reference(
     postcard_image: Image.Image,
     chroma_hex: str,
-    stage_size: tuple[int, int] = VIDEO_STAGE_SIZE,
-    postcard_height_ratio: float = 0.68,
+    stage_size: tuple[int, int] | None = None,  # None = auto square canvas
+    postcard_height_ratio: float = 0.68,  # kept for API compat, unused
 ) -> Image.Image:
-    """Create a horizontal AR reference canvas with solid chroma sides."""
-    stage_width, stage_height = stage_size
-    stage = Image.new("RGB", stage_size, chroma_hex)
-    artwork = postcard_image.convert("RGB")
+    """Create a square AR reference canvas with chroma breakout space.
 
-    target_height = int(stage_height * postcard_height_ratio)
-    scale = target_height / float(artwork.height)
-    target_width = max(1, int(round(artwork.width * scale)))
-    if target_width > int(stage_width * 0.58):
-        target_width = int(stage_width * 0.58)
-        scale = target_width / float(artwork.width)
-        target_height = max(1, int(round(artwork.height * scale)))
+    A square canvas (side = art_long_side / scene_scale) is used so:
+    - Portrait postcards fill ~42 % of canvas width (vs ~24 % landscape),
+      drastically reducing AI model zoom tendency.
+    - The canvas is balanced: equal chroma space above/below, generous
+      left/right chroma for subjects to extend into.
+    - No UV crop or aspect-ratio correction is needed in the AR viewer —
+      the square video maps cleanly to the square AR plane.
 
-    artwork = artwork.resize((target_width, target_height), Image.Resampling.LANCZOS)
-    left = int(round((stage_width - artwork.width) / 2))
-    top = int(round((stage_height - artwork.height) / 2))
-    stage.paste(artwork, (left, top))
-
-    return stage
+    Resulting AR overlay scale values (store these per-experience):
+      scale_x = canvas_side / art_w   (e.g. 2.39 for 1000×1316 at ss=0.55)
+      scale_y = canvas_side / art_h   (≈ 1.818 = 1/scene_scale)
+    """
+    del postcard_height_ratio
+    from chroma_pipeline import (
+        CHROMA_CANVAS_SCENE_SCALE_DEFAULT,
+        prepare_chroma_canvas,
+    )
+    art_w, art_h = postcard_image.size
+    canvas = stage_size if stage_size else ar_stage_canvas_size(
+        art_w, art_h, CHROMA_CANVAS_SCENE_SCALE_DEFAULT
+    )
+    return prepare_chroma_canvas(
+        postcard_image,
+        chroma_hex,
+        canvas_size=canvas,
+        scene_scale=CHROMA_CANVAS_SCENE_SCALE_DEFAULT,
+    )
 
 
 def create_sticker_ar_stage_reference(
     sticker_image: Image.Image,
     chroma_hex: str,
     stage_size: tuple[int, int] = VIDEO_STAGE_SIZE,
-    sticker_height_ratio: float = 0.62,
+    sticker_height_ratio: float = 0.62,  # kept for API compat, unused
 ) -> Image.Image:
-    """Create a horizontal AR reference canvas for a transparent or cutout sticker."""
-    stage_width, stage_height = stage_size
-    stage = Image.new("RGB", stage_size, chroma_hex)
-    sticker = sticker_image.convert("RGBA")
+    """Sticker-aware chroma canvas with dark-border scrubbing.
 
-    target_height = int(stage_height * sticker_height_ratio)
-    scale = target_height / float(sticker.height)
-    target_width = max(1, int(round(sticker.width * scale)))
-    if target_width > int(stage_width * 0.62):
-        target_width = int(stage_width * 0.62)
-        scale = target_width / float(sticker.width)
-        target_height = max(1, int(round(sticker.height * scale)))
-
-    sticker = sticker.resize((target_width, target_height), Image.Resampling.LANCZOS)
-    left = int(round((stage_width - sticker.width) / 2))
-    top = int(round((stage_height - sticker.height) / 2))
-    stage.paste(sticker.convert("RGB"), (left, top), sticker.getchannel("A"))
-
-    return stage
+    Delegates to :func:`chroma_pipeline.prepare_chroma_canvas_sticker`,
+    which repaints any edge-connected dark halo (common on die-cut
+    PNG exports) in the chroma color before the sticker hits the
+    canvas.  Uses landscape canvas matching :func:`create_ar_stage_reference`.
+    """
+    del sticker_height_ratio
+    from chroma_pipeline import (
+        CHROMA_CANVAS_SCENE_SCALE_STICKER,
+        prepare_chroma_canvas_sticker,
+    )
+    return prepare_chroma_canvas_sticker(
+        sticker_image,
+        chroma_hex,
+        canvas_size=stage_size,
+        scene_scale=CHROMA_CANVAS_SCENE_SCALE_STICKER,
+    )
 
 
 XAI_PROMPT_CHAR_LIMIT = 4096
-
-
-def _prompt_chroma_label(chroma_name: str) -> str:
-    """Lowercase chroma label for prompt text (matches UI names like 'green screen')."""
-    return chroma_name.lower()
-
-
-def _apply_interactive_breakout(user_prompt: str) -> str:
-    """Prepend the interactive breakout directive and append no-text guard."""
-    prompt = user_prompt.strip()
-    if not prompt:
-        prompt = "interacting with the viewer in a fun, engaging way"
-    composed = (
-        "Let's have a cool interactive experience with the subject itself "
-        "popping out of the postcard and " + prompt
-    )
-    if "no text" not in composed.lower():
-        composed = composed.rstrip(". ") + ". no text at all."
-    return composed
-
-
-def _build_seedance_ar_video_prompt(
-    user_prompt: str,
-    chroma_name: str,
-    motion_intensity: str = "Medium",
-    loop_mode: bool = False,
-    ar_safe_framing: bool = True,
-    intense_ar_animation: bool = False,
-    interactive_breakout: bool = False,
-) -> str:
-    """Seedance-optimized prompt: concise, structured, under 2000 chars total."""
-    prompt = user_prompt.strip()
-    if interactive_breakout:
-        prompt = _apply_interactive_breakout(prompt)
-    if not prompt:
-        prompt = "Subtle internal motion, gentle light shifts, cinematic, 4K."
-
-    chroma = _prompt_chroma_label(chroma_name)
-    intensity_word = {"Subtle": "subtle", "High": "bold"}.get(motion_intensity, "moderate")
-
-    parts: list[str] = []
-    if ar_safe_framing:
-        parts.append(
-            "Locked tripod, no reframing, no zoom, no pan, no scale change. "
-            "Postcard centered and static every frame. "
-            "The scene (sky, water, ground, environment) must NEVER extend past the postcard edges. "
-            "Only effects and subjects may pop out beyond the boundary."
-        )
-    parts.append(f"Animate inside the artwork only, {intensity_word} motion.")
-    if intense_ar_animation:
-        parts.append(
-            f"Effects MUST break out past the postcard edges — particles, splashes, light rays, "
-            f"energy bursts extending into the {chroma} area. At least 20% of animation energy "
-            f"spills beyond the frame. {chroma.capitalize()} areas with no active effect stay flat solid."
-        )
-    else:
-        parts.append(f"Flat solid {chroma} background, no shadows outside artwork.")
-    if loop_mode:
-        parts.append(
-            "SEAMLESS LOOP REQUIRED: final second transitions smoothly back to opening frame, "
-            "matching position, lighting, and motion state exactly. No abrupt cuts."
-        )
-    parts.append(f"{prompt}")
-    parts.append("No text overlays, no watermarks, no identity drift. Cinematic, 4K.")
-
-    composed = " ".join(parts)
-    return composed[:1950]
 
 
 def build_ar_video_prompt(
@@ -360,96 +332,44 @@ def build_ar_video_prompt(
     interactive_breakout: bool = False,
     **_kwargs: Any,
 ) -> str:
-    if provider == "fal":
-        return _build_seedance_ar_video_prompt(
-            user_prompt, chroma_name, motion_intensity,
-            loop_mode, ar_safe_framing, intense_ar_animation,
-            interactive_breakout,
-        )
+    """Build the AR-video prompt, routing to the best builder per provider.
 
-    prompt = user_prompt.strip()
-    if interactive_breakout:
-        prompt = _apply_interactive_breakout(prompt)
-    if not prompt:
-        prompt = "Bring the artwork to life with a short magical animation."
+    xAI Grok responds disproportionately well to uppercase labeled
+    blocks (``CAMERA:``, ``BACKDROP:``) — we ship that variant for
+    Grok and the standard pop-out prompt for everyone else (Sora,
+    Veo, Kling, Seedance).  Both variants live in
+    :mod:`chroma_pipeline` so the full "no spill, hard edges,
+    breakout" ruleset stays in one place.
+    """
+    from chroma_pipeline import build_popout_prompt, build_popout_prompt_grok
 
     normalized_asset_type = str(asset_type or "Postcard")
     _at = normalized_asset_type.lower()
-    is_sticker = _at == "sticker"
-    is_screen_print = "screen" in _at and "print" in _at
-    if is_sticker:
+    if _at == "sticker":
         asset_label = "sticker"
-    elif is_screen_print:
+    elif "screen" in _at and "print" in _at:
         asset_label = "screen print"
     else:
         asset_label = "postcard"
-    chroma = _prompt_chroma_label(chroma_name)
 
-    if ar_safe_framing:
-        motion_guidance = {
-            "Subtle": "Subtle internal motion only.",
-            "Medium": "Medium motion inside the artwork only.",
-            "High": "High-energy motion inside the artwork only.",
-        }.get(motion_intensity, "Medium motion inside the artwork only.")
-    else:
-        motion_guidance = {
-            "Subtle": "Use subtle, tasteful motion with small natural movements.",
-            "Medium": "Use medium motion with clear life and energy while preserving the design.",
-            "High": (
-                "Use high-energy motion, but keep the printed artwork readable and recognizable."
-            ),
-        }.get(motion_intensity, "Use medium motion with clear life and energy while preserving the design.")
+    builder = build_popout_prompt_grok if provider == "xAI" else build_popout_prompt
 
-    if loop_mode:
-        loop_guidance = (
-            "SEAMLESS LOOP REQUIRED: The final 1 second must transition smoothly back to the opening frame. "
-            "Match position, lighting, color grade, and motion state at start and end exactly — no abrupt "
-            "cuts, jumps, or flickers. The viewer must not be able to tell where the loop restarts. "
-        )
-    else:
-        loop_guidance = ""
-
-    if ar_safe_framing:
-        ar_lock = (
-            f"AR TRACKING LOCK: The {asset_label} is a frozen plate \u2014 same screen position, size, rotation, "
-            f"crop every frame. No zoom, Ken Burns, dolly, pan, drift, scale, tilt, warp, or re-center. "
-            f"Only animate inside the {asset_label} or effects emerging from it. "
-            f"SCENE CONTAINMENT: The design scene (sky, water, ground, horizon, environment, background artwork) "
-            f"must NEVER extend past the {asset_label} edges. The scene stays fully inside the {asset_label} boundary. "
-            f"Only effects (particles, splashes, light rays, energy) and subjects/characters may pop out beyond the edges. "
-        )
-    else:
-        ar_lock = ""
-
-    shape_word = "silhouette, " if is_sticker else "rectangular shape, "
-    asset_intro = (
-        f"AR {asset_label} animation from the reference image. "
-        f"Preserve {shape_word}proportions, subject, and design. "
+    composed = builder(
+        user_prompt=user_prompt,
+        chroma_hex_or_name=chroma_name,
+        source_label=source_label,
+        asset_type=asset_label,
+        motion_intensity=motion_intensity,
+        loop_mode=loop_mode,
+        ar_safe_framing=ar_safe_framing,
+        intense_breakout=bool(intense_ar_animation),
+        interactive_breakout=bool(interactive_breakout),
     )
-
-    if intense_ar_animation:
-        outside_guidance = (
-            f"BREAKOUT EFFECTS REQUIRED: Effects MUST visibly burst past the {asset_label} edges into the "
-            f"{chroma} chroma area — particles, splashes, flames, light rays, energy, debris, or atmospheric "
-            f"elements extending well beyond the frame. At least 20-30% of the animation energy should spill "
-            f"outside the {asset_label} boundary. Any {chroma} area with no active effect stays perfectly flat "
-            f"and solid. "
-        )
-    else:
-        outside_guidance = (
-            f"Outside the {asset_label}: flat solid {chroma} chroma-key, no shadows or motion. "
-        )
-
-    internal_motion = (
-        f"All motion anchored to the fixed {asset_label}; it never drifts, slides, rotates, or resizes. "
-    )
-
-    return (
-        ar_lock + asset_intro + outside_guidance
-        + f"{motion_guidance} Camera locked. {loop_guidance}{internal_motion}"
-        f"No captions, subtitles, UI, watermarks, or borders. "
-        f"Source: {source_label}. Animation direction: {prompt}"
-    )
+    # Seedance's prompt window cuts off around 2000 chars — keep a safe
+    # ceiling for every provider except Grok (which gets 4096).
+    if provider == "xAI":
+        return composed[:XAI_PROMPT_CHAR_LIMIT]
+    return composed[:1950]
 def build_video_export_paths(
     base_name_input: str,
     output_dir: Path = OUTPUTS_VIDEO_DIR,

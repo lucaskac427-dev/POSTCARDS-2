@@ -199,7 +199,7 @@ jwt.encode({"iss": KLING_ACCESS_KEY, "exp": now + 1800, "nbf": now - 5}, KLING_S
 - `slugify(raw, fallback="ar-experience")` — URL/fs-safe; leading digit prefixed `ar-`; max 48.
 - `experience_dir_for(slug)` / `unique_experience_dir(base_slug)`.
 - `process_image_target(source_image, slug, out_dir, overwrite=True)` — runs `node generate_image_target.mjs`; returns parsed JSON dict with `targetJsonPath`, `name`, `type`, `resources`, `imagePath`.
-- `build_ar_page(slug, title, target_data, overlay_aspect=(1.0,1.3), overlay_relpath="overlay.mp4", chroma_hex=None, chroma_similarity=0.35, chroma_smoothness=0.08, chroma_spill=0.15)` — single-experience HTML.
+- `build_ar_page(slug, title, target_data, overlay_aspect=(1.0,1.3), overlay_relpath="overlay.mp4", chroma_hex=None, chroma_similarity=0.28, chroma_smoothness=0.14, chroma_spill=0.80)` — single-experience HTML.
 - `stage_ar_experience(source_image, overlay_webm, slug, title, overlay_aspect=None, extra_metadata=None)` — legacy per-experience folder under `AR_OUTPUTS_DIR/<slug>/`.
 
 **Video introspection / chroma**
@@ -245,9 +245,9 @@ jwt.encode({"iss": KLING_ACCESS_KEY, "exp": now + 1800, "nbf": now - 5}, KLING_S
   "overlay_pix_fmt": "yuv420p",
   "overlay_has_alpha": false,
   "chroma_hex": "#00ff00",
-  "chroma_similarity": 0.35,
-  "chroma_smoothness": 0.08,
-  "chroma_spill": 0.15,
+  "chroma_similarity": 0.28,
+  "chroma_smoothness": 0.14,
+  "chroma_spill": 0.80,
   "overlay_transform": { "scale_x": 1.0, "scale_y": 1.0, "offset_x": 0.0, "offset_y": 0.0, "offset_z": 0.0, "rotation_z": 0.0 },
   "source_image": "/abs/path/to/marker.png",
   "extra": {}
@@ -290,8 +290,8 @@ import streamlit.components.v1 as components
 _AR_PLANE_EDITOR_DIR = Path("assets/ar_plane_editor").resolve()
 _ar_plane_editor = components.declare_component("viz_ar_plane_editor", path=str(_AR_PLANE_EDITOR_DIR))
 
-def ar_plane_editor(*, postcard, overlay, video, chromaHex, chromaSimilarity=0.35,
-                    chromaSmoothness=0.08, chromaSpill=0.15, aspectH, transform,
+def ar_plane_editor(*, postcard, overlay, video, chromaHex, chromaSimilarity=0.28,
+                    chromaSmoothness=0.14, chromaSpill=0.80, aspectH, transform,
                     height=640, key=None):
     return _ar_plane_editor(
         postcard=postcard, overlay=overlay, video=video,
@@ -310,9 +310,9 @@ def ar_plane_editor(*, postcard, overlay, video, chromaHex, chromaSimilarity=0.3
 | `overlay` | data URL | Static keyed PNG fallback (edit mode overlay) |
 | `video` | data URL | MP4 used in preview mode (shader texture source) |
 | `chromaHex` | `"#rrggbb"` | Shader key color |
-| `chromaSimilarity` | float (default 0.35) | Shader uniform |
-| `chromaSmoothness` | float (default 0.08) | Shader uniform |
-| `chromaSpill` | float (default 0.15) | Shader uniform |
+| `chromaSimilarity` | float (default 0.28) | Shader uniform — key-ball radius in BT.709 (Cb,Cr) |
+| `chromaSmoothness` | float (default 0.14) | Shader uniform — width of the spill-suppression fade band |
+| `chromaSpill` | float (default 0.80) | Shader uniform — strength of luma desaturation on fringe pixels |
 | `aspectH` | float | Marker plane aspect (height when width = 1.0) |
 | `transform` | dict | `{scale_x, scale_y, offset_x, offset_y, offset_z, rotation_z}` |
 | `height` | int px | Iframe height (`Streamlit.setFrameHeight`) |
@@ -386,8 +386,8 @@ def ar_plane_editor(*, postcard, overlay, video, chromaHex, chromaSimilarity=0.3
   "original_user_prompt": "...",
   "display_prompt_summary": "...",
   "composed_prompt": "...",
-  "selected_style_preset": "Rack Postcard Editorial",
-  "selected_style_category": "Rack Souvenir / Mature Retail",
+  "selected_style_preset": "1940s Americana pin-up",
+  "selected_style_category": "Modern Souvenir Poster",
   "selected_style_description": "...",
   "selected_template_name": "...",
   "selected_template_source": "built_in | custom",

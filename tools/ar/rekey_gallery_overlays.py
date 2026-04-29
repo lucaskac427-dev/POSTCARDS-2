@@ -50,6 +50,13 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 import eightwall_publish  # noqa: E402
 
+try:
+    import chroma_pipeline  # noqa: E402
+    _HAS_CHROMA_PIPELINE = True
+except Exception as _chroma_exc:  # pragma: no cover - best-effort
+    _HAS_CHROMA_PIPELINE = False
+    _chroma_pipeline_import_error = str(_chroma_exc)
+
 
 GALLERY_DIR = eightwall_publish.GALLERY_DIR
 MANIFEST_PATH = GALLERY_DIR / eightwall_publish.GALLERY_MANIFEST_FILENAME
@@ -208,6 +215,11 @@ def migrate_experience(entry: dict, runs: list[dict]) -> dict:
             chroma_hex = eightwall_publish.detect_chroma_backdrop_hex(source_mp4)
         except Exception:
             chroma_hex = None
+    if not chroma_hex and _HAS_CHROMA_PIPELINE:
+        try:
+            chroma_hex = chroma_pipeline.detect_chroma_from_video(source_mp4)
+        except Exception:
+            pass
 
     # Stage the MP4 + nuke the stale webm.  Back it up once so we can
     # roll back if ever needed (shader path doesn't look at it).
@@ -222,7 +234,24 @@ def migrate_experience(entry: dict, runs: list[dict]) -> dict:
                 pass
         overlay_webm.unlink(missing_ok=True)
 
-    shutil.copy2(source_mp4, overlay_mp4)
+    # Despill the MP4 before staging.  This scrubs color fringe off
+    # subject edges and flattens the backdrop to pure chroma so the
+    # WebGL shader at playback time has a clean source.  Falls back
+    # to a raw copy if chroma_pipeline is unavailable or the chroma
+    # color couldn't be determined.
+    despilled = False
+    if _HAS_CHROMA_PIPELINE and chroma_hex:
+        try:
+            chroma_pipeline.export_despilled_mp4(
+                source_mp4,
+                chroma_hex=chroma_hex,
+                output_path=overlay_mp4,
+            )
+            despilled = True
+        except Exception as exc:
+            print(f"    despill failed ({exc}); falling back to raw copy")
+    if not despilled:
+        shutil.copy2(source_mp4, overlay_mp4)
 
     # Manifest plumbing: point at the MP4, attach chroma params, strip
     # stale flags that only made sense when the overlay was pre-keyed.
@@ -278,6 +307,7 @@ def migrate_experience(entry: dict, runs: list[dict]) -> dict:
         "source_mp4": str(source_mp4),
         "chroma_hex": chroma_hex,
         "new_size_kb": overlay_mp4.stat().st_size // 1024,
+        "despilled": despilled,
     }
 
 
@@ -318,7 +348,8 @@ def main() -> int:
         else:
             chroma = result.get("chroma_hex") or "NONE"
             size_kb = result.get("new_size_kb")
-            detail = f"chroma={chroma}, mp4={size_kb} KB"
+            despill_tag = "despilled" if result.get("despilled") else "raw-copy"
+            detail = f"chroma={chroma}, mp4={size_kb} KB, {despill_tag}"
         print(f"  {result['status']}  ({detail})")
         results.append(result)
         if result["status"] == "updated":

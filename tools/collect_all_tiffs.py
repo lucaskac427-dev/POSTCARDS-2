@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Collect every TIFF in the project into a single flat folder.
+
+Why this script exists
+======================
+The user wants to color-tag favorite TIFFs in macOS Finder.  Finder
+tags live in the ``com.apple.metadata:_kMDItemUserTags`` extended
+attribute on each file, so we need files (not symlinks) sitting in
+one flat folder.
+
+Strategy
+--------
+1.  Walk the project root, ignoring this output folder + a couple of
+    junk paths (``.git``, ``node_modules``, the new ALL TIFFS folder).
+2.  Build a unique flat filename for each source TIFF using
+    ``<parent_dir_name>__<original_filename>``; if that still
+    collides, append ``__N`` to keep the original extension.
+3.  Copy with ``cp -c`` (macOS APFS clonefile / copy-on-write).
+    Same-volume CoW means the actual disk cost is ~0 bytes per file
+    until the user modifies one — which they won't, since color
+    tags are an extended attribute, not a content edit.
+4.  Write a sibling ``_INDEX.csv`` mapping ``flat_filename`` →
+    ``original_relative_path`` so the user can always trace any
+    tagged file back to its source design folder.
+
+We intentionally avoid:
+- Symlinks (Finder sometimes treats tags on symlinks oddly when
+  dragging across volumes).
+- Hardlinks (extended attributes including tags share the inode, so
+  tagging a hardlink would silently tag the original too).
+"""
+
+from __future__ import annotations
+
+import csv
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path("/Users/luke/Documents/New project")
+DEST = ROOT / "ALL TIFFS"
+SKIP_DIR_NAMES = {".git", "node_modules", "ALL TIFFS", ".venv", "__pycache__"}
+
+EXTS = {".tif", ".tiff"}
+
+
+def find_all_tiffs() -> list[Path]:
+    out: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        # Prune skipped dirs in-place so os.walk doesn't descend into them.
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIR_NAMES]
+        for fn in filenames:
+            if Path(fn).suffix.lower() in EXTS:
+                out.append(Path(dirpath) / fn)
+    return sorted(out)
+
+
+def safe_flat_name(src: Path, used: set[str]) -> str:
+    """Build a collision-free flat filename for *src*.
+
+    Preserves the original extension and embeds the parent folder
+    name so two ``v1.tiff`` files from different design folders don't
+    clobber each other.
+    """
+    parent = src.parent.name or "root"
+    base = f"{parent}__{src.stem}{src.suffix}"
+    if base not in used:
+        used.add(base)
+        return base
+    # Disambiguate further with __N suffix preserving extension.
+    n = 2
+    while True:
+        candidate = f"{parent}__{src.stem}__{n}{src.suffix}"
+        if candidate not in used:
+            used.add(candidate)
+            return candidate
+        n += 1
+
+
+def cow_copy(src: Path, dst: Path) -> None:
+    """``cp -c`` on macOS uses clonefile(2) — APFS CoW, ~0 disk cost.
+
+    Falls back to a plain ``shutil.copy2`` if ``cp -c`` fails for
+    any reason (e.g. cross-volume copy).
+    """
+    try:
+        subprocess.run(
+            ["cp", "-c", str(src), str(dst)],
+            check=True,
+            capture_output=True,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        shutil.copy2(src, dst)
+
+
+def main() -> None:
+    if not ROOT.exists():
+        print(f"FATAL: project root not found: {ROOT}", file=sys.stderr)
+        sys.exit(1)
+
+    DEST.mkdir(exist_ok=True)
+    print(f"Destination: {DEST}")
+
+    tiffs = find_all_tiffs()
+    print(f"Found {len(tiffs)} TIFF file(s) in the project.")
+
+    used_names: set[str] = set()
+    rows: list[tuple[str, str, int]] = []
+    copied = 0
+    skipped = 0
+    errors: list[tuple[Path, str]] = []
+    total_bytes = 0
+
+    for i, src in enumerate(tiffs, start=1):
+        try:
+            flat = safe_flat_name(src, used_names)
+            dst = DEST / flat
+            if dst.exists():
+                skipped += 1
+                rows.append((flat, str(src.relative_to(ROOT)), src.stat().st_size))
+                continue
+            cow_copy(src, dst)
+            sz = src.stat().st_size
+            total_bytes += sz
+            rows.append((flat, str(src.relative_to(ROOT)), sz))
+            copied += 1
+            if i % 50 == 0 or i == len(tiffs):
+                print(f"  [{i:4d}/{len(tiffs)}] copied so far: {copied}, skipped: {skipped}")
+        except Exception as exc:
+            errors.append((src, str(exc)))
+
+    index_path = DEST / "_INDEX.csv"
+    with index_path.open("w", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["flat_filename", "original_relative_path", "bytes"])
+        writer.writerows(rows)
+
+    readme_path = DEST / "_README.txt"
+    readme_path.write_text(
+        "ALL TIFFS — flat collection of every .tif/.tiff in the project.\n"
+        "================================================================\n\n"
+        "How this folder was created:\n"
+        f"  Generated by tools/collect_all_tiffs.py at "
+        f"`{ROOT.relative_to(ROOT.parent)}/tools/collect_all_tiffs.py`.\n"
+        f"  Each file was cloned via `cp -c` (APFS copy-on-write), so the\n"
+        "  disk cost is near zero until you modify the file.  Color tags\n"
+        "  are stored in extended attributes, NOT in the file content, so\n"
+        "  tagging a file here does NOT affect its CoW twin in the source\n"
+        "  design folder.\n\n"
+        "How to use:\n"
+        "  1. Open this folder in Finder (Cmd+1 = icon view shows thumbs).\n"
+        "  2. Right-click any TIFF -> Tags... -> pick a color (or use\n"
+        "     keyboard tags via System Settings -> Tags).\n"
+        "  3. To find what you've tagged, in Finder click on any tag\n"
+        "     color in the sidebar, or use a smart folder.\n\n"
+        "Tracing a flat filename back to its source:\n"
+        "  Open `_INDEX.csv` in this folder.  Each row maps the flat\n"
+        "  filename to its original relative path under the project root.\n\n"
+        "Re-running:\n"
+        "  Re-running the script is safe — existing destinations are\n"
+        "  skipped (so your tags survive).  New TIFFs added to the project\n"
+        "  will be appended on the next run.\n"
+    )
+
+    summary_lines = [
+        "",
+        "================================================================",
+        f"DONE.  Copied {copied}, skipped {skipped}, errored {len(errors)}.",
+        f"Cloned {total_bytes / (1024 * 1024):,.1f} MB of source TIFFs",
+        "(APFS clone — actual added disk usage is essentially zero).",
+        f"Index written to: {index_path}",
+        f"Open the folder:  open '{DEST}'",
+    ]
+    print("\n".join(summary_lines))
+
+    if errors:
+        print("\nErrors:")
+        for src, msg in errors[:20]:
+            print(f"  {src}\n    -> {msg}")
+        if len(errors) > 20:
+            print(f"  ...and {len(errors) - 20} more.")
+
+
+if __name__ == "__main__":
+    main()

@@ -7,6 +7,10 @@
     content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no"
   />
   <meta name="theme-color" content="#0b0f14" />
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
+  <meta name="viz-build" content="20260427-shared-video-v2-playkick" />
   <title>{{gallery_title}}</title>
 
   <!-- 8th Wall engine + xrextras (image tracking A-Frame components) -->
@@ -52,9 +56,37 @@
         schema: {
           src: { type: 'map', is: 'uniform' },
           chromaColor: { type: 'color', default: '#00ff00', is: 'uniform' },
-          similarity: { type: 'number', default: 0.35, is: 'uniform' },
-          smoothness: { type: 'number', default: 0.08, is: 'uniform' },
-          spill: { type: 'number', default: 0.15, is: 'uniform' }
+          // Defaults tuned for AI-generated videos with saturated purple
+          // backdrops + subjects that may sit chromatically near the key
+          // (e.g., underwater scenes with purple key → blue ocean).
+          // similarity is TIGHT so the key ball doesn't eat chromatically
+          // adjacent subject regions.  smoothness gives a generous fade
+          // band.  spill is HIGH so any residual purple tint on subject
+          // edges is aggressively desaturated — this replaces the fringe
+          // with neutral grey, which the eye reads as clean edge rather
+          // than purple halo.  Per-experience overrides travel alongside
+          // each entry in the manifest and are applied via the material
+          // properties below.
+          similarity: { type: 'number', default: 0.28, is: 'uniform' },
+          smoothness: { type: 'number', default: 0.14, is: 'uniform' },
+          spill: { type: 'number', default: 0.80, is: 'uniform' },
+          // ``ready`` gates the entire plane: when 0, the shader
+          // discards EVERY fragment, so the plane is fully
+          // invisible regardless of texture state.  JS flips this
+          // to 1.0 only once the <video> element has decoded its
+          // first frame (readyState >= HAVE_CURRENT_DATA = 2),
+          // then it ALSO kicks off the paired <audio>.  Without
+          // this gate, the texture is a black GPU buffer for the
+          // 100–600 ms it takes iOS Safari to demux + decode the
+          // first frame of an H.264 MP4, and since black pixels
+          // sit chromatically FAR from any real chroma key,
+          // ``dist < similarity`` is false for every pixel and
+          // the shader renders a full-plane black rectangle.
+          // At plane scales of ~3.5× marker width (typical for
+          // our manifests), that black rectangle fills the
+          // viewport — the exact "black box takes over the
+          // entire screen" symptom the user hit.
+          ready: { type: 'number', default: 0.0, is: 'uniform' }
         },
         vertexShader: [
           'varying vec2 vUv;',
@@ -70,6 +102,7 @@
           'uniform float similarity;',
           'uniform float smoothness;',
           'uniform float spill;',
+          'uniform float ready;',
           'varying vec2 vUv;',
           '',
           '// BT.709 chroma difference — distance in (Cb, Cr) is the right',
@@ -83,21 +116,42 @@
           '}',
           '',
           'void main() {',
+          '  // FIRST: if the <video> has not decoded a frame yet,',
+          '  // discard every fragment so the plane is invisible.',
+          '  // JS flips the ``ready`` uniform to 1.0 once video',
+          '  // readyState >= HAVE_CURRENT_DATA and then starts the',
+          '  // paired audio, so the subject + music appear in the',
+          '  // same frame instead of the user seeing a black box',
+          '  // while the first frame is still demuxing.',
+          '  if (ready < 0.5) discard;',
           '  vec4 px = texture2D(src, vUv);',
           '  vec2 pxChroma = rgbToChroma(px.rgb);',
           '  vec2 keyChroma = rgbToChroma(chromaColor);',
           '  float dist = distance(pxChroma, keyChroma);',
-          '  float alpha = smoothstep(similarity, similarity + smoothness, dist);',
-          '  // Spill suppression: for pixels still partially matched to the',
-          '  // key, fade their RGB toward the perpendicular chroma direction',
-          '  // so edge halos don\'t carry backdrop colour.',
+          '',
+          '  // Clean binary chroma-key.  Pixels whose chroma sits inside',
+          '  // the key ball are removed via ``discard``; everything else',
+          '  // renders at full opacity.  A narrow spill-fade band just',
+          '  // outside the ball desaturates any residual backdrop tint on',
+          '  // subject edges so the eye reads a clean silhouette rather',
+          '  // than a purple/green halo.',
+          '  //',
+          '  // We deliberately avoid neighbourhood voting / colour-bleed',
+          '  // schemes: when a subject hue sits chromatically close to',
+          '  // the key (e.g., underwater scene with a purple key), those',
+          '  // schemes either punch holes through the subject or smear',
+          '  // tinted pixels across the ocean.  A binary discard + strong',
+          '  // spill suppression is predictable, fast, and tunable per',
+          '  // experience via similarity / smoothness / spill sliders in',
+          '  // the plane editor.',
+          '  if (dist < similarity) discard;',
+          '',
           '  if (spill > 0.0 && dist < similarity + smoothness) {',
-          '    float t = 1.0 - clamp(dist / (similarity + smoothness), 0.0, 1.0);',
+          '    float t = 1.0 - clamp((dist - similarity) / max(smoothness, 1e-4), 0.0, 1.0);',
           '    float desat = dot(px.rgb, vec3(0.2627, 0.6780, 0.0593));',
           '    px.rgb = mix(px.rgb, vec3(desat), t * spill);',
           '  }',
-          '  if (alpha <= 0.001) discard;',
-          '  gl_FragColor = vec4(px.rgb, alpha);',
+          '  gl_FragColor = vec4(px.rgb, 1.0);',
           '}'
         ].join('\n')
       });
@@ -132,6 +186,21 @@
     }
     a-scene { width: 100%; height: 100%; }
 
+    /* ═══════════════════════════════════════════════════════════════
+       Start-AR "Florida Sunset Strip" loading screen.  A full
+       souvenir-postcard tableau: twilight → magenta → coral sky
+       gradient, a massive glowing sun low on the horizon with a
+       slow-rotating conic ray fan and pulsing halo, drifting
+       coral/salmon clouds, two palm silhouettes framing the scene
+       from below, a flamingo flying across every cycle (wings
+       flapping), turquoise ocean strip with a shimmering vertical
+       sun reflection, a retro Miami-Vice perspective neon grid
+       scrolling toward the horizon, gold sparkle dust motes, and
+       a warm frosted glass card carrying a coral-gold holographic
+       title and a sunset-gold Start button with a hot-pink neon
+       halo + specular sweep + waterdrop ripple on hover.
+       Respects prefers-reduced-motion.
+       ═══════════════════════════════════════════════════════════════ */
     #viz-start {
       position: fixed;
       inset: 0;
@@ -140,37 +209,755 @@
       align-items: center;
       justify-content: center;
       flex-direction: column;
-      gap: 18px;
       padding: 32px;
-      background: radial-gradient(1200px 800px at 50% 35%, #111827, #05080d 65%);
+      background:
+        linear-gradient(180deg,
+          #1a0a4e  0%,   /* upper twilight purple          */
+          #4a1366 14%,   /* deep indigo                    */
+          #9a2d72 28%,   /* magenta                        */
+          #e04d72 42%,   /* hot pink                       */
+          #ff7b5e 56%,   /* coral                          */
+          #ffb27a 64%,   /* peach                          */
+          #ffd08a 70%,   /* hazy gold (sun halo band)      */
+          #7fb6c8 74%,   /* turquoise water top            */
+          #2d6d90 88%,   /* deeper water                   */
+          #0f3658 100%); /* abyss                          */
       text-align: center;
+      overflow: hidden;
+      /* CRITICAL — touch-action: manipulation disables the iOS Safari
+         double-tap-zoom gesture on this element, which otherwise eats
+         single taps with a 300 ms delay + ambiguous second-tap
+         behaviour that matched the user's "press again, nothing
+         happens" report exactly.  user-scalable=no in the viewport
+         meta is deprecated + ignored on modern iOS, so this per-
+         element opt-out is how we actually get instant taps. */
+      touch-action: manipulation;
+      -webkit-touch-callout: none;
+      -webkit-user-select: none;
+              user-select: none;
+      /* DO NOT re-introduce ``isolation: isolate`` here.  Earlier
+         revisions used it together with a pseudo-element vignette
+         at ``z-index: 6`` to tidy up the stacking of the sunset
+         artwork, but the combination created an opaque new
+         stacking context where iOS Safari would occasionally
+         resolve taps to the vignette layer (whose ``pointer-
+         events: none`` means nothing happened).  The vignette
+         now uses ``z-index: 0`` instead of ``6`` so it cannot
+         accidentally stack above the .viz-start-inner card (z:5)
+         that owns the Start-AR button. */
     }
+    /* Cinematic vignette frames the whole scene.  ``pointer-events:
+       none`` means clicks pass straight through, and the lowered
+       z-index keeps it beneath the Start-AR button's stacking
+       context on every engine we've tested (iOS Safari 16/17/18,
+       Chrome Android, desktop). */
+    #viz-start::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      z-index: 0;
+      pointer-events: none;
+      background:
+        radial-gradient(ellipse at center, transparent 55%, rgba(20, 5, 40, 0.45) 100%),
+        radial-gradient(ellipse at 50% 100%, transparent 60%, rgba(8, 20, 40, 0.40) 100%);
+    }
+
+    /* Large glowing sun sitting on the horizon line (~70% down). */
+    .fl-sun {
+      position: absolute;
+      top: 68%;
+      left: 50%;
+      width: clamp(220px, 36vmin, 340px);
+      aspect-ratio: 1;
+      border-radius: 50%;
+      transform: translate(-50%, -50%);
+      background: radial-gradient(circle,
+        #fff8d4 0%,
+        #ffeba0 18%,
+        #ffc478 42%,
+        #ff8e5a 70%,
+        rgba(255, 110, 100, 0.25) 92%,
+        transparent 100%);
+      box-shadow:
+        0 0 80px  rgba(255, 210, 140, 0.70),
+        0 0 160px rgba(255, 150, 110, 0.55),
+        0 0 260px rgba(255, 110, 100, 0.35);
+      filter: saturate(110%);
+      z-index: 1;
+      pointer-events: none;
+      animation: fl-sun-pulse 4.2s ease-in-out infinite;
+    }
+    /* Heat-distortion halo — second ring that expands and fades. */
+    .fl-sun::after {
+      content: "";
+      position: absolute;
+      inset: -18%;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(255, 220, 150, 0.22) 35%, transparent 75%);
+      animation: fl-sun-halo 3.6s ease-in-out infinite;
+    }
+    @keyframes fl-sun-pulse {
+      0%, 100% { transform: translate(-50%, -50%) scale(1);    }
+      50%      { transform: translate(-50%, -50%) scale(1.03); }
+    }
+    @keyframes fl-sun-halo {
+      0%, 100% { opacity: 0.45; transform: scale(1);    }
+      50%      { opacity: 0.95; transform: scale(1.12); }
+    }
+
+    /* Rotating conic-gradient ray fan radiating out from the sun. */
+    .fl-rays {
+      position: absolute;
+      top: 68%;
+      left: 50%;
+      width: 180vmax;
+      aspect-ratio: 1;
+      transform: translate(-50%, -50%);
+      background: conic-gradient(from 0deg,
+        transparent 0deg,  rgba(255, 225, 170, 0.10) 3deg,  transparent 8deg,
+        transparent 28deg, rgba(255, 225, 170, 0.08) 32deg, transparent 38deg,
+        transparent 58deg, rgba(255, 225, 170, 0.10) 62deg, transparent 68deg,
+        transparent 92deg, rgba(255, 225, 170, 0.08) 96deg, transparent 100deg,
+        transparent 128deg,rgba(255, 225, 170, 0.10) 132deg,transparent 138deg,
+        transparent 162deg,rgba(255, 225, 170, 0.08) 166deg,transparent 172deg,
+        transparent 198deg,rgba(255, 225, 170, 0.10) 202deg,transparent 208deg,
+        transparent 228deg,rgba(255, 225, 170, 0.08) 232deg,transparent 238deg,
+        transparent 262deg,rgba(255, 225, 170, 0.10) 266deg,transparent 272deg,
+        transparent 298deg,rgba(255, 225, 170, 0.08) 302deg,transparent 308deg,
+        transparent 332deg,rgba(255, 225, 170, 0.10) 336deg,transparent 342deg,
+        transparent 360deg);
+      mix-blend-mode: screen;
+      z-index: 0;
+      pointer-events: none;
+      filter: blur(1.5px);
+      animation: fl-rays-spin 90s linear infinite;
+      opacity: 0.7;
+      mask-image: radial-gradient(circle at center, transparent 8%, #000 18%, #000 55%, transparent 85%);
+      -webkit-mask-image: radial-gradient(circle at center, transparent 8%, #000 18%, #000 55%, transparent 85%);
+    }
+    @keyframes fl-rays-spin { to { transform: translate(-50%, -50%) rotate(360deg); } }
+
+    /* Vertical shimmering sun reflection on the water below. */
+    .fl-trail {
+      position: absolute;
+      top: 68%;
+      left: 50%;
+      width: clamp(180px, 28vmin, 280px);
+      height: 34%;
+      transform: translateX(-50%);
+      clip-path: polygon(42% 0%, 58% 0%, 100% 100%, 0% 100%);
+      background: linear-gradient(180deg,
+        rgba(255, 235, 170, 0.85) 0%,
+        rgba(255, 200, 130, 0.55) 20%,
+        rgba(255, 160, 100, 0.30) 55%,
+        rgba(255, 130, 100, 0.10) 85%,
+        transparent 100%);
+      filter: blur(2.5px);
+      mix-blend-mode: screen;
+      z-index: 2;
+      pointer-events: none;
+      opacity: 0.95;
+    }
+    /* Horizontal shimmer bands that scroll up the trail. */
+    .fl-trail::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: repeating-linear-gradient(
+        0deg,
+        transparent, transparent 12px,
+        rgba(255, 245, 210, 0.45) 12px,
+        rgba(255, 245, 210, 0.45) 16px);
+      animation: fl-trail-move 3.2s linear infinite;
+      mix-blend-mode: overlay;
+    }
+    @keyframes fl-trail-move {
+      from { background-position: 0 0;    }
+      to   { background-position: 0 -28px;}
+    }
+
+    /* Drifting coral/salmon clouds. */
+    .fl-clouds { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
+    .fl-cloud {
+      position: absolute;
+      border-radius: 50%;
+      filter: blur(26px);
+      mix-blend-mode: screen;
+      animation: fl-cloud-drift var(--dur, 40s) linear infinite;
+      animation-delay: var(--delay, 0s);
+    }
+    .fl-cloud.c1 { top: 18%; left: -15%; width: 420px; height: 90px; background: rgba(255, 170, 140, 0.55); --dur: 55s; }
+    .fl-cloud.c2 { top: 32%; left: -25%; width: 520px; height: 110px; background: rgba(255, 130, 160, 0.45); --dur: 70s; --delay: -20s; }
+    .fl-cloud.c3 { top: 10%; left: -20%; width: 360px; height: 80px; background: rgba(255, 210, 170, 0.50); --dur: 60s; --delay: -38s; }
+    .fl-cloud.c4 { top: 46%; left: -15%; width: 460px; height: 70px; background: rgba(255, 180, 120, 0.35); --dur: 80s; --delay: -15s; }
+    @keyframes fl-cloud-drift {
+      from { transform: translateX(0);      }
+      to   { transform: translateX(130vw);  }
+    }
+
+    /* Retro Miami-Vice neon perspective grid scrolling toward horizon. */
+    .fl-grid {
+      position: absolute;
+      left: 0; right: 0;
+      bottom: 0;
+      height: 32%;
+      z-index: 2;
+      pointer-events: none;
+      perspective: 420px;
+      perspective-origin: 50% -20%;
+      overflow: hidden;
+      opacity: 0.55;
+      mix-blend-mode: screen;
+      mask-image: linear-gradient(180deg, transparent 0%, #000 40%, #000 100%);
+      -webkit-mask-image: linear-gradient(180deg, transparent 0%, #000 40%, #000 100%);
+    }
+    .fl-grid::before {
+      content: "";
+      position: absolute;
+      top: 0; left: -50%;
+      width: 200%;
+      height: 300%;
+      background:
+        repeating-linear-gradient(0deg,
+          transparent 0,  transparent 38px,
+          rgba(255, 90, 180, 0.70) 38px, rgba(255, 90, 180, 0.70) 40px),
+        repeating-linear-gradient(90deg,
+          transparent 0,  transparent 60px,
+          rgba(110, 220, 255, 0.70) 60px, rgba(110, 220, 255, 0.70) 62px);
+      transform: rotateX(62deg);
+      transform-origin: 50% 0%;
+      animation: fl-grid-scroll 5s linear infinite;
+      filter: drop-shadow(0 0 6px rgba(255, 90, 180, 0.60)) drop-shadow(0 0 4px rgba(110, 220, 255, 0.40));
+    }
+    @keyframes fl-grid-scroll {
+      from { transform: rotateX(62deg) translateY(0);    }
+      to   { transform: rotateX(62deg) translateY(40px); }
+    }
+
+    /* Flamingo flying across the scene.  Body + leading wing animate
+       independently so the wing flaps while the silhouette glides. */
+    .fl-flamingo {
+      position: absolute;
+      top: 26%;
+      left: -18%;
+      width: clamp(120px, 16vw, 180px);
+      z-index: 3;
+      pointer-events: none;
+      filter: drop-shadow(0 6px 14px rgba(80, 10, 40, 0.40));
+      animation: fl-flamingo-fly 28s linear infinite;
+    }
+    .fl-flamingo .wing {
+      transform-origin: 120px 55px;
+      animation: fl-wing-flap 0.8s ease-in-out infinite;
+    }
+    @keyframes fl-flamingo-fly {
+      0%   { left: -22%; top: 30%; transform: rotate(-3deg); opacity: 0; }
+      6%   { opacity: 1; }
+      45%  { left: 45%;  top: 20%; transform: rotate( 1deg); }
+      94%  { opacity: 1; }
+      100% { left: 120%; top: 26%; transform: rotate(-2deg); opacity: 0; }
+    }
+    @keyframes fl-wing-flap {
+      0%, 100% { transform: rotate(-18deg); }
+      50%      { transform: rotate( 22deg); }
+    }
+
+    /* Palm tree silhouettes in the foreground. */
+    .fl-palms {
+      position: absolute;
+      bottom: -2%;
+      left: 0; right: 0;
+      height: 70%;
+      z-index: 4;
+      pointer-events: none;
+    }
+    .fl-palm {
+      position: absolute;
+      bottom: 0;
+      filter: drop-shadow(0 4px 20px rgba(0, 0, 0, 0.55));
+      transform-origin: 50% 100%;
+      animation: fl-palm-sway 6.5s ease-in-out infinite;
+    }
+    .fl-palm.left  { left: -4%;  height: 88%;  animation-delay: -0.8s; }
+    .fl-palm.right { right: -2%; height: 74%;  animation-delay: -2.2s; transform: scaleX(-1); }
+    @keyframes fl-palm-sway {
+      0%, 100% { transform: rotate(-0.8deg); }
+      50%      { transform: rotate( 1.2deg); }
+    }
+    .fl-palm.right { animation-name: fl-palm-sway-r; }
+    @keyframes fl-palm-sway-r {
+      0%, 100% { transform: scaleX(-1) rotate(-0.8deg); }
+      50%      { transform: scaleX(-1) rotate( 1.2deg); }
+    }
+
+    /* Gold sparkle dust motes rising from below (same scatter JS
+       as before — we just retint the radial gradient). */
+    .viz-plankton {
+      position: absolute;
+      inset: 0;
+      z-index: 3;
+      pointer-events: none;
+    }
+    .viz-plankton .p {
+      position: absolute;
+      border-radius: 50%;
+      background: radial-gradient(circle,
+        #ffffff 0%,
+        #ffeba0 28%,
+        rgba(255, 180, 100, 0.55) 55%,
+        transparent 100%);
+      box-shadow:
+        0 0 8px  2px rgba(255, 220, 150, 0.60),
+        0 0 20px 4px rgba(255, 140, 100, 0.30);
+      animation: viz-plankton-rise var(--dur, 22s) linear infinite;
+      animation-delay: var(--delay, 0s);
+      opacity: 0;
+    }
+    @keyframes viz-plankton-rise {
+      0%   { transform: translate3d(0, 0, 0);           opacity: 0; }
+      8%   { opacity: 1; }
+      50%  { transform: translate3d(-18px, -50vh, 0);   opacity: 0.9; }
+      92%  { opacity: 0.80; }
+      100% { transform: translate3d(26px, -108vh, 0);   opacity: 0; }
+    }
+
+    /* Parallax surface waves on the ocean strip. */
+    .viz-waves {
+      position: absolute;
+      bottom: -6px;
+      left: 0;
+      width: 100%;
+      height: 140px;
+      z-index: 3;
+      pointer-events: none;
+      opacity: 0.55;
+    }
+    .viz-waves svg {
+      position: absolute;
+      left: 0;
+      width: 200%;
+      height: 100%;
+      animation: viz-wave-slide 18s linear infinite;
+    }
+    .viz-waves svg.w1 { bottom: 0;   }
+    .viz-waves svg.w2 { bottom: 10px; animation-duration: 24s; animation-direction: reverse; opacity: 0.75; }
+    @keyframes viz-wave-slide {
+      from { transform: translateX(0);    }
+      to   { transform: translateX(-50%); }
+    }
+
+    /* Warm frosted hero card with sunset iridescent rotating rim. */
+    .viz-start-inner {
+      position: relative;
+      z-index: 5;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+      max-width: 460px;
+      padding: 38px 32px 34px;
+      border-radius: 30px;
+      background: linear-gradient(180deg,
+        rgba(255, 230, 200, 0.10) 0%,
+        rgba(255, 180, 170, 0.04) 100%);
+      border: 1px solid rgba(255, 220, 200, 0.22);
+      backdrop-filter: blur(26px) saturate(150%);
+      -webkit-backdrop-filter: blur(26px) saturate(150%);
+      box-shadow:
+        0 50px 100px -30px rgba(80, 10, 40, 0.55),
+        0 0 60px -10px rgba(255, 130, 100, 0.35),
+        inset 0 1px 0 rgba(255, 230, 200, 0.22);
+      animation: viz-card-rise 1100ms cubic-bezier(.2, .7, .2, 1) both;
+    }
+    .viz-start-inner::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      pointer-events: none;
+      background: linear-gradient(180deg, rgba(255, 245, 220, 0.28) 0%, transparent 24%);
+      mix-blend-mode: overlay;
+    }
+    /* Rotating sunset iridescent rim. */
+    .viz-start-inner::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      pointer-events: none;
+      padding: 1px;
+      background: conic-gradient(from 180deg at 50% 50%,
+        rgba(255, 170, 100, 0)    0%,
+        rgba(255, 180, 120, 0.70) 16%,
+        rgba(255, 100, 160, 0.60) 34%,
+        rgba(180, 130, 255, 0.50) 52%,
+        rgba(255, 220, 130, 0.70) 72%,
+        rgba(255, 170, 100, 0.70) 90%,
+        rgba(255, 170, 100, 0)    100%);
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+              mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor;
+              mask-composite: exclude;
+      animation: viz-card-rim 12s linear infinite;
+      opacity: 0.85;
+    }
+    @keyframes viz-card-rise {
+      from { opacity: 0; transform: translateY(16px) scale(0.97); filter: blur(5px); }
+      to   { opacity: 1; transform: translateY(0)    scale(1);    filter: blur(0);   }
+    }
+    @keyframes viz-card-rim { to { transform: rotate(360deg); } }
+
+    .viz-start-eyebrow {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.38em;
+      text-transform: uppercase;
+      color: rgba(255, 215, 180, 0.95);
+      margin-bottom: 2px;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      text-shadow: 0 0 12px rgba(255, 140, 100, 0.55);
+    }
+    .viz-start-eyebrow::before,
+    .viz-start-eyebrow::after {
+      content: "";
+      width: 22px;
+      height: 1px;
+      background: linear-gradient(90deg, transparent, rgba(255, 180, 130, 0.80), transparent);
+    }
+
+    /* Sunset holographic title — the gradient cycles coral → gold →
+       hot pink → magenta, drop-shadowed by a warm peach glow. */
     #viz-start h1 {
-      font-size: 22px;
+      font-size: clamp(32px, 8.5vw, 48px);
       margin: 0;
-      font-weight: 600;
-      letter-spacing: 0.2px;
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      line-height: 1.05;
+      background: linear-gradient(
+        120deg,
+        #fff4d6  0%,
+        #ffd37a 14%,
+        #ff8f5a 28%,
+        #ff5f9a 42%,
+        #ffaad0 56%,
+        #ffd37a 70%,
+        #fff4d6 84%,
+        #ff8f5a 100%
+      );
+      background-size: 300% 100%;
+      -webkit-background-clip: text;
+      background-clip: text;
+      -webkit-text-fill-color: transparent;
+      color: transparent;
+      filter: drop-shadow(0 2px 14px rgba(255, 150, 110, 0.55));
+      animation: viz-holographic 7s linear infinite;
     }
+    @keyframes viz-holographic {
+      from { background-position:   0% 50%; }
+      to   { background-position: 300% 50%; }
+    }
+
     #viz-start p {
-      font-size: 14px;
-      opacity: 0.82;
-      max-width: 320px;
-      line-height: 1.5;
+      font-size: 15px;
+      color: rgba(255, 240, 225, 0.86);
+      max-width: 340px;
+      line-height: 1.55;
       margin: 0;
+      text-shadow: 0 1px 4px rgba(60, 10, 30, 0.45);
     }
+
+    /* Sunset-gold Start button with hot-pink neon halo.
+       ────────────────────────────────────────────────────────────
+       CRITICAL — this element is the Start-AR tap target.  Three
+       properties are NON-NEGOTIABLE for reliable taps on iOS
+       Safari, where repeated user reports said taps on this
+       button were being swallowed:
+         * ``touch-action: manipulation`` — disables the 300 ms
+           double-tap-zoom gesture on iOS.  Without it, iOS waits
+           after the first tap to see if a second tap is coming,
+           and if the user taps again ("I press it again,
+           nothing happens") iOS treats it as a cancelled
+           double-tap and fires NO click at all.
+         * NO continuously-running ``transform`` animation on the
+           button itself.  When a button runs a keyframe
+           animation on ``transform``, iOS Safari's hit-testing
+           occasionally resolves taps against the untransformed
+           position, missing the button entirely.  The old
+           ``viz-btn-breathe`` keyframes ran on .transform and
+           caused exactly this class of miss.  Animate
+           ``box-shadow`` + the ``::before`` halo instead —
+           neither affects hit-testing geometry.
+         * NO ``isolation: isolate``.  Combined with the
+           ``::before`` (z:-1) and ``::after`` pseudo layers
+           this built a nested stacking context that iOS 17+
+           hit-tests inconsistently, occasionally swallowing
+           the tap into a pseudo-element.  The button owns its
+           own stacking implicitly via ``position: relative``,
+           which is sufficient. */
     #viz-start button {
       appearance: none;
       border: 0;
-      border-radius: 999px;
-      padding: 14px 28px;
+      position: relative;
+      margin-top: 14px;
+      padding: 18px 48px;
       font-size: 15px;
-      font-weight: 600;
-      background: linear-gradient(135deg, #4f9dff, #a76bff);
-      color: #fff;
+      font-weight: 800;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: #3a0a1e;
+      background:
+        radial-gradient(ellipse at 30% 25%, rgba(255, 255, 240, 0.92) 0%, transparent 55%),
+        linear-gradient(135deg,
+          #fff4d6  0%,
+          #ffd37a 32%,
+          #ff9a6a 62%,
+          #ff5f7a 100%);
+      border-radius: 999px;
       cursor: pointer;
-      box-shadow: 0 10px 36px rgba(79, 157, 255, 0.32);
+      overflow: hidden;
+      touch-action: manipulation;
+      -webkit-tap-highlight-color: rgba(255, 255, 255, 0.25);
+      -webkit-user-select: none;
+              user-select: none;
+      box-shadow:
+        0 20px 60px rgba(255, 95, 150, 0.55),
+        0  6px 16px rgba(80, 10, 40, 0.45),
+        inset 0  1px 0 rgba(255, 250, 220, 0.85),
+        inset 0 -6px 14px rgba(130, 30, 40, 0.25);
+      transition: box-shadow .3s ease;
+      animation: viz-btn-glow 3.6s ease-in-out infinite;
     }
+    #viz-start button:active {
+      box-shadow:
+        0 12px 30px rgba(255, 95, 150, 0.65),
+        0  3px  8px rgba(80, 10, 40, 0.55),
+        inset 0  1px 0 rgba(255, 250, 220, 0.95),
+        inset 0 -4px 10px rgba(130, 30, 40, 0.30);
+    }
+
+    /* Orbital neon-pink conic halo. */
+    #viz-start button::before {
+      content: "";
+      position: absolute;
+      inset: -5px;
+      z-index: -1;
+      border-radius: inherit;
+      background: conic-gradient(from 0deg,
+        rgba(255, 90, 180, 0)     0%,
+        rgba(255, 90, 180, 0.95)  10%,
+        rgba(255, 210, 120, 0.82) 25%,
+        rgba(255, 255, 240, 1.00) 40%,
+        rgba(255, 130, 210, 0.82) 55%,
+        rgba(255, 90, 180, 0.95)  70%,
+        rgba(255, 90, 180, 0)     82%,
+        rgba(255, 90, 180, 0)     100%);
+      filter: blur(9px);
+      animation: viz-btn-spin 5s linear infinite;
+      opacity: 1;
+    }
+    /* Specular shimmer sweep. */
+    #viz-start button::after {
+      content: "";
+      position: absolute;
+      top: -10%; bottom: -10%;
+      left: -45%;
+      width: 50%;
+      background: linear-gradient(100deg,
+        transparent 8%,
+        rgba(255, 255, 255, 0.82) 50%,
+        transparent 92%);
+      transform: skewX(-20deg);
+      animation: viz-btn-shimmer 4.2s ease-in-out infinite;
+      pointer-events: none;
+      mix-blend-mode: overlay;
+    }
+    /* Waterdrop ripple — expands + fades on hover / focus. */
+    #viz-start button .viz-ripple {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(255,255,255,0.75) 0%, rgba(255,255,255,0.12) 45%, transparent 75%);
+      transform: translate(-50%, -50%) scale(0);
+      opacity: 0;
+      pointer-events: none;
+    }
+    #viz-start button:hover .viz-ripple,
+    #viz-start button:focus-visible .viz-ripple {
+      animation: viz-btn-ripple 1.6s ease-out infinite;
+    }
+    @keyframes viz-btn-ripple {
+      0%   { transform: translate(-50%, -50%) scale(0);  opacity: 0.85; }
+      100% { transform: translate(-50%, -50%) scale(26); opacity: 0;    }
+    }
+
+    /* Glow-only pulse.  Animating box-shadow + filter leaves the
+       button's layout box untouched, so iOS Safari hit-testing
+       always resolves taps to the button.  Animating transform
+       (the previous approach) caused taps to miss mid-animation. */
+    @keyframes viz-btn-glow {
+      0%, 100% {
+        box-shadow:
+          0 20px 60px rgba(255, 95, 150, 0.55),
+          0  6px 16px rgba(80, 10, 40, 0.45),
+          inset 0  1px 0 rgba(255, 250, 220, 0.85),
+          inset 0 -6px 14px rgba(130, 30, 40, 0.25);
+        filter: brightness(1);
+      }
+      50% {
+        box-shadow:
+          0 28px 78px rgba(255, 95, 150, 0.80),
+          0  8px 22px rgba(80, 10, 40, 0.55),
+          inset 0  1px 0 rgba(255, 250, 220, 0.95),
+          inset 0 -6px 14px rgba(130, 30, 40, 0.28);
+        filter: brightness(1.05);
+      }
+    }
+    @keyframes viz-btn-spin    { to { transform: rotate(360deg); } }
+    @keyframes viz-btn-shimmer {
+      0%   { left: -45%; }
+      60%  { left: 120%; }
+      100% { left: 120%; }
+    }
+
+    .viz-btn-arrow {
+      display: inline-block;
+      margin-left: 10px;
+      transition: transform .3s ease;
+    }
+    #viz-start button:hover .viz-btn-arrow { transform: translateX(6px); }
+
+    .viz-start-hint {
+      margin-top: 16px;
+      font-size: 12px;
+      color: rgba(255, 225, 200, 0.65);
+      letter-spacing: 0.06em;
+    }
+    .viz-start-hint::before { content: "·"; color: rgba(255, 170, 130, 0.85); margin-right: 6px; }
+
     #viz-start.hidden { display: none; }
+
+    @media (prefers-reduced-motion: reduce) {
+      #viz-start *,
+      #viz-start::before,
+      #viz-start::after,
+      .viz-start-inner::after { animation: none !important; }
+      .viz-plankton .p { display: none; }
+    }
+
+    /* ═══════════════════════════════════════════════════════════════
+       8th Wall xrextras-loading splash overrides — matching Florida
+       Sunset palette so the engine-loading screen reads as a
+       continuous moment with the #viz-start scene it hands off to.
+       ═══════════════════════════════════════════════════════════════ */
+    #loadBackground {
+      background:
+        linear-gradient(180deg,
+          #1a0a4e  0%,
+          #4a1366 14%,
+          #9a2d72 30%,
+          #e04d72 48%,
+          #ff7b5e 66%,
+          #ffb27a 78%,
+          #ffd08a 86%,
+          #7fb6c8 92%,
+          #2d6d90 100%) !important;
+    }
+    /* Suppress the default 8thwall logo image — we ship our own
+       animated mark below.  The CSS fallback covers older xrextras
+       builds that do not honour the ``loadImage`` attribute. */
+    #loadImage,
+    .loadImage,
+    [class*="loadImage"] { display: none !important; }
+
+    /* Inject a soft caustic overlay + a single large bubble in the
+       centre of the xrextras splash via the container's ::after so
+       we don't need extra DOM. */
+    #loadBackground::before {
+      content: "";
+      position: absolute;
+      inset: -20%;
+      z-index: 0;
+      pointer-events: none;
+      background:
+        radial-gradient(circle at 30% 40%, rgba(138, 255, 235, 0.10), transparent 35%),
+        radial-gradient(circle at 70% 60%, rgba(64, 188, 212, 0.13),  transparent 38%),
+        radial-gradient(circle at 50% 20%, rgba(255, 255, 255, 0.08), transparent 30%);
+      filter: blur(40px);
+      animation: viz-godray-drift 22s ease-in-out infinite;
+    }
+    #loadBackground::after {
+      content: "";
+      position: absolute;
+      top: 68%; left: 50%;
+      transform: translate(-50%, -50%);
+      width: clamp(160px, 32vmin, 260px);
+      height: clamp(160px, 32vmin, 260px);
+      border-radius: 50%;
+      background: radial-gradient(circle,
+        #fff8d4 0%,
+        #ffeba0 18%,
+        #ffc478 42%,
+        #ff8e5a 70%,
+        rgba(255, 110, 100, 0.25) 92%,
+        transparent 100%);
+      box-shadow:
+        0 0 80px  rgba(255, 210, 140, 0.70),
+        0 0 160px rgba(255, 150, 110, 0.55),
+        0 0 260px rgba(255, 110, 100, 0.35);
+      animation: viz-splash-pulse 2.8s ease-in-out infinite;
+      z-index: 1;
+    }
+    @keyframes viz-splash-pulse {
+      0%, 100% { transform: translate(-50%, -50%) scale(1);    opacity: 0.85; }
+      50%      { transform: translate(-50%, -50%) scale(1.08); opacity: 1;    }
+    }
+
+    /* xrextras "requesting permissions" overlay. */
+    #requestingCameraPermissions,
+    #requestingCameraIcon {
+      color: rgba(236, 250, 255, 0.92) !important;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
+      letter-spacing: 0.02em !important;
+      text-shadow: 0 1px 6px rgba(0, 20, 40, 0.55);
+    }
+
+    /* Permission prompt dialog (grant camera / motion access). */
+    .prompt-box-8w {
+      background: linear-gradient(180deg, rgba(255, 230, 200, 0.10) 0%, rgba(255, 180, 170, 0.04) 100%) !important;
+      border: 1px solid rgba(255, 220, 200, 0.24) !important;
+      border-radius: 24px !important;
+      backdrop-filter: blur(24px) saturate(150%) !important;
+      -webkit-backdrop-filter: blur(24px) saturate(150%) !important;
+      color: rgba(255, 240, 225, 0.92) !important;
+      box-shadow:
+        0 40px 80px -30px rgba(80, 10, 40, 0.55),
+        0 0 60px -10px rgba(255, 130, 100, 0.35),
+        inset 0 1px 0 rgba(255, 230, 200, 0.22) !important;
+    }
+    .prompt-box-8w-inner { color: rgba(255, 240, 225, 0.88) !important; }
+    .prompt-button-8w {
+      background: linear-gradient(135deg, #fff4d6 0%, #ffd37a 32%, #ff9a6a 62%, #ff5f7a 100%) !important;
+      color: #3a0a1e !important;
+      border: 0 !important;
+      border-radius: 999px !important;
+      padding: 12px 28px !important;
+      font-weight: 700 !important;
+      letter-spacing: 0.08em !important;
+      text-transform: uppercase !important;
+      box-shadow:
+        0 10px 28px rgba(255, 95, 150, 0.50),
+        inset 0 1px 0 rgba(255, 250, 220, 0.80) !important;
+    }
+    .button-secondary-8w {
+      background: rgba(30, 10, 40, 0.55) !important;
+      color: rgba(255, 230, 210, 0.88) !important;
+      border: 1px solid rgba(255, 200, 180, 0.22) !important;
+    }
 
     #viz-hint, #viz-title {
       position: fixed;
@@ -243,10 +1030,309 @@
 </head>
 <body>
   <div id="viz-start">
-    <h1>{{gallery_title}}</h1>
-    <p>Point your camera at any registered postcard to watch it come to life.</p>
-    <button id="viz-start-btn">Start AR</button>
+    <!-- Rotating ray fan behind the sun. -->
+    <div class="fl-rays" aria-hidden="true"></div>
+
+    <!-- Drifting coral/salmon clouds. -->
+    <div class="fl-clouds" aria-hidden="true">
+      <span class="fl-cloud c1"></span>
+      <span class="fl-cloud c2"></span>
+      <span class="fl-cloud c3"></span>
+      <span class="fl-cloud c4"></span>
+    </div>
+
+    <!-- The sun — glowing disc on the horizon. -->
+    <div class="fl-sun" aria-hidden="true"></div>
+
+    <!-- Sun reflection trail on the water below. -->
+    <div class="fl-trail" aria-hidden="true"></div>
+
+    <!-- Flamingo flying across the scene, wings flapping. -->
+    <svg class="fl-flamingo" viewBox="0 0 240 140" aria-hidden="true">
+      <defs>
+        <linearGradient id="fl-body" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%"   stop-color="#ff8fb6"/>
+          <stop offset="60%"  stop-color="#ff5d90"/>
+          <stop offset="100%" stop-color="#d43a75"/>
+        </linearGradient>
+      </defs>
+      <!-- Body, long S-neck, head, beak, trailing legs. -->
+      <path d="M30 90
+               Q50 82 78 82
+               Q100 82 120 72
+               Q140 62 160 58
+               Q178 55 192 48
+               Q200 44 206 36
+               Q210 30 213 24
+               Q215 18 218 16
+               L220 12
+               Q224 10 226 14
+               Q228 18 226 22
+               L224 26
+               Q222 30 225 34
+               Q228 38 234 40
+               Q238 42 238 46
+               L237 50
+               Q235 54 230 54
+               Q224 54 218 52
+               Q212 50 206 52
+               Q200 54 196 60
+               Q190 68 180 70
+               Q168 72 152 74
+               Q136 76 120 86
+               Q100 98 74 98
+               Q50 98 30 96 Z"
+            fill="url(#fl-body)"/>
+      <!-- Leading wing — animates with class="wing". -->
+      <path class="wing" d="M100 80
+               Q118 58 148 56
+               Q168 54 178 62
+               Q160 70 142 78
+               Q124 86 100 80 Z"
+            fill="#ff3e7c" opacity="0.92"/>
+      <!-- Trailing legs. -->
+      <path d="M38 96 L12 128 M50 98 L28 130"
+            stroke="#d43a75" stroke-width="2.2" stroke-linecap="round" fill="none"/>
+      <!-- Beak tip (darker) + eye. -->
+      <path d="M226 22 L232 18 L230 28 Z" fill="#1c0a14"/>
+      <circle cx="220" cy="20" r="1.4" fill="#fff"/>
+    </svg>
+
+    <!-- Retro Miami-Vice neon perspective grid on the ocean. -->
+    <div class="fl-grid" aria-hidden="true"></div>
+
+    <!-- Gold sparkle dust motes (JS-spawned below). -->
+    <div class="viz-plankton" aria-hidden="true"></div>
+
+    <!-- Parallax surface waves on the ocean. -->
+    <div class="viz-waves" aria-hidden="true">
+      <svg class="w1" viewBox="0 0 1440 160" preserveAspectRatio="none">
+        <path d="M0 80 Q180 40 360 80 T720 80 T1080 80 T1440 80 V160 H0 Z" fill="rgba(255,210,150,0.28)"/>
+        <path d="M720 80 Q900 40 1080 80 T1440 80 T1800 80 T2160 80 V160 H720 Z" fill="rgba(255,210,150,0.28)"/>
+      </svg>
+      <svg class="w2" viewBox="0 0 1440 160" preserveAspectRatio="none">
+        <path d="M0 90 Q200 50 400 90 T800 90 T1200 90 T1440 90 V160 H0 Z" fill="rgba(255,150,180,0.22)"/>
+        <path d="M720 90 Q920 50 1120 90 T1520 90 T1920 90 T2160 90 V160 H720 Z" fill="rgba(255,150,180,0.22)"/>
+      </svg>
+    </div>
+
+    <!-- Palm tree silhouettes framing the foreground. -->
+    <div class="fl-palms" aria-hidden="true">
+      <svg class="fl-palm left" viewBox="0 0 220 460" preserveAspectRatio="xMinYMax meet">
+        <!-- Curving trunk -->
+        <path d="M92 460 C 84 400, 82 340, 88 280 C 94 220, 102 160, 112 110 C 120 80, 128 58, 134 42"
+              stroke="#0a0612" stroke-width="12" stroke-linecap="round" fill="none"/>
+        <!-- Frond cluster -->
+        <g fill="#0a0612">
+          <path d="M134 42 Q108 26 78 6  Q62 -4 48 4  Q78 12 100 26 Q120 36 134 42 Z"/>
+          <path d="M134 42 Q98 32 58 44 Q38 50 26 70 Q58 50 88 52  Q116 50 134 42 Z"/>
+          <path d="M134 42 Q100 46 70 76 Q50 92 38 118 Q66 86 96 62  Q120 48 134 42 Z"/>
+          <path d="M134 42 Q152 22 180 6  Q196 -2 208 8  Q182 18 162 28 Q146 36 134 42 Z"/>
+          <path d="M134 42 Q170 36 200 44 Q216 52 218 72 Q188 52 162 50 Q144 46 134 42 Z"/>
+          <path d="M134 42 Q166 52 194 78 Q212 98 216 122 Q180 88 156 62 Q140 48 134 42 Z"/>
+          <path d="M134 42 Q126 24 122 2  Q124 -14 134 -18 Q138 2 140 22 Q138 34 134 42 Z"/>
+          <!-- Coconuts -->
+          <circle cx="130" cy="48" r="4"/>
+          <circle cx="138" cy="50" r="4"/>
+          <circle cx="124" cy="52" r="3"/>
+        </g>
+      </svg>
+      <svg class="fl-palm right" viewBox="0 0 220 460" preserveAspectRatio="xMinYMax meet">
+        <path d="M92 460 C 84 400, 82 340, 88 280 C 94 220, 102 160, 112 110 C 120 80, 128 58, 134 42"
+              stroke="#0a0612" stroke-width="12" stroke-linecap="round" fill="none"/>
+        <g fill="#0a0612">
+          <path d="M134 42 Q108 26 78 6  Q62 -4 48 4  Q78 12 100 26 Q120 36 134 42 Z"/>
+          <path d="M134 42 Q98 32 58 44 Q38 50 26 70 Q58 50 88 52  Q116 50 134 42 Z"/>
+          <path d="M134 42 Q100 46 70 76 Q50 92 38 118 Q66 86 96 62  Q120 48 134 42 Z"/>
+          <path d="M134 42 Q152 22 180 6  Q196 -2 208 8  Q182 18 162 28 Q146 36 134 42 Z"/>
+          <path d="M134 42 Q170 36 200 44 Q216 52 218 72 Q188 52 162 50 Q144 46 134 42 Z"/>
+          <path d="M134 42 Q166 52 194 78 Q212 98 216 122 Q180 88 156 62 Q140 48 134 42 Z"/>
+          <path d="M134 42 Q126 24 122 2  Q124 -14 134 -18 Q138 2 140 22 Q138 34 134 42 Z"/>
+          <circle cx="130" cy="48" r="4"/>
+          <circle cx="138" cy="50" r="4"/>
+          <circle cx="124" cy="52" r="3"/>
+        </g>
+      </svg>
+    </div>
+
+    <div class="viz-start-inner">
+      <span class="viz-start-eyebrow">Vizualize · Sunshine State</span>
+      <h1>{{gallery_title}}</h1>
+      <p>Point your camera at any registered postcard to watch the sunshine state unfold.</p>
+      <!-- Inline handlers below are a deliberate belt-and-suspenders.
+           The main script further down also attaches click + touchend
+           + pointerdown listeners on this element.  Any ONE of those
+           paths is sufficient to dismiss the Start overlay; together
+           they guarantee the button works even if the main script
+           fails to execute (e.g. ad-blocker strips the 8thwall CDN
+           script and the whole IIFE throws before reaching its own
+           listener), if iOS Safari swallows one of the events, or
+           if a future edit to the main script accidentally breaks
+           the listener wire-up.  ``type="button"`` stops the element
+           from ever being interpreted as a submit button (harmless
+           here since we have no <form>, but defensive). -->
+      <button
+        id="viz-start-btn"
+        type="button"
+        onclick="window.vizDismissStart && window.vizDismissStart(event)"
+        ontouchend="window.vizDismissStart && window.vizDismissStart(event)"
+      >
+        <span class="viz-ripple" aria-hidden="true"></span>
+        Start AR <span class="viz-btn-arrow" aria-hidden="true">→</span>
+      </button>
+      <div class="viz-start-hint">Best held 6–12 inches from the card</div>
+    </div>
   </div>
+
+  <!-- ═══════════════════════════════════════════════════════════════
+       Start-AR dismissal function — defined IMMEDIATELY after the
+       overlay exists, BEFORE any other script.  This is the single
+       source of truth for hiding the overlay and is exposed on the
+       window so the button's inline onclick/ontouchend and the
+       main IIFE below can both call it.
+       ───────────────────────────────────────────────────────────────
+       Why this lives outside the main IIFE:
+         * If ANY line of the 500-line IIFE below throws (e.g. during
+           target construction on a device where XR8 is mid-boot and
+           configureTargets trips), the listener it would otherwise
+           attach is never attached and the overlay is stuck.  This
+           function is registered before that IIFE ever runs, so
+           even a total IIFE failure cannot stop the overlay from
+           being dismissed.
+         * The main script attaches its own click/touchend/pointerdown
+           listeners in addition to the inline ones — all of them
+           funnel into the same ``window.vizDismissStart`` so we have
+           a single, auditable tear-down path.
+         * We remove the overlay from the DOM completely (not just
+           ``display: none``) so there is zero chance of any residual
+           pointer-event interception, blur-filter GPU cost, or CSS
+           rule accidentally un-hiding it later.
+       ═══════════════════════════════════════════════════════════════ -->
+  <script>
+    (function () {
+      var dismissed = false;
+      window.vizDismissStart = function (event) {
+        // Stop the browser from synthesising a delayed click after a
+        // touchend (iOS 15+) — without this a ``touchend`` + ``click``
+        // fire in pairs and the second one double-invokes us.  The
+        // ``dismissed`` flag makes the double-fire harmless, but
+        // swallowing the trailing click is cleaner.
+        if (event) {
+          try { event.preventDefault(); } catch (_e) {}
+        }
+        if (dismissed) return;
+        dismissed = true;
+
+        var el = document.getElementById('viz-start');
+        if (el) {
+          // Three redundant kill paths — the first one that succeeds
+          // wins, the others are harmless.  We do this before
+          // dispatching the event so no downstream listener can
+          // possibly see the overlay still in the DOM.
+          try { el.classList.add('hidden'); }           catch (_e) {}
+          try { el.style.display = 'none'; }            catch (_e) {}
+          try { el.style.visibility = 'hidden'; }       catch (_e) {}
+          try { el.style.pointerEvents = 'none'; }      catch (_e) {}
+          try { el.style.opacity = '0'; }               catch (_e) {}
+          try { el.setAttribute('aria-hidden','true'); }catch (_e) {}
+          try { el.remove(); }                          catch (_e) {}
+        }
+
+        // Reveal the mute button.  The main IIFE also does this —
+        // duplicating here means the mute button shows up even if
+        // the IIFE has not finished parsing by the time the user
+        // taps Start AR on a slow device.
+        try {
+          var mb = document.getElementById('viz-mute');
+          if (mb) mb.classList.add('visible');
+        } catch (_e) {}
+
+        // Hand off to the main script for audio priming + not-found
+        // timer + overlay prefetch.  The main script listens for
+        // this event (see IIFE below); if for any reason it has not
+        // finished booting yet, the audio priming is simply skipped,
+        // which is still far better than the user being stuck on
+        // the Start screen.
+        try {
+          window.dispatchEvent(new CustomEvent('viz-ar-start'));
+        } catch (_e) {
+          // Older Safari CustomEvent constructor variant.
+          try {
+            var ev = document.createEvent('Event');
+            ev.initEvent('viz-ar-start', true, true);
+            window.dispatchEvent(ev);
+          } catch (_e2) {}
+        }
+
+        console.log('[viz] Start AR dismissed via', event && event.type);
+
+        // Final safety net: if ANY piece of CSS has somehow re-
+        // shown the overlay (bizarre specificity quirk,
+        // browser extension, etc.), nuke it again 600 ms later.
+        setTimeout(function () {
+          var e2 = document.getElementById('viz-start');
+          if (e2) {
+            try { e2.remove(); } catch (_e) {}
+          }
+        }, 600);
+      };
+
+      // Listen at the document level too — ANY tap that lands inside
+      // the Start overlay (the button, its arrow, the glass card, the
+      // palms, anything) will dismiss it.  The user repeatedly
+      // reported "I press it again, nothing happens" — this makes
+      // ANY press anywhere on the splash an instant dismissal, so
+      // misaligned taps (hitting the hint line below the button,
+      // catching the sparkle layer, etc.) still work.
+      //
+      // We register for both ``touchend`` and ``click`` with
+      // ``capture: true`` so we see the event before any other
+      // handler can stopPropagation on it.  Using ``capture``
+      // instead of ``{passive: false}`` on touchend avoids the iOS
+      // scroll-blocking warning; the handler only calls
+      // preventDefault if it actually dismissed the overlay.
+      function maybeDismiss(e) {
+        var host = document.getElementById('viz-start');
+        if (!host || !host.contains(e.target)) return;
+        window.vizDismissStart(e);
+      }
+      document.addEventListener('touchend', maybeDismiss, true);
+      document.addEventListener('click',    maybeDismiss, true);
+      document.addEventListener('pointerdown', function (e) {
+        // pointerdown is the fastest-possible trigger on iOS 13+ and
+        // fires BEFORE the browser resolves click vs double-tap.
+        // We latch the dismissal here and let the later touchend /
+        // click pass through harmlessly thanks to the ``dismissed``
+        // flag above.
+        var host = document.getElementById('viz-start');
+        if (!host || !host.contains(e.target)) return;
+        window.vizDismissStart(e);
+      }, true);
+    })();
+  </script>
+
+  <!-- Plankton field scatter — 40 particles with randomised position,
+       size, speed, and delay so the rising field never visibly loops. -->
+  <script>
+    (function () {
+      var host = document.querySelector('#viz-start .viz-plankton');
+      if (!host) return;
+      if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+      for (var i = 0; i < 40; i++) {
+        var p = document.createElement('span');
+        p.className = 'p';
+        var size = 2 + Math.random() * 5;
+        p.style.width  = size + 'px';
+        p.style.height = size + 'px';
+        p.style.left   = (Math.random() * 100) + '%';
+        p.style.bottom = (-10 + Math.random() * 25) + '%';
+        p.style.setProperty('--dur',   (14 + Math.random() * 22) + 's');
+        p.style.setProperty('--delay', (-Math.random() * 30)     + 's');
+        p.style.opacity = 0.5 + Math.random() * 0.45;
+        host.appendChild(p);
+      }
+    })();
+  </script>
 
   <div id="viz-empty">
     <h2>Nothing registered yet</h2>
@@ -284,101 +1370,272 @@
       var assets = document.getElementById('viz-assets')
       var targets = document.getElementById('viz-targets')
 
+      // Single global <audio> element, sibling of <a-scene>, used for
+      // ALL overlay audio — we swap its src when the active card
+      // changes.  Why one element instead of one per experience:
+      //   * iOS Safari has a soft cap on concurrent HTMLMediaElements
+      //     (~16).  Creating N video + N audio tags for a big gallery
+      //     was pushing us past it and breaking scene init.
+      //   * A-Frame's <a-assets> blocks scene load on every media
+      //     child firing loadeddata.  Keeping this element OUTSIDE
+      //     the a-scene guarantees the AR engine boots immediately.
+      //   * Swapping src lets us keep the videos (which are also
+      //     PERMANENTLY muted texture sources) separate from the one
+      //     element that actually produces sound.
+      // ── Audio architecture: audio track comes from the VIDEO element ──
+      // This is the exact pattern the original (pre-"black box")
+      // gallery used and it was PROVEN to work on iOS Safari.
+      //
+      // Why: the MP4 overlay is a single container with video + audio
+      // interleaved.  A muted `<video playsinline>` can autoplay on
+      // iOS without a gesture (for texture decoding), but to produce
+      // AUDIBLE sound it must be UNMUTED under a user gesture at
+      // least once per element; iOS then grants per-element
+      // unmuted-autoplay privilege for the remainder of the session.
+      //
+      // The previous refactor introduced a separate `<audio>` element
+      // + Web Audio graph to "solve" edge cases — but on iOS the
+      // split-audio architecture has its own problems:
+      //   * <audio> elements are subject to the hardware silent-mode
+      //     switch even when <video playsinline> is not
+      //   * createMediaElementSource re-routes output through Web
+      //     Audio; if the context is suspended or the source is
+      //     tainted, the element is inaudible everywhere
+      //   * sync between the audio element and the video texture is
+      //     never perfectly atomic
+      //
+      // Reverting to "the video element IS the audio element" removes
+      // all three problems.  We still keep the ``ready`` shader
+      // uniform + atomicStart + preload fixes from the recent
+      // session, because those solve a separate visual-only bug
+      // (the black-box-on-cold-decode) that has nothing to do with
+      // audio routing.
+
       if (!experiences.length) {
         startEl.classList.add('hidden')
         emptyEl.classList.add('visible')
         return
       }
 
-      // Build <video> assets + <xrextras-named-image-target> entities per
-      // registered experience.  Videos load lazily (preload=none) and only
-      // start playing once their specific marker is detected — this keeps
-      // the initial page weight reasonable even with a large gallery.
-      //
-      // The overlay file is either ``overlay.mp4`` (client-side chroma-key)
-      // or legacy ``overlay.webm`` (pre-encoded alpha).  The per-experience
-      // ``overlay_relpath`` tells us which to use; ``chroma_hex``, when
-      // present, selects the shader-based transparent path.
-      experiences.forEach(function (exp) {
-        var v = document.createElement('video')
-        v.id = 'viz-overlay-' + exp.slug
-        v.src = exp.overlay_relpath || ('experiences/' + exp.slug + '/overlay.mp4')
-        v.loop = true
-        v.muted = true
-        v.setAttribute('playsinline', '')
-        v.setAttribute('webkit-playsinline', '')
-        v.setAttribute('crossorigin', 'anonymous')
-        v.preload = 'none'
-        assets.appendChild(v)
+      // ╔══════════════════════════════════════════════════════════════╗
+      // ║              SINGLE-SHARED-VIDEO ARCHITECTURE                ║
+      // ╠══════════════════════════════════════════════════════════════╣
+      // ║                                                              ║
+      // ║ This gallery uses ONE <video> element for ALL N postcards.   ║
+      // ║ When a card is activated, we swap the video's ``src`` to     ║
+      // ║ that postcard's overlay.mp4.  Every plane in the AR scene    ║
+      // ║ binds its texture to this same video element.  Because       ║
+      // ║ only ONE plane has its shader's ``ready`` uniform = 1 at     ║
+      // ║ any moment (controlled by setPlaneReady), only one card's    ║
+      // ║ rendering ever shows on screen even though every plane       ║
+      // ║ technically references the shared video.                     ║
+      // ║                                                              ║
+      // ║ WHY: iOS Safari has a hard cap of ~3-4 concurrent hardware   ║
+      // ║ H.264 decoder slots.  The previous "one <video> per card"    ║
+      // ║ architecture forced iOS to juggle N decoders simultaneously, ║
+      // ║ and for any gallery beyond 3-4 cards the later cards would   ║
+      // ║ silently fail to decode → "the animation just doesn't play". ║
+      // ║                                                              ║
+      // ║ With one shared element:                                     ║
+      // ║   * iOS only ever needs ONE decoder slot — guaranteed        ║
+      // ║     available no matter how many postcards exist.            ║
+      // ║   * The unmuted-autoplay privilege is granted ONCE under     ║
+      // ║     the Start-AR gesture and applies to every subsequent     ║
+      // ║     src swap on the same element.                            ║
+      // ║   * The audio source is intrinsically singular — it is       ║
+      // ║     IMPOSSIBLE to bleed audio between cards because there    ║
+      // ║     is only one audio stream playing at any time.            ║
+      // ║                                                              ║
+      // ║ Trade-off: each card switch incurs a ~150-400 ms first-      ║
+      // ║ frame decode delay (network bytes are pre-cached via the     ║
+      // ║ fetch() warmup, so only demux + first-frame decode runs on   ║
+      // ║ switch).  The plane stays at ready=0 during this window so   ║
+      // ║ the user sees no visual artefact — the postcard simply       ║
+      // ║ pops to life when ready, vs. before when half the cards      ║
+      // ║ never popped at all.                                         ║
+      // ║                                                              ║
+      // ╚══════════════════════════════════════════════════════════════╝
 
+      // ── The single shared video element ──────────────────────────
+      var sharedVideo = document.createElement('video')
+      sharedVideo.id = 'viz-shared-video'
+      sharedVideo.loop = true
+      // JS-only muted state.  HTML muted attribute would cause iOS
+      // to re-mute on every src change, which also revokes the
+      // gesture-bound unmuted-autoplay privilege.  Managing muted
+      // purely from script keeps the privilege sticky across src
+      // swaps for the entire session.
+      sharedVideo.muted = true
+      sharedVideo.setAttribute('playsinline', '')
+      sharedVideo.setAttribute('webkit-playsinline', '')
+      sharedVideo.setAttribute('crossorigin', 'anonymous')
+      sharedVideo.preload = 'auto'
+      assets.appendChild(sharedVideo)
+
+      // Tracks which slug's URL is currently loaded into sharedVideo.
+      // Switches to a different slug change sharedVideo.src and update
+      // this; activations of the SAME slug skip the reload entirely
+      // and fast-path to play() + setPlaneReady(true).
+      var loadedSlug = null
+
+      function urlForSlug(slug) {
+        var entry = experiences.find(function (e) { return e.slug === slug })
+        if (!entry) return null
+        return entry.overlay_relpath || ('experiences/' + slug + '/overlay.mp4')
+      }
+
+      // Build per-experience targets + planes.  All planes reference
+      // the SHARED video for their texture source.  Each plane keeps
+      // its own per-experience chroma color / similarity / smoothness
+      // / spill so even though the texture content is the same video
+      // element, each card's keying is correct when its plane is
+      // visible.
+      experiences.forEach(function (exp) {
         var target = document.createElement('xrextras-named-image-target')
         target.setAttribute('name', exp.slug)
         target.dataset.vizTitle = exp.title || exp.slug
         target.dataset.vizSlug = exp.slug
 
-        // Build the quad on the marker.  When ``chroma_hex`` is set we use
-        // the custom chromakey-video shader so the purple / green / blue
-        // backdrop is stripped at playback.  Without a chroma hint we fall
-        // back to the legacy alpha-video path for pre-keyed WebMs.
-        var video = document.createElement('a-entity')
+        var plane = document.createElement('a-entity')
 
-        // Plane editor transform.  Defaults to the identity (1:1 with
-        // the postcard marker, centred, unrotated) so legacy manifests
-        // without ``overlay_transform`` still render correctly.  When
-        // the user nudged the sliders in Streamlit we apply the exact
-        // same scale / offset / rotation here so the live AR scene
-        // matches what they previewed.
+        // Plane editor transform.  overlay_transform is always stored by
+        // the current publish pipeline; these fallbacks (calibrated for
+        // a 1280×720 landscape canvas with a portrait postcard) only
+        // apply to older manifest entries missing the field.
         var xform = exp.overlay_transform || {}
-        var scaleX = (xform.scale_x != null ? Number(xform.scale_x) : 1.0)
-        var scaleY = (xform.scale_y != null ? Number(xform.scale_y) : 1.0)
+        var scaleX = (xform.scale_x != null ? Number(xform.scale_x) : 4.298)
+        var scaleY = (xform.scale_y != null ? Number(xform.scale_y) : 1.818)
         var offX   = (xform.offset_x != null ? Number(xform.offset_x) : 0.0)
         var offY   = (xform.offset_y != null ? Number(xform.offset_y) : 0.0)
         var offZ   = (xform.offset_z != null ? Number(xform.offset_z) : 0.0)
         var rotZ   = (xform.rotation_z != null ? Number(xform.rotation_z) : 0.0)
         var planeW = (exp.aspect_w || 1) * scaleX
         var planeH = (exp.aspect_h || 1) * scaleY
-        video.setAttribute('geometry',
+        plane.setAttribute('geometry',
           'primitive: plane; width: ' + planeW + '; height: ' + planeH)
-        // Offsets are authored as fractions of the postcard's width
-        // (X) and height (Y), then mapped into the marker's local
-        // coordinate space.  In that space the marker width is 1 unit
-        // and the marker height is ``aspect_h`` units, so multiplying
-        // offset_y by aspect_h gives the user intuitive "fraction of
-        // the postcard" movement regardless of marker aspect.  offset_z
-        // lifts the plane off the marker surface so the user can float
-        // the animation above / below the printed image.
         var posY = offY * (exp.aspect_h || 1)
-        video.setAttribute('position', offX + ' ' + posY + ' ' + offZ)
-        video.setAttribute('rotation', '0 0 ' + rotZ)
+        plane.setAttribute('position', offX + ' ' + posY + ' ' + offZ)
+        plane.setAttribute('rotation', '0 0 ' + rotZ)
 
         var mat
         if (exp.chroma_hex) {
           mat = [
             'shader: chromakey-video',
-            'src: #viz-overlay-' + exp.slug,
+            'src: #viz-shared-video',
             'chromaColor: ' + exp.chroma_hex,
-            'similarity: ' + (exp.chroma_similarity != null ? exp.chroma_similarity : 0.35),
-            'smoothness: ' + (exp.chroma_smoothness != null ? exp.chroma_smoothness : 0.08),
-            'spill: '      + (exp.chroma_spill      != null ? exp.chroma_spill      : 0.15),
-            'transparent: true',
+            'similarity: ' + (exp.chroma_similarity != null ? exp.chroma_similarity : 0.28),
+            'smoothness: ' + (exp.chroma_smoothness != null ? exp.chroma_smoothness : 0.14),
+            'spill: '      + (exp.chroma_spill      != null ? exp.chroma_spill      : 0.80),
+            'ready: 0',
+            'transparent: false',
+            'alphaTest: 0.5',
             'side: double'
           ].join('; ')
         } else {
           mat = [
             'shader: flat',
-            'src: #viz-overlay-' + exp.slug,
+            'src: #viz-shared-video',
             'transparent: true',
             'alphaTest: 0.01',
             'side: double'
           ].join('; ')
         }
-        video.setAttribute('material', mat)
-        target.appendChild(video)
+        plane.setAttribute('material', mat)
+        target.appendChild(plane)
         targets.appendChild(target)
       })
 
-      function videoFor(slug) {
-        return document.getElementById('viz-overlay-' + slug)
+      // Returns the shared video element regardless of slug.  The
+      // ``slug`` argument is preserved for call-site readability —
+      // every caller passes the slug it expects to drive — but
+      // there is only one video in the entire scene.
+      function videoFor(_slug) {
+        return sharedVideo
+      }
+
+      function targetFor(slug) {
+        return targets.querySelector('xrextras-named-image-target[name="' + slug + '"]')
+      }
+
+      // Swap sharedVideo.src to the URL for ``slug`` and invoke
+      // ``onReady(true)`` once the first frame has decoded.  If the
+      // swap is superseded by a later swap (user moved on), the
+      // earlier callback never fires.  Synchronous early-return
+      // path: if the URL is already loaded with readyState >= 2,
+      // we invoke onReady(true) immediately.
+      //
+      // CRITICAL: iOS Safari does NOT decode the first frame on src
+      // change unless ``play()`` is explicitly called afterwards.
+      // ``preload="auto"`` only fetches metadata; without a play()
+      // kick, ``readyState`` stays at 1 (HAVE_METADATA), neither
+      // ``canplay`` nor ``loadeddata`` fires, and the load watchdog
+      // times out.  THAT is why "the animation just won't play" on
+      // every card after the first — the first card is the only one
+      // whose play() was called under the Start-AR gesture.  We
+      // play muted=true so there is no audio leak before the plane
+      // is visible; atomicStart unmutes to userMutePref the moment
+      // the canplay event fires.
+      function loadSlugIntoSharedVideo(slug, onReady) {
+        var url = urlForSlug(slug)
+        if (!url) { if (onReady) onReady(false); return }
+
+        if (loadedSlug === slug && sharedVideo.readyState >= 2) {
+          if (onReady) onReady(true)
+          return
+        }
+
+        try { sharedVideo.pause() } catch (_e) {}
+        loadedSlug = slug
+        sharedVideo.src = url
+        sharedVideo.preload = 'auto'
+        // Mute during load so any decode/playback during the
+        // load window can't leak audio before the plane is up.
+        // atomicStart restores muted=userMutePref the instant
+        // we have a decoded first frame.
+        try { sharedVideo.muted = true } catch (_e) {}
+        try { sharedVideo.volume = 1.0 } catch (_e) {}
+
+        var settled = false
+        var fire = function (ok) {
+          if (settled) return
+          settled = true
+          sharedVideo.removeEventListener('canplay',    handler)
+          sharedVideo.removeEventListener('loadeddata', handler)
+          if (onReady) onReady(ok)
+        }
+        var handler = function () {
+          if (loadedSlug !== slug) { fire(false); return }
+          fire(true)
+        }
+        sharedVideo.addEventListener('canplay',    handler)
+        sharedVideo.addEventListener('loadeddata', handler)
+
+        // Kick the decoder.  Without this, iOS Safari never decodes
+        // the first frame after an src swap.  AbortError on play()
+        // means we were superseded by a later loadSlugIntoSharedVideo
+        // call (rapid card switching) — that is expected, not an
+        // error.  Any other rejection IS an error and we log it.
+        try {
+          var p = sharedVideo.play()
+          if (p && p.then) {
+            p.then(function () {
+              // Promise resolved: playback started.  Some iOS
+              // builds don't fire canplay reliably even after
+              // playback starts, so use the resolved promise as
+              // a secondary readiness signal — but only if the
+              // actual decoded data is available.
+              if (loadedSlug !== slug) { fire(false); return }
+              if (sharedVideo.readyState >= 2) fire(true)
+              // else: wait for canplay/loadeddata to fire.
+            }).catch(function (err) {
+              if (err && err.name === 'AbortError') return
+              console.error('[viz] sharedVideo.play() rejected during load for',
+                slug, '-', err && err.name, err && err.message)
+            })
+          }
+        } catch (_e) {}
+
+        setTimeout(function () { fire(false) }, 6000)
       }
 
       function configureTargets() {
@@ -391,9 +1648,123 @@
         }
       }
 
+      // ── Tracking-state machine ────────────────────────────────────────
+      // activeSlug       : the slug whose overlay is currently playing +
+      //                    audible. At most ONE at a time.
+      // graceTimers[slug]: pending "actually lose" timer, started on
+      //                    xrimagelost; cancelled on xrimagefound /
+      //                    xrimageupdated for the same slug.  Gives the
+      //                    user ~3.5s of leg room so tilting the phone
+      //                    slightly off the card keeps the animation
+      //                    running.
+      // graceRafs[slug]  : requestAnimationFrame loop that re-asserts
+      //                    visibility + cached pose on the xrextras
+      //                    target every frame during the grace window.
+      //                    Without this, xrextras will keep writing
+      //                    ``visible = false`` on its own tick and the
+      //                    pose will snap back, which the user sees as
+      //                    the plane blinking / jumping.
+      // userMutePref     : global mute toggle the user chose via the
+      //                    speaker button.  Survives card switches.
+      // cachedPose[slug] : last known world pose per target, so during
+      //                    the grace window we can freeze the overlay
+      //                    at the card's last-seen location instead of
+      //                    letting xrextras snap it back to origin.
+      // Tracking-jitter window (NOT a leg-room feature).  When the
+      // user moves the camera off a postcard the animation must
+      // stop IMMEDIATELY — both the audio AND the visual.  We do
+      // NOT keep a frozen last-frame floating in space.  The only
+      // thing this short window gives us is a "resume-instead-of-
+      // restart" path inside onImageFound: if the same card's
+      // tracking blips for a few frames (hand wobble, momentary
+      // occlusion) and re-engages within GRACE_MS, we resume the
+      // paused video instead of going through the full
+      // makeActive() → atomicStart() restart, which avoids a
+      // ~100-200 ms play() + first-decoded-frame gap.
+      //
+      // 400 ms is short enough that a deliberate "look away" is
+      // never mistaken for a blip (a real glance off + back takes
+      // at least 600-1000 ms) but long enough to absorb the worst
+      // single-frame tracking dropouts iOS Safari produces under
+      // load.  3500 ms (the previous "leg-room" value) caused the
+      // post-departure animation to keep playing far longer than
+      // the user expected and to bleed visually + spatially into
+      // whatever the camera moved to next.
+      var GRACE_MS = 400
+      // Stale-active threshold: if the currently-active slug hasn't
+      // received an ``xrimageupdated`` for at least this many ms but
+      // a different slug IS still firing updates, promote the new one.
+      // Solves the "I pan back to a card and it never comes to life"
+      // class of bug: 8thWall does not always re-fire ``xrimagefound``
+      // after a brief departure if tracking was continuous on the
+      // other side, so we have to detect promotion windows from the
+      // update stream alone.  500 ms is well above the worst-case
+      // RAF jitter (~30 ms) so simultaneous-in-frame swaps still hold
+      // the active slug stable until one card actually leaves view.
+      var STALE_ACTIVE_MS = 500
+      var activeSlug = null
+      var graceTimers = {}
+      var graceRafs = {}
+      var cachedPose = {}
+      // Last time (performance.now()) we saw an xrimageupdated for
+      // each slug.  Used by onImageUpdated() to decide when the
+      // current active card has actually left view.
+      var lastUpdateAt = {}
+      var userMutePref = false
       var hasStarted = false
       var hasFoundAny = false
       var notFoundTimer = null
+
+      // ── UV-crop state ────────────────────────────────────────────────────
+      // Some experiences were generated on a landscape 1792×1024 canvas.
+      // Mapping that landscape video directly onto the portrait AR plane
+      // squishes the postcard horizontally. Fix: rewrite the plane's UV
+      // attribute to show only the relevant central strip of the video.
+      //
+      // Crop values are stored per-experience in the manifest as:
+      //   exp.uv_crop = { u1, v1, u2, v2 }
+      // If uv_crop is absent or null the video maps to the plane as-is
+      // (correct for new square-canvas experiences where scale_x is
+      // already calibrated so the postcard fills the plane correctly).
+      var uvCropApplied = {}
+
+      function applyUvCropOnce(slug) {
+        if (uvCropApplied[slug]) return
+        var exp = experiences.find(function (e) { return e.slug === slug })
+        if (!exp) return
+
+        // No stored crop = square-canvas video, no correction needed.
+        var crop = exp.uv_crop || null
+        if (!crop) { uvCropApplied[slug] = true; return }
+
+        var ent = planeEntityFor(slug)
+        if (!ent) return
+        var mesh = ent.getObject3D && ent.getObject3D('mesh')
+        var geo = mesh && mesh.geometry
+        var uvAttr = geo && geo.attributes && geo.attributes.uv
+        // Mesh not ready yet — don't mark applied so we retry next call.
+        if (!uvAttr) return
+
+        var u1 = Number(crop.u1) || 0
+        var u2 = Number(crop.u2) || 1
+        var v1 = Number(crop.v1) || 0
+        var v2 = Number(crop.v2) || 1
+        var du = u2 - u1
+        var dv = v2 - v1
+
+        // Skip if crop covers the full frame (no-op guard).
+        if (du >= 0.999 && dv >= 0.999) { uvCropApplied[slug] = true; return }
+
+        // Remap every UV vertex from [0,1]² to [u1,u2] × [v1,v2].
+        var arr = uvAttr.array
+        for (var i = 0; i < arr.length; i += 2) {
+          arr[i]     = u1 + arr[i]     * du
+          arr[i + 1] = v1 + arr[i + 1] * dv
+        }
+        uvAttr.needsUpdate = true
+        uvCropApplied[slug] = true
+        console.log('[uvcrop] ' + slug + ' u=[' + u1.toFixed(3) + ',' + u2.toFixed(3) + '] v=[' + v1.toFixed(3) + ',' + v2.toFixed(3) + ']')
+      }
 
       function ensurePlaying(vid) {
         if (!vid) return
@@ -401,6 +1772,120 @@
           vid.preload = 'auto'
           var p = vid.play()
           if (p && p.catch) p.catch(function () {})
+        }
+      }
+
+      // ── Plane-visibility gate ────────────────────────────────────────
+      // The chroma-key shader has a ``ready`` uniform that discards
+      // every fragment when 0 and passes them through when 1.  This
+      // helper finds the a-entity that owns the video plane for
+      // ``slug`` and flips that uniform.  Why direct uniform poke
+      // instead of ``setAttribute('material', 'ready', x)``:
+      //   * A-Frame's setAttribute on a ShaderMaterial schema rebuilds
+      //     the material, briefly unbinds the video texture, and
+      //     flashes a hole in the scene — visible as a black blink
+      //     on every card switch.
+      //   * Uniform pokes are GPU-side only, cost 1 float write, and
+      //     land on the NEXT frame synchronously with the paired
+      //     ``v.play()`` call, so subject + music appear together
+      //     (audio comes from the video element's own audio track).
+      // Fallback to setAttribute only if the mesh hasn't been built
+      // yet (possible if we get xrimagefound faster than A-Frame
+      // initialises the plane on a very slow boot).
+      function planeEntityFor(slug) {
+        var target = targetFor(slug)
+        if (!target) return null
+        return target.querySelector('a-entity')
+      }
+      function setPlaneReady(slug, isReady) {
+        // Apply UV crop the first time the plane is shown, so the
+        // landscape video maps correctly onto the portrait plane without
+        // squishing the postcard or stretching the aspect ratio.
+        if (isReady) applyUvCropOnce(slug)
+        var ent = planeEntityFor(slug)
+        if (!ent) return
+        var mesh = ent.getObject3D && ent.getObject3D('mesh')
+        var u = mesh && mesh.material && mesh.material.uniforms
+        if (u && u.ready) {
+          u.ready.value = isReady ? 1.0 : 0.0
+          mesh.material.uniformsNeedUpdate = true
+          return
+        }
+        try { ent.setAttribute('material', 'ready', isReady ? 1 : 0) } catch (_e) {}
+      }
+
+      // Silence the current card: pause its video (which stops both
+      // the texture update AND its audio track in one op), and hide
+      // its plane via the shader-ready gate.  Flipping the ready
+      // gate off ensures that if xrextras (or our grace-window RAF)
+      // re-asserts ``object3D.visible = true`` later, the shader
+      // still discards every fragment until the next makeActive()
+      // decides the card is current.
+      //
+      // Audio comes FROM the video element itself in this architecture
+      // (see the big comment near the top where we describe the
+      // revert from the separate-<audio> approach).  Pausing the
+      // video is therefore enough to silence it — we don't need to
+      // touch a separate audio element.
+      // Hide the slug's plane and, if it's the active card, pause
+      // the shared video.  Pausing the shared video stops both the
+      // texture decode AND the audio track in one atomic op.  Since
+      // there is only one video in the scene, there is only one
+      // audio source to silence — bleeding between cards is
+      // physically impossible.
+      function silence(slug) {
+        if (!slug) return
+        setPlaneReady(slug, false)
+        // Only pause sharedVideo if THIS slug is the one currently
+        // playing.  Pausing when the active card is a different
+        // slug would kill its animation by mistake.
+        if (activeSlug === slug || loadedSlug === slug) {
+          try { sharedVideo.pause() } catch (_e) {}
+        }
+      }
+
+      // Ensure the active card's video is unmuted + playing so its
+      // audio track produces sound.  The Start-AR gesture already
+      // unlocked unmuted-autoplay privilege for every video (see
+      // runStartSideEffects) so this play() call is guaranteed to
+      // succeed on iOS without needing another user tap.
+      //
+      // Defensive `muted = userMutePref` reset on every call: some
+      // engines flip ``muted`` on media elements they don't own
+      // (during scene pause / resume transitions), and we want our
+      // state machine to be the single source of truth for whether
+      // audio is currently audible.
+      //
+      // Previous implementation used a separate ``globalAudio``
+      // element and suffered from iOS silent-switch muting + Web
+      // Audio routing complexity.  See brain/decisions.md
+      // 2026-04-23 "AR audio returns to the video-element audio
+      // track" for the full history of what was tried and why this
+      // design ended up winning.
+      // Resume playback on the shared video.  Caller must guarantee
+      // the correct slug's URL is already loaded (via
+      // loadSlugIntoSharedVideo or because it was the previously
+      // active slug and was just paused without a src change).
+      function playAudioFor(slug) {
+        if (!hasStarted) return
+        if (loadedSlug !== slug) return  // wrong URL is loaded; loadSlugIntoSharedVideo handles it
+        try { sharedVideo.muted = !!userMutePref } catch (_e) {}
+        try { sharedVideo.volume = 1.0 } catch (_e) {}
+        if (sharedVideo.paused || sharedVideo.ended) {
+          var p = sharedVideo.play()
+          if (p && p.then) {
+            p.then(function () {
+              console.log('[viz] sharedVideo playing for', slug,
+                'muted=' + sharedVideo.muted,
+                'readyState=' + sharedVideo.readyState)
+            }).catch(function (err) {
+              console.error('[viz] sharedVideo.play() rejected for', slug,
+                '-', err && err.name, err && err.message,
+                'readyState=' + sharedVideo.readyState,
+                'paused=' + sharedVideo.paused,
+                'muted=' + sharedVideo.muted)
+            })
+          }
         }
       }
 
@@ -414,28 +1899,306 @@
         titleEl.classList.remove('visible')
       }
 
-      function onImageFound(event) {
-        var name = event && event.detail && event.detail.name
-        var entry = experiences.find(function (e) { return e.slug === name })
+      // Stash the target's current world pose so we can keep it pinned
+      // during the grace window after xrimagelost.
+      function capturePose(slug) {
+        var t = targetFor(slug)
+        if (!t || !t.object3D) return
+        var o = t.object3D
+        o.updateMatrixWorld(true)
+        cachedPose[slug] = o.matrixWorld.clone()
+      }
+
+      // Re-apply the last known world pose to the target entity.  We
+      // decompose the cached matrix into pos / quat / scale and set the
+      // entity's local transform in world space by (a) detaching it from
+      // the parent chain with ``matrixAutoUpdate = false`` or (b) just
+      // copying the matrixWorld onto matrix.  Option (b) is simplest and
+      // works because the xrextras parent's own transform is identity
+      // when a target is lost.
+      function pinPose(slug) {
+        var t = targetFor(slug)
+        var m = cachedPose[slug]
+        if (!t || !t.object3D || !m) return
+        var o = t.object3D
+        o.visible = true
+        o.matrixAutoUpdate = false
+        o.matrix.copy(m)
+        o.matrix.decompose(o.position, o.quaternion, o.scale)
+      }
+
+      // Release the pose pin so xrextras can drive the entity again on
+      // the next found/updated event.
+      function unpinPose(slug) {
+        var t = targetFor(slug)
+        if (!t || !t.object3D) return
+        t.object3D.matrixAutoUpdate = true
+      }
+
+      // Drive a RAF loop that keeps the pose pinned + the entity
+      // visible every frame during the grace window.  xrextras's own
+      // tick handler keeps flipping ``visible`` to false and can reset
+      // the transform when tracking is lost; we overwrite its work on
+      // the next frame so the plane stays rock-solid at the last-seen
+      // location while the user tilts their phone off the card.
+      function startGraceRaf(slug) {
+        stopGraceRaf(slug)
+        var t = targetFor(slug)
+        var m = cachedPose[slug]
+        if (!t || !t.object3D || !m) return
+        var o = t.object3D
+        function tick() {
+          if (!graceTimers[slug]) return   // grace has ended → stop
+          o.visible = true
+          o.matrixAutoUpdate = false
+          o.matrix.copy(m)
+          o.matrix.decompose(o.position, o.quaternion, o.scale)
+          graceRafs[slug] = requestAnimationFrame(tick)
+        }
+        graceRafs[slug] = requestAnimationFrame(tick)
+      }
+      function stopGraceRaf(slug) {
+        if (graceRafs[slug]) {
+          cancelAnimationFrame(graceRafs[slug])
+          delete graceRafs[slug]
+        }
+      }
+
+      // Fire video playback, audio playback, AND shader ready-flip in
+      // the SAME synchronous tick so the user sees the subject
+      // appear and hears the music start on the same frame.  This
+      // is the single place that "starts" a card — called either
+      // immediately from makeActive() if the video already has a
+      // decoded frame, or from the loadeddata/canplay listener
+      // once it does.
+      //
+      // Re-validates ``activeSlug === slug`` on entry because the
+      // user may have moved off the card between the xrimagefound
+      // that scheduled us and the loadeddata that invoked us —
+      // firing audio + unhiding the plane for a stale card would
+      // leak the old music into the new scene.
+      // Fire video playback + plane ready in the same synchronous
+      // tick once we know the shared video is loaded for ``slug``
+      // and decoded to readyState >= 2.  Re-validates activeSlug
+      // on entry because the user may have moved off between the
+      // makeActive() that scheduled us and now.
+      function atomicStart(slug) {
+        if (activeSlug !== slug) return
+        if (loadedSlug !== slug) return
+        sharedVideo.loop = true
+        try { sharedVideo.muted = !!userMutePref } catch (_e) {}
+        try { sharedVideo.volume = 1.0 } catch (_e) {}
+        playAudioFor(slug)
+        setPlaneReady(slug, true)
+        console.log('[viz] atomicStart', slug,
+          'readyState=' + sharedVideo.readyState,
+          'muted=' + sharedVideo.muted,
+          'currentTime=' + sharedVideo.currentTime.toFixed(2))
+      }
+
+      function makeActive(slug) {
+        var entry = experiences.find(function (e) { return e.slug === slug })
         if (!entry) return
+
+        // Retire the previous active card: hide its plane, cancel
+        // its grace timer, hide its container.  We do NOT pause
+        // sharedVideo here unconditionally — loadSlugIntoSharedVideo
+        // below will pause it during the src swap if a swap is
+        // needed; if the new slug is already loaded, we skip the
+        // pause and play straight through (single-element model
+        // means there's no separate "previous video" to silence).
+        if (activeSlug && activeSlug !== slug) {
+          var prev = activeSlug
+          setPlaneReady(prev, false)
+          if (graceTimers[prev]) {
+            clearTimeout(graceTimers[prev])
+            delete graceTimers[prev]
+          }
+          stopGraceRaf(prev)
+          unpinPose(prev)
+          var pt = targetFor(prev)
+          if (pt && pt.object3D) pt.object3D.visible = false
+        }
+        activeSlug = slug
         hasFoundAny = true
         clearTimeout(notFoundTimer)
         hintEl.classList.add('hidden')
         showTitle(entry.title || entry.slug)
-        ensurePlaying(videoFor(entry.slug))
+        updateMuteUi()
+
+        // Plane stays invisible until the shared video has decoded
+        // a frame for THIS slug.  Without this gate, a card switch
+        // would briefly show the previous card's last frame keyed
+        // with the new card's chroma settings — visually wrong.
+        setPlaneReady(slug, false)
+
+        loadSlugIntoSharedVideo(slug, function (ok) {
+          // Re-validate state when the load completes — the user
+          // may have moved on, or a later makeActive may have
+          // queued a different slug.
+          if (!ok) {
+            console.warn('[viz] loadSlugIntoSharedVideo failed for', slug)
+            return
+          }
+          if (activeSlug !== slug) {
+            console.log('[viz] load completed but activeSlug moved on:',
+              slug, '→', activeSlug)
+            return
+          }
+          atomicStart(slug)
+        })
+      }
+
+      function endGrace(name) {
+        if (graceTimers[name]) {
+          clearTimeout(graceTimers[name])
+          delete graceTimers[name]
+        }
+        stopGraceRaf(name)
+        unpinPose(name)
+      }
+
+      function onImageFound(event) {
+        var name = event && event.detail && event.detail.name
+        var entry = experiences.find(function (e) { return e.slug === name })
+        if (!entry) return
+
+        capturePose(name)
+        lastUpdateAt[name] = performance.now()
+
+        var hadGrace = !!graceTimers[name]
+        endGrace(name)
+        var t = targetFor(name)
+        if (t && t.object3D) t.object3D.visible = true
+
+        // Fast-path for grace re-acquisition: the SAME slug is already
+        // active and was paused mid-grace (we paused sharedVideo when
+        // tracking dropped to kill audio instantly).  loadedSlug is
+        // still this slug, so just resume playback — no src swap, no
+        // first-frame decode delay, glitch-free recovery.
+        if (hadGrace && activeSlug === name && loadedSlug === name) {
+          try { sharedVideo.muted = !!userMutePref } catch (_e) {}
+          try { sharedVideo.volume = 1.0 } catch (_e) {}
+          if (sharedVideo.paused || sharedVideo.ended) {
+            var rp = sharedVideo.play()
+            if (rp && rp.catch) rp.catch(function () {})
+          }
+          setPlaneReady(name, true)
+          return
+        }
+        makeActive(name)
       }
 
       function onImageUpdated(event) {
         var name = event && event.detail && event.detail.name
-        ensurePlaying(videoFor(name))
+        if (!name) return
+        var now = performance.now()
+        lastUpdateAt[name] = now
+        endGrace(name)
+        // ── Active-promotion rules ───────────────────────────────────
+        // 1. If this update is for the currently active slug, refresh
+        //    its pose and re-assert playback.  No promotion needed.
+        // 2. If there is no active slug at all (fresh page, post-grace
+        //    expiry), promote whatever slug just emitted an update.
+        // 3. If there IS an active slug AND it's a different slug
+        //    that's still receiving updates within the last
+        //    STALE_ACTIVE_MS window → BOTH cards are simultaneously
+        //    in frame.  Hold the active stable so audio doesn't
+        //    flip-flop.
+        // 4. If the active slug hasn't been updated for >=
+        //    STALE_ACTIVE_MS but THIS slug just was → the active
+        //    card has left the view (and 8thWall didn't fire a
+        //    clean xrimagelost / xrimagefound pair, which happens
+        //    when the user pans the camera between cards in one
+        //    smooth motion).  Promote this slug so the user
+        //    actually sees the new postcard come to life instead
+        //    of staring at a dead frame waiting for an event that
+        //    never arrives.
+        if (activeSlug === name) {
+          capturePose(name)
+          var ent = planeEntityFor(name)
+          var mesh = ent && ent.getObject3D && ent.getObject3D('mesh')
+          var u = mesh && mesh.material && mesh.material.uniforms
+          var planeReady = !!(u && u.ready && u.ready.value > 0.5)
+          if (planeReady) {
+            // Kick the shared video if it stopped for any reason
+            // (visibilitychange, OS backgrounding, etc.).  Only
+            // valid if loadedSlug matches — otherwise a swap is
+            // mid-flight and we'd interfere.
+            if (loadedSlug === name &&
+                (sharedVideo.paused || sharedVideo.ended)) {
+              playAudioFor(name)
+            }
+          } else if (loadedSlug === name && sharedVideo.readyState >= 2) {
+            // Plane gate failed to flip ready (rare race with mesh
+            // construction).  Loaded + decoded — safe to flip now.
+            if (sharedVideo.paused || sharedVideo.ended) {
+              try { sharedVideo.muted = !!userMutePref } catch (_e) {}
+              try { sharedVideo.volume = 1.0 } catch (_e) {}
+              var recP = sharedVideo.play()
+              if (recP && recP.catch) recP.catch(function () {})
+            }
+            setPlaneReady(name, true)
+          }
+        } else if (!activeSlug) {
+          // No active card (eg. fresh page) and we got an update
+          // without a found — promote.
+          makeActive(name)
+        } else {
+          // A different slug is currently active.  Promote ONLY if
+          // the active card has been silent for >= STALE_ACTIVE_MS
+          // (it's no longer being tracked).  Otherwise both cards
+          // are in frame and we hold the active stable.
+          var lastActive = lastUpdateAt[activeSlug] || 0
+          if (now - lastActive >= STALE_ACTIVE_MS) {
+            console.log('[viz] promoting stale-active swap',
+              activeSlug, '→', name,
+              'gap=' + Math.round(now - lastActive) + 'ms')
+            makeActive(name)
+          }
+          // else: keep current active — concurrent updates from
+          // both cards in frame means user is mid-swap and we
+          // don't want to flip-flop the audio.
+        }
       }
 
-      function onImageLost() {
-        hideTitle()
-        // Don't pause — a-video stops rendering the plane while the target
-        // is lost, but the <video> element must keep looping so the texture
-        // is live the moment the user reacquires the postcard.
-        experiences.forEach(function (e) { ensurePlaying(videoFor(e.slug)) })
+      function onImageLost(event) {
+        var name = event && event.detail && event.detail.name
+        if (!name) return
+
+        // Only the ACTIVE card gets the grace / pinning treatment.  Any
+        // OTHER card that happened to be in frame alongside the active
+        // one was already silenced + hidden by makeActive() when we
+        // switched; its "lost" event is a no-op for us (xrextras will
+        // hide the plane on its own).  Running grace + RAF pinning for
+        // a non-active card would leave its audio alive and its plane
+        // floating in space — which is the bug the user hit.
+        if (activeSlug !== name) {
+          silence(name)
+          var nt = targetFor(name)
+          if (nt && nt.object3D) nt.object3D.visible = false
+          return
+        }
+
+        // STOP IMMEDIATELY.  Pause sharedVideo (kills both texture
+        // decode and audio in one atomic op) and hide the plane.
+        // The grace window only governs how long we hold the
+        // active-slug latch so a quick blink-and-back resumes
+        // glitch-free; it does not keep any visual on screen.
+        try { sharedVideo.pause() } catch (_e) {}
+        setPlaneReady(name, false)
+        var lostTarget = targetFor(name)
+        if (lostTarget && lostTarget.object3D) lostTarget.object3D.visible = false
+
+        if (graceTimers[name]) clearTimeout(graceTimers[name])
+        graceTimers[name] = setTimeout(function () {
+          delete graceTimers[name]
+          if (activeSlug === name) {
+            activeSlug = null
+            hideTitle()
+            updateMuteUi()
+          }
+        }, GRACE_MS)
       }
 
       // If the user taps Start AR but no postcard is detected within 15s,
@@ -458,16 +2221,16 @@
         window.addEventListener('xrimagelost', onImageLost)
 
         document.addEventListener('visibilitychange', function () {
-          if (!document.hidden) {
-            experiences.forEach(function (e) { ensurePlaying(videoFor(e.slug)) })
+          if (document.hidden) return
+          if (activeSlug) {
+            ensurePlaying(videoFor(activeSlug))
+            playAudioFor(activeSlug)
           }
         })
       }
 
       function updateMuteUi() {
-        muteBtn.textContent = experiences.some(function (e) {
-          var v = videoFor(e.slug); return v && !v.muted
-        }) ? '🔊' : '🔇'
+        muteBtn.textContent = userMutePref ? '🔇' : '🔊'
       }
 
       function onXrLoaded() {
@@ -478,31 +2241,255 @@
       if (window.XR8) onXrLoaded()
       else window.addEventListener('xrloaded', onXrLoaded)
 
-      startBtn.addEventListener('click', function () {
+      // ── Audio watchdog ──────────────────────────────────────────────
+      // Audio comes from the ACTIVE video element.  Every OTHER video
+      // must stay muted AND paused so that when A-Frame / xrextras
+      // triggers a play() on its texture source (e.g. during
+      // visibilitychange, scene resume, or a stray RAF tick) it
+      // can't leak audio from a non-active card on top of the
+      // active one.
+      //
+      // Why mute AND pause (not just mute):
+      //   * Muted-but-playing videos still advance their currentTime,
+      //     which means iOS Safari occasionally unmutes them on its
+      //     own when it transitions in/out of the silent-switch state
+      //     or when a Phase-2 finalize racing with a switch flips
+      //     muted=prevMuted=false.  A muted-but-playing card briefly
+      //     becoming audible is the exact "audio bleed" the user is
+      //     reporting.
+      //   * Pausing kills both the texture decode AND any audio
+      //     output for any non-active card in one atomic op.  iOS
+      //     keeps the decoded first frame in the GPU texture
+      //     buffer even while paused (readyState stays at 2+), so
+      //     re-activating the card via atomicStart() is still
+      //     instantaneous.
+      //
+      // We deliberately do NOT pause cards that are currently in a
+      // Phase-2 preload warmup (they carry the ``_vizWarmingUp``
+      // flag).  Pausing those would interrupt the warmup play()
+      // and leave their readyState below 2, recreating the slow-
+      // first-scan bug.  The warmup itself sets muted=true while
+      // running, so muted-AND-warming-up is safe.
+      //
+      // The active card's mute state mirrors userMutePref so the
+      // user's speaker-button choice is respected even if some
+      // other code path tries to flip muted on its own.
+      // ── Audio watchdog (single-shared-video model) ───────────────
+      //
+      // With one video element, this watchdog only enforces ONE
+      // invariant: the shared video's mute state must match
+      // userMutePref WHILE there is an active card.  When no card
+      // is active, the video should be paused.  No multi-element
+      // bleed enforcement is needed — there is only one audio
+      // source by construction.
+      (function audioWatchdog() {
+        if (activeSlug) {
+          var want = !!userMutePref
+          if (sharedVideo.muted !== want) {
+            try { sharedVideo.muted = want } catch (_e) {}
+          }
+        } else {
+          if (!sharedVideo.paused && !sharedVideo.ended) {
+            try { sharedVideo.pause() } catch (_e) {}
+          }
+        }
+        requestAnimationFrame(audioWatchdog)
+      })()
+
+      // ── Start-AR side-effects handler ──────────────────────────────
+      // The overlay dismissal itself is handled by ``window.vizDismiss
+      // Start`` defined earlier in the document (see the script block
+      // right after <div id="viz-start">).  The inline onclick on the
+      // button, the document-level capture-phase listeners, AND the
+      // extra listeners attached below ALL funnel into that single
+      // function, which removes the overlay from the DOM.
+      //
+      // This function runs AFTER dismissal and is responsible ONLY
+      // for the side-effects the user gesture unlocks:
+      //   * reveal the mute button
+      //   * start the 15 s "no postcard detected" hint timer
+      //   * prime the global <audio> element so iOS Safari grants
+      //     it autoplay privilege for the first card
+      //   * deferred overlay prefetch (4 s after camera is up)
+      //
+      // Every side-effect is in its own try/catch so a failure in
+      // audio priming on one engine can't block the timer, and so
+      // on.  The dismissal already happened synchronously via
+      // vizDismissStart — nothing here can re-show the overlay.
+      function runStartSideEffects () {
         if (hasStarted) return
         hasStarted = true
-        startEl.classList.add('hidden')
-        muteBtn.classList.add('visible')
-        startNotFoundTimer()
-        // User gesture — unmute all videos.  We eagerly unmute so that the
-        // first postcard detected plays audio without needing a second tap.
-        experiences.forEach(function (e) {
-          var v = videoFor(e.slug)
-          if (v) {
-            v.muted = false
-            var p = v.play()
-            if (p && p.catch) p.catch(function () { v.muted = true })
+        console.log('[viz] Start AR side-effects running')
+
+        try { muteBtn.classList.add('visible') } catch (_e) {}
+        try { startNotFoundTimer() } catch (_e) {}
+
+        // ── Image-target warmup hint ────────────────────────────────
+        // With metadata:null in every target_data entry, 8th Wall must
+        // fetch each luminance TIFF from the CDN and compute tracking
+        // features on-device immediately after XR8.run() (= the moment
+        // the user taps Start AR).  For 7 targets this takes roughly
+        // 1-3 s depending on network and device speed.  If the user
+        // scans a card before 8th Wall has finished processing that
+        // target, xrimagefound never fires and the card appears dead.
+        //
+        // Show a transitional hint for 3.5 s so the user naturally
+        // holds the phone steady while the tracker initialises.  As
+        // soon as the first card is detected (xrimagefound → makeActive)
+        // the hint is hidden and this timer becomes a no-op.
+        try {
+          var _defaultHint = hintText.textContent
+          hintText.textContent = 'Preparing AR\u2026 hold a postcard steady in view'
+          setTimeout(function () {
+            if (!hasFoundAny) hintText.textContent = _defaultHint
+          }, 3500)
+        } catch (_e) {}
+
+        userMutePref = false
+
+        // ── iOS unmuted-autoplay unlock (single shared video) ──────
+        //
+        // We unlock the SHARED video element ONCE under the user
+        // gesture by playing the first experience's URL with
+        // muted=false, then pausing immediately.  iOS grants the
+        // unmuted-autoplay privilege at the .play() call; that
+        // privilege persists across subsequent .src assignments
+        // on the same element for the rest of the session.
+        //
+        // This means EVERY card switch in this session can call
+        // sharedVideo.play() with sound and iOS will allow it,
+        // regardless of how many cards there are or how the user
+        // navigates between them.  The previous "card 4+ doesn't
+        // work" failure mode is architecturally impossible — there
+        // is only one element, only one decoder slot ever in use,
+        // and only one place where the privilege has to be granted.
+        try {
+          var firstExp = experiences[0]
+          if (firstExp) {
+            var url = firstExp.overlay_relpath ||
+              ('experiences/' + firstExp.slug + '/overlay.mp4')
+            sharedVideo.src = url
+            loadedSlug = firstExp.slug
+            sharedVideo.preload = 'auto'
+            sharedVideo.muted = false
+            sharedVideo.volume = 1.0
+            var pp = sharedVideo.play()
+            if (pp && pp.then) {
+              pp.then(function () {
+                // Privilege granted.  Only pause if our load is
+                // still in effect — a later loadSlugIntoSharedVideo
+                // call (user scanned a card before unlock resolved)
+                // would have changed loadedSlug, and pausing here
+                // would interrupt their decode kick.
+                if (loadedSlug !== firstExp.slug) {
+                  console.log('[viz] unlock superseded — leaving sharedVideo to caller')
+                  return
+                }
+                if (activeSlug === firstExp.slug) {
+                  console.log('[viz] unlock — first card already active, keeping playing')
+                } else {
+                  try { sharedVideo.pause() } catch (_e) {}
+                }
+                console.log('[viz] sharedVideo unlocked',
+                  '— readyState=' + sharedVideo.readyState,
+                  'loadedSlug=' + loadedSlug)
+              }).catch(function (err) {
+                if (err && err.name === 'AbortError') {
+                  // Superseded — caller is in charge now.
+                  return
+                }
+                console.warn('[viz] sharedVideo unlock play() rejected:',
+                  err && err.name, err && err.message)
+                if (loadedSlug === firstExp.slug) {
+                  try { sharedVideo.muted = true } catch (_e) {}
+                  try { sharedVideo.pause() } catch (_e) {}
+                }
+              })
+            }
           }
-        })
-        updateMuteUi()
-      })
+        } catch (_e) {
+          console.warn('[viz] sharedVideo unlock failed:', _e)
+        }
+
+        try { updateMuteUi() } catch (_e) {}
+
+        // ── Browser cache priming for every overlay URL ────────────
+        //
+        // The sharedVideo unlock above only loads the FIRST card's
+        // bytes.  Cache-prime every other card's URL so that when
+        // the user scans card N for the first time, the bytes are
+        // already in the HTTP cache and only the first-frame decode
+        // (~100-300 ms) runs on the src swap — no network round-trip.
+        //
+        // fetch() with no-cors is safe across CDN origins; the
+        // bytes land in the browser's HTTP cache and sharedVideo's
+        // implicit load() on the next src swap will find them
+        // there instead of re-fetching.
+        setTimeout(function () {
+          try {
+            experiences.forEach(function (exp, idx) {
+              if (idx === 0) return  // already loaded into sharedVideo
+              var url = exp.overlay_relpath ||
+                ('experiences/' + exp.slug + '/overlay.mp4')
+              if (!url) return
+              try {
+                fetch(url, { mode: 'no-cors', credentials: 'same-origin' })
+                  .catch(function () {})
+              } catch (_e) {}
+            })
+          } catch (_e) {}
+        }, 1500)
+      }
+
+      // Wire into the custom event dispatched by vizDismissStart.
+      window.addEventListener('viz-ar-start', runStartSideEffects)
+
+      // And ALSO attach direct click/touchend/pointerdown listeners
+      // on the button as an independent redundant path.  If, for any
+      // reason, the document-level capture listeners from the early
+      // script miss (e.g. some engine-installed handler calls
+      // stopImmediatePropagation at capture on document), these
+      // still fire at the button's target phase.  ``dismissed``
+      // latching in vizDismissStart makes re-invocation a no-op.
+      try {
+        if (startBtn) {
+          var directTrigger = function (e) {
+            try { if (window.vizDismissStart) window.vizDismissStart(e) } catch (_e) {}
+            // If vizDismissStart is somehow missing (defensive — the
+            // early script is supposed to have run), at minimum fall
+            // through to the side-effects + manual hide so the user
+            // isn't stuck.
+            try {
+              var el = document.getElementById('viz-start')
+              if (el) {
+                el.classList.add('hidden')
+                el.style.display = 'none'
+                try { el.remove() } catch (_e) {}
+              }
+            } catch (_e) {}
+            runStartSideEffects()
+          }
+          startBtn.addEventListener('click',       directTrigger)
+          startBtn.addEventListener('touchend',    directTrigger)
+          startBtn.addEventListener('pointerdown', directTrigger)
+        }
+      } catch (_e) {
+        console.warn('[viz] startBtn listener attach failed:', _e)
+      }
 
       muteBtn.addEventListener('click', function () {
-        var shouldMute = !muteBtn.textContent.includes('🔇') // toggle based on current state
-        experiences.forEach(function (e) {
-          var v = videoFor(e.slug)
-          if (v) v.muted = shouldMute
-        })
+        userMutePref = !userMutePref
+        if (activeSlug) {
+          var v = videoFor(activeSlug)
+          if (v) {
+            try { v.muted = !!userMutePref } catch (_e) {}
+          }
+          // If the user just un-muted and the active video happens
+          // to be paused (shouldn't be during normal tracking, but
+          // can happen right after resume-from-background), give
+          // it a kick.
+          if (!userMutePref) playAudioFor(activeSlug)
+        }
         updateMuteUi()
       })
     })()

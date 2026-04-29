@@ -7,6 +7,10 @@
     content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no"
   />
   <meta name="theme-color" content="#0b0f14" />
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
+  <meta name="viz-build" content="20260421-camera-fix-2" />
   <title>{{title}}</title>
 
   <!-- 8th Wall engine + xrextras (image tracking A-Frame components) -->
@@ -35,9 +39,13 @@
         schema: {
           src: { type: 'map', is: 'uniform' },
           chromaColor: { type: 'color', default: '#00ff00', is: 'uniform' },
-          similarity: { type: 'number', default: 0.35, is: 'uniform' },
-          smoothness: { type: 'number', default: 0.08, is: 'uniform' },
-          spill: { type: 'number', default: 0.15, is: 'uniform' }
+          // See gallery_page.html for rationale.  Tight key ball + wide
+          // spill band + strong spill desaturation handles AI-generated
+          // videos with saturated backdrops and chromatically adjacent
+          // subjects (e.g., underwater scene with a purple key).
+          similarity: { type: 'number', default: 0.28, is: 'uniform' },
+          smoothness: { type: 'number', default: 0.14, is: 'uniform' },
+          spill: { type: 'number', default: 0.80, is: 'uniform' }
         },
         vertexShader: [
           'varying vec2 vUv;',
@@ -67,14 +75,20 @@
           '  vec2 pxChroma = rgbToChroma(px.rgb);',
           '  vec2 keyChroma = rgbToChroma(chromaColor);',
           '  float dist = distance(pxChroma, keyChroma);',
-          '  float alpha = smoothstep(similarity, similarity + smoothness, dist);',
+          '',
+          '  // Clean binary chroma-key — see gallery_page.html for the',
+          '  // full rationale.  Neighbourhood voting and colour-bleed',
+          '  // schemes break on subjects chromatically close to the key',
+          '  // (e.g., ocean under a purple key); binary discard + strong',
+          '  // spill is predictable, fast, and tunable per experience.',
+          '  if (dist < similarity) discard;',
+          '',
           '  if (spill > 0.0 && dist < similarity + smoothness) {',
-          '    float t = 1.0 - clamp(dist / (similarity + smoothness), 0.0, 1.0);',
+          '    float t = 1.0 - clamp((dist - similarity) / max(smoothness, 1e-4), 0.0, 1.0);',
           '    float desat = dot(px.rgb, vec3(0.2627, 0.6780, 0.0593));',
           '    px.rgb = mix(px.rgb, vec3(desat), t * spill);',
           '  }',
-          '  if (alpha <= 0.001) discard;',
-          '  gl_FragColor = vec4(px.rgb, alpha);',
+          '  gl_FragColor = vec4(px.rgb, 1.0);',
           '}'
         ].join('\n')
       });
@@ -238,31 +252,82 @@
       var plane = document.getElementById('viz-overlay-plane')
       var assetsEl = document.querySelector('a-assets')
 
-      // Create the <video> element dynamically so we can point at the
-      // published overlay path and feed the shader uniforms.
+      // Media architecture — two separate elements, one for pixels, one
+      // for sound:
+      //
+      //   <video id="viz-overlay">  — PERMANENTLY muted.  Used only as
+      //                              the chroma-key shader's texture
+      //                              source.  A-Frame / Three.js /
+      //                              8thWall can .play() it on their
+      //                              own schedule for GL texture
+      //                              refresh — because the element is
+      //                              hard-muted at construction time
+      //                              and never unmuted, it physically
+      //                              cannot emit audio no matter what
+      //                              the engine does.
+      //
+      //   <audio id="viz-audio">    — points at the SAME overlay.mp4,
+      //                              carries the audio track.  Only our
+      //                              state machine calls .play() on
+      //                              it, and only when the postcard is
+      //                              actually in view (isActive) and
+      //                              the user hasn't globally muted.
+      //                              This is the ONLY source of sound.
+      //
+      // This split eliminates the race where A-Frame's internal video
+      // texture play() calls could flip the video's muted flag and
+      // leak audio — that flag is irrelevant now because the <audio>
+      // element is what actually plays.
       var cfg = window.VIZUALIZER_OVERLAY || {}
+      var overlaySrc = cfg.src || 'overlay.mp4'
+
       var overlay = document.createElement('video')
       overlay.id = 'viz-overlay'
-      overlay.src = cfg.src || 'overlay.mp4'
+      overlay.src = overlaySrc
       overlay.loop = true
       overlay.muted = true
-      overlay.preload = 'auto'
-      overlay.autoplay = true
+      overlay.defaultMuted = true
+      overlay.setAttribute('muted', '')
+      overlay.preload = 'none'
+      overlay.autoplay = false
       overlay.setAttribute('playsinline', '')
       overlay.setAttribute('webkit-playsinline', '')
       overlay.setAttribute('crossorigin', 'anonymous')
       assetsEl.appendChild(overlay)
 
+      // Park the <audio> element OUTSIDE of <a-assets>.  A-Frame blocks
+      // scene initialisation until every media element inside <a-assets>
+      // fires a loadeddata event — and our audio uses preload='none' so
+      // that event never arrives without a user gesture, which would
+      // hang the AR engine forever (camera would never start).
+      var audioHost = document.createElement('div')
+      audioHost.id = 'viz-audio-host'
+      audioHost.style.display = 'none'
+      document.body.appendChild(audioHost)
+
+      var audioEl = document.createElement('audio')
+      audioEl.id = 'viz-audio'
+      audioEl.src = overlaySrc
+      audioEl.loop = true
+      audioEl.preload = 'none'
+      audioEl.setAttribute('playsinline', '')
+      audioEl.setAttribute('crossorigin', 'anonymous')
+      audioHost.appendChild(audioEl)
+
       // Attach the material: shader-based chroma-key when a hex is given,
       // flat texture otherwise (for legacy pre-keyed WebMs).
       if (cfg.chromaHex) {
+        // transparent: false + alphaTest: 0.5 keeps the material in the
+        // opaque render queue — the shader's binary discard handles the
+        // backdrop, and no fractional-alpha blending against the camera
+        // feed can ever ghost the subject on iOS Safari / 8th Wall.
         plane.setAttribute('material',
           'shader: chromakey-video; src: #viz-overlay' +
           '; chromaColor: ' + cfg.chromaHex +
-          '; similarity: ' + (cfg.similarity != null ? cfg.similarity : 0.35) +
-          '; smoothness: ' + (cfg.smoothness != null ? cfg.smoothness : 0.08) +
-          '; spill: ' + (cfg.spill != null ? cfg.spill : 0.15) +
-          '; transparent: true; side: double'
+          '; similarity: ' + (cfg.similarity != null ? cfg.similarity : 0.28) +
+          '; smoothness: ' + (cfg.smoothness != null ? cfg.smoothness : 0.14) +
+          '; spill: ' + (cfg.spill != null ? cfg.spill : 0.80) +
+          '; transparent: false; alphaTest: 0.5; side: double'
         )
       } else {
         plane.setAttribute('material',
@@ -270,7 +335,24 @@
         )
       }
 
+      // ── Tracking state machine ───────────────────────────────────────
+      // isActive    : true while the marker is currently tracked (or
+      //               within the ~1.8s grace window after a loss).
+      // graceTimer  : pending "really lost" timer.  Gives the user leg
+      //               room to tilt the phone slightly off the postcard
+      //               without the animation snapping away.
+      // userMutePref: sticky user preference, survives loss/reacquire.
+      // cachedMatrix: the target's world pose at the last live update,
+      //               re-applied during the grace window so the plane
+      //               stays pinned to the card's last-seen location.
+      var GRACE_MS = 3500
       var hasStarted = false
+      var isActive = false
+      var graceTimer = null
+      var graceRaf = null
+      var userMutePref = false
+      var cachedMatrix = null
+      var targetEl = document.querySelector('xrextras-named-image-target')
 
       function configureTarget() {
         if (!window.XR8 || !window.VIZUALIZER_AR_TARGET) return
@@ -283,47 +365,152 @@
         }
       }
 
-      // Robust "keep the overlay playing" helper.  Mobile browsers sometimes
-      // pause video on tab background, permission prompts, or the first time
-      // a WebGL context gets re-created — we unconditionally retry.
       function ensurePlaying() {
         if (!overlay) return
         if (overlay.paused || overlay.ended) {
+          overlay.preload = 'auto'
           var p = overlay.play()
           if (p && p.catch) p.catch(function () {})
         }
       }
 
-      function onImageFound() {
+      // Start the audio track (if the user hasn't globally muted).
+      // Called whenever the card becomes active.
+      function playAudio() {
+        if (!hasStarted || userMutePref || !audioEl) return
+        if (audioEl.paused || audioEl.ended) {
+          audioEl.preload = 'auto'
+          var p = audioEl.play()
+          if (p && p.catch) p.catch(function () {})
+        }
+      }
+
+      // Pause + rewind both media elements.  The video never emits
+      // audio (it's hard-muted for life), but we pause it so it doesn't
+      // burn background decode cycles.  The audio element is the only
+      // thing that can produce sound — pausing it unconditionally
+      // silences the card.
+      function silence() {
+        try { overlay.pause() } catch (e) {}
+        try { overlay.currentTime = 0 } catch (e) {}
+        if (audioEl) {
+          try { audioEl.pause() } catch (e) {}
+          try { audioEl.currentTime = 0 } catch (e) {}
+        }
+      }
+
+      // Stash / restore the target's last-seen world matrix so the
+      // overlay stays pinned to the card during the grace window.
+      function capturePose() {
+        if (!targetEl || !targetEl.object3D) return
+        targetEl.object3D.updateMatrixWorld(true)
+        cachedMatrix = targetEl.object3D.matrixWorld.clone()
+      }
+      function pinPose() {
+        if (!targetEl || !targetEl.object3D || !cachedMatrix) return
+        var o = targetEl.object3D
+        o.visible = true
+        o.matrixAutoUpdate = false
+        o.matrix.copy(cachedMatrix)
+        o.matrix.decompose(o.position, o.quaternion, o.scale)
+      }
+      function unpinPose() {
+        if (!targetEl || !targetEl.object3D) return
+        targetEl.object3D.matrixAutoUpdate = true
+      }
+      // RAF loop: xrextras keeps flipping ``visible = false`` on its own
+      // tick while the target is lost.  We overwrite its work every
+      // frame during the grace window so the plane stays pinned to the
+      // card's last-seen location instead of blinking / jumping.
+      function startGraceRaf() {
+        stopGraceRaf()
+        if (!targetEl || !targetEl.object3D || !cachedMatrix) return
+        var o = targetEl.object3D
+        function tick() {
+          if (!graceTimer) return
+          o.visible = true
+          o.matrixAutoUpdate = false
+          o.matrix.copy(cachedMatrix)
+          o.matrix.decompose(o.position, o.quaternion, o.scale)
+          graceRaf = requestAnimationFrame(tick)
+        }
+        graceRaf = requestAnimationFrame(tick)
+      }
+      function stopGraceRaf() {
+        if (graceRaf) { cancelAnimationFrame(graceRaf); graceRaf = null }
+      }
+
+      function endGrace() {
+        if (graceTimer) { clearTimeout(graceTimer); graceTimer = null }
+        stopGraceRaf()
+        unpinPose()
+      }
+
+      function activate() {
+        if (!hasStarted) return
+        var hadGrace = !!graceTimer
+        endGrace()
+        if (targetEl && targetEl.object3D) targetEl.object3D.visible = true
+        if (hadGrace && isActive) return   // seamless re-lock, no restart
+        isActive = true
         hint.classList.add('hidden')
+        try { overlay.currentTime = 0 } catch (e) {}
+        overlay.loop = true
+        // Video element stays muted forever — do NOT touch .muted.
         ensurePlaying()
+        if (audioEl) {
+          try { audioEl.currentTime = 0 } catch (e) {}
+          audioEl.loop = true
+          playAudio()
+        }
+        updateMuteUi()
+      }
+
+      function onImageFound() {
+        capturePose()
+        activate()
+      }
+
+      function onImageUpdated() {
+        if (!hasStarted) return
+        capturePose()
+        endGrace()
+        if (!isActive) activate()
+        else ensurePlaying()
       }
 
       function onImageLost() {
-        // Do NOT pause — a-video stops rendering the plane while the target
-        // is lost, but the underlying <video> element must keep playing so
-        // the texture is live the moment the user reacquires the postcard.
-        ensurePlaying()
+        if (!hasStarted) return
+        capturePose()
+        pinPose()
+        if (graceTimer) clearTimeout(graceTimer)
+        graceTimer = setTimeout(function () {
+          graceTimer = null
+          stopGraceRaf()
+          unpinPose()
+          if (targetEl && targetEl.object3D) targetEl.object3D.visible = false
+          silence()
+          isActive = false
+          updateMuteUi()
+        }, GRACE_MS)
+        startGraceRaf()
       }
 
       function installListeners() {
         window.addEventListener('xrimagefound', onImageFound)
-        window.addEventListener('xrimageupdated', ensurePlaying)
+        window.addEventListener('xrimageupdated', onImageUpdated)
         window.addEventListener('xrimagelost', onImageLost)
 
         document.addEventListener('visibilitychange', function () {
-          if (!document.hidden) ensurePlaying()
-        })
-
-        overlay.addEventListener('pause', function () {
-          // Fire once we've actually started — otherwise initial preload
-          // pauses would race the user's "Start" tap.
-          if (hasStarted) setTimeout(ensurePlaying, 30)
+          if (!document.hidden && isActive) {
+            ensurePlaying()
+            playAudio()
+          }
         })
       }
 
       function updateMuteUi() {
-        muteBtn.textContent = overlay.muted ? '🔇' : '🔊'
+        muteBtn.textContent = userMutePref ? '🔇' : '🔊'
       }
 
       function onXrLoaded() {
@@ -334,31 +521,80 @@
       if (window.XR8) onXrLoaded()
       else window.addEventListener('xrloaded', onXrLoaded)
 
+      // ── Audio watchdog ──────────────────────────────────────────────
+      // Hard-enforces the media invariants every animation frame:
+      //   * the <video> is ALWAYS muted (it's only a texture source);
+      //   * the <audio> is paused whenever the card is not active OR
+      //     the user has globally muted.
+      // If A-Frame, 8thWall, or anything else flips a flag behind our
+      // back, this corrects it within one frame.
+      (function audioWatchdog() {
+        if (overlay && !overlay.muted) {
+          try { overlay.muted = true } catch (_e) {}
+        }
+        if (audioEl) {
+          var shouldBeAudible = hasStarted && isActive && !userMutePref
+          if (!shouldBeAudible && !audioEl.paused) {
+            try { audioEl.pause() } catch (_e) {}
+          }
+        }
+        requestAnimationFrame(audioWatchdog)
+      })()
+
+      // Start-AR tap handler.  Hide the overlay FIRST so the camera
+      // scene behind is revealed no matter what else fails; every
+      // downstream action is wrapped in try/catch.
       startBtn.addEventListener('click', function () {
         if (hasStarted) return
         hasStarted = true
-        start.classList.add('hidden')
-        muteBtn.classList.add('visible')
-        // User gesture unlocks audio playback on iOS / Safari / Chrome
-        // mobile — unmute now that we have one.
-        overlay.muted = false
-        updateMuteUi()
-        var p = overlay.play()
-        if (p && p.catch) {
-          p.catch(function () {
-            // If unmuted autoplay is still blocked (e.g. iOS low-power mode),
-            // fall back to muted playback so the visual still works.
-            overlay.muted = true
-            updateMuteUi()
-            overlay.play().catch(function () {})
-          })
-        }
+        try {
+          start.classList.add('hidden')
+          start.style.display = 'none'
+        } catch (_e) {}
+        console.log('[viz] Start AR tapped, overlay hidden')
+        try { muteBtn.classList.add('visible') } catch (_e) {}
+        userMutePref = false
+        try {
+          if (audioEl) {
+            audioEl.currentTime = 0
+            var p = audioEl.play()
+            try { audioEl.pause() } catch (_e) {}
+            audioEl.currentTime = 0
+            if (p && p.catch) p.catch(function () {})
+          }
+        } catch (_e) { console.warn('[viz] audio prime failed:', _e) }
+        try { updateMuteUi() } catch (_e) {}
+        setTimeout(function () {
+          try {
+            fetch(overlaySrc, { mode: 'no-cors', credentials: 'same-origin' })
+              .catch(function () {})
+          } catch (_e) {}
+        }, 4000)
       })
 
+      // Safety net — tap anywhere on the splash also dismisses it.
+      try {
+        if (start) {
+          start.addEventListener('click', function () {
+            if (hasStarted) return
+            hasStarted = true
+            start.classList.add('hidden')
+            start.style.display = 'none'
+            try { muteBtn.classList.add('visible') } catch (_e) {}
+          })
+        }
+      } catch (_e) {}
+
       muteBtn.addEventListener('click', function () {
-        overlay.muted = !overlay.muted
+        userMutePref = !userMutePref
+        if (isActive && audioEl) {
+          if (userMutePref) {
+            try { audioEl.pause() } catch (_e) {}
+          } else {
+            playAudio()
+          }
+        }
         updateMuteUi()
-        ensurePlaying()
       })
     })()
   </script>

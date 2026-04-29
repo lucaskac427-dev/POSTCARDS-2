@@ -47,21 +47,27 @@
 Full-width in `render_ar_setup_page(...)`. No side panels.
 
 **Step 1 — Finalize design**
-- Left column: postcard picker, slogan text area, location/serial inputs, include-QR toggle, QR placement + bottom text.
+- Left column: postcard picker, slogan text area, **💬 Slogan Idea Generator** expander (GPT-4o vision, 6 mixed-tone candidates in a 2×3 grid, each with a "Use this slogan →" button that pushes through `apply_pending_field_update("ar_finalize_slogan")`), location/serial inputs, include-QR toggle, QR placement + bottom text.
 - Middle column: live previews — Front (slogan + QR baked in) and Back (slogan baked in). Buttons: regenerate slogan; shows AI slogan status.
 - Right column: slogan placement sliders (scale, offset x/y, rotation) for front + back independently; QR position sliders (badge size, QR inside badge, nudge x/y); print dimensions.
 
-**Step 2 — AR setup**
-- Left column: overlay video picker (from `Animations/Postcards/…` or upload), experience title, slug preview, Cloudflare deploy toggle, `is_wrangler_authenticated()` status.
-- Middle column: `ar_plane_editor` 3D Three.js canvas (full-width) — gizmo-based scale/offset/rotation; Auto-fit / Reset / Preview buttons; Preview opens a phone chassis in a procedural room with a "Start AR" landing screen and mute toggle.
-- Right column: chroma hex input, "What ships" summary card, Publish button.
+**Step 2 — AR setup** (Apr 20 layout — full-bleed editor)
+- Top strip (2 cols `[2, 1]`):
+  - Left: overlay video picker (from `Animations/Postcards/…` or upload), experience title, slug preview, Cloudflare deploy toggle, `is_wrangler_authenticated()` status.
+  - Right: chroma hex override + keyed status chip.
+- Middle row (full container width — no column wrapper): `ar_plane_editor` 3D Three.js canvas at `height=760`. Gizmo-based scale/offset/rotation; floating MyWebAR-style chroma panel (top-right of canvas) with Key Color picker + presets, Similarity / Smoothness / Spill sliders, **▶ Play animation / ■ Stop animation** button, Reset button. Auto-fit / Reset / Preview buttons in toolbar. Preview opens a phone chassis in a procedural room with a "Start AR" landing screen and mute toggle.
+- Bottom strip (2 cols `[2, 1]`):
+  - Left: "What ships" summary card.
+  - Right: Publish button (primary, stretch).
 
 **Publish flow**:
 1. `save_finalized_pair()` writes `finalized_front.tiff` + `finalized_back.tiff` + component PNGs/MP4 to `Live Products/Postcard Sea Life Line/<slug>/`.
-2. `add_experience_to_gallery(source_image, overlay, slug, title, ...)` → runs Node `generate_image_target.mjs` → copies overlay into `AR OUTPUTS/vizualizer-ar/experiences/<slug>/overlay.mp4` → upserts manifest entry with chroma + transform.
-3. `rebuild_gallery_index()` regenerates `vizualizer-ar/index.html` from `templates/ar/gallery_page.html`.
+2. `add_experience_to_gallery(source_image, overlay, slug, title, ...)` → runs Node `generate_image_target.mjs` → copies overlay into `AR OUTPUTS/vizualizer-ar/experiences/<slug>/overlay.mp4` → upserts manifest entry with chroma + transform.  Transform scales come from `_ar_canvas_fit_transform()` (full 1280×720 fits the camera frame, no crop).
+3. `rebuild_gallery_index()` regenerates `vizualizer-ar/index.html` from `templates/ar/gallery_page.html` and applies `_migrate_legacy_entry()` to every existing manifest entry — strips `uv_crop`, refreshes stale `overlay_transform` scales.
 4. `deploy_gallery()` runs `wrangler pages deploy AR OUTPUTS/vizualizer-ar --project-name vizualizer-ar --branch main` (creates project if missing); writes `.deploy_state.json` with `public_url`.
 5. `gallery_qr_path()` / `generate_qr_png()` generates the gallery QR image.
+
+**MP4 archive mirror**: independently of AR publish, every video provider's success path calls `_mirror_animation_to_mp4s_folder()` (`app.py`) → `utils.mirror_animation_mp4_to_flat_archive()`, which copies the `*_animation.mp4` into the flat `MP4s/` directory at the repo root.  The archive is best-effort (failures log a caption) and lives alongside the canonical `Animations/<Product>/<slug>/` tree, never instead of it.
 
 ### 5. Video AR animation
 1. Pick source (front artwork or sticker upload).
@@ -149,31 +155,44 @@ Declared as `viz_ar_plane_editor` pointing at `assets/ar_plane_editor/` (single 
 - `postcard` — data URL of marker image (static texture in edit mode)
 - `overlay` — data URL of static keyed PNG (fallback texture)
 - `video` — data URL of MP4 (preview mode source)
-- `chromaHex`, `chromaSimilarity`, `chromaSmoothness`, `chromaSpill` — shader uniforms (defaults 0.35 / 0.08 / 0.15)
+- `chromaHex`, `chromaSimilarity`, `chromaSmoothness`, `chromaSpill` — shader uniforms (defaults 0.28 / 0.14 / 0.80; see `AR_CHROMA_DEFAULTS` in `app.py`)
 - `aspectH` — marker plane aspect (height when width = 1.0)
 - `transform` — `{ scale_x, scale_y, offset_x, offset_y, offset_z, rotation_z }`
 - `height` — iframe height (`setFrameHeight`)
 
 **Outbound** (`setComponentValue`):
 - Numeric transform keys (same as above, fixed-decimal).
+- `chroma_hex`, `chroma_similarity`, `chroma_smoothness`, `chroma_spill` when `_action == "chroma"`.
 - `_rev` — incrementing int so Streamlit reruns trigger.
-- `_action` — `"transform"` (gizmo mouseUp), `"autofit"`, or `"reset"`.
+- `_action` — `"transform"` (gizmo mouseUp), `"autofit"`, `"reset"`, or `"chroma"` (slider mouseUp / color picker close).
 
-**Scene graph**: `markerGroup` (postcard plane + red outline), `overlayGroup` (child with gizmo-attached `overlayMesh`), `editorHelpers` (two `GridHelper` + `AxesHelper`), `roomGroup` (procedural wood floor + walls, preview only), phone DOM (`phoneShell/Bezel/Screen/Notch/StatusBar/UrlBar/HomeBar`), `#vizStart` landing overlay, `#vizMute` toggle.
+**Scene graph**: `markerGroup` (postcard plane + red outline), `overlayGroup` (child with gizmo-attached `overlayMesh`), `editorHelpers` (two `GridHelper` + `AxesHelper`), `roomGroup` (procedural wood floor + walls, preview only), phone DOM (`phoneShell/Bezel/Screen/Notch/StatusBar/UrlBar/HomeBar`), `#vizStart` landing overlay, `#vizMute` toggle, `#chromaPanel` floating top-right (key color + presets, three sliders, Play/Stop button, Reset).
 
-**Preview mode**: `enterPreview()` hides gizmo/editor helpers, shows `roomGroup` (sets scene bg 0xe6d7bf), moves camera to `(0, 3.2, 3.8)`, shows `#vizStart`, re-parents `<canvas>` into `#phoneScreen`, adds `body.preview-mode` class (hides toolbars), swaps `overlayMesh.material` to a `ShaderMaterial` fed by an `HTMLVideoElement` (paused + muted). `startArPlayback()` unmutes + plays (with autoplay fallback to muted).
+**Edit mode video handling** (Apr 20):
+- `overlayMesh.material` starts as a static `MeshBasicMaterial` (pre-keyed PNG). When `args.video` is present, `ensureVideoMaterial()` builds a `ShaderMaterial` + `VideoTexture` immediately and swaps it onto the mesh so chroma sliders affect the visible overlay in real time.
+- `primeFirstFrame()` briefly `play()`s the video muted, waits ~80ms for one frame to land in the texture, then `pause()`s. The GPU is idle after that — gizmo drags and chroma tuning stay instant.
+- `chromaPlayEl` (▶ Play animation / ■ Stop animation) in `#chromaPanel` calls `togglePlayback()`. Video `play` / `pause` / `ended` events fire `syncPlayButton()` so the label matches playback.
+- Chroma sliders: **`input`** event → local `updateChromaLocal()` updates shader uniforms live. **`change`** event → debounced `sendChromaDebounced()` posts back to Streamlit (only on mouseup). This prevents the Streamlit rerun from firing mid-drag, which was the main source of editor lag.
+- Render-message handler skips `applyOverlayTransform()` when `state.userDragging` is true (set by TransformControls `dragging-changed`), and when the incoming transform is within 0.001 of the current — kills "snap back" flicker on chroma-triggered reruns.
 
-**Chromakey shader**: BT.709 `rgbToChroma` + distance-based alpha (`smoothstep(similarity, similarity + smoothness)`), spill desaturation. Matches the A-Frame `chromakey-video` shader in production gallery templates.
+**Preview mode**: `enterPreview()` hides gizmo/editor helpers, shows `roomGroup` (sets scene bg 0xe6d7bf), moves camera to `(0, 3.2, 3.8)`, shows `#vizStart`, re-parents `<canvas>` into `#phoneScreen`, adds `body.preview-mode` class (hides toolbars + `#chromaPanel`), swaps `overlayMesh.material` to the same `ShaderMaterial` (now paused + muted, `currentTime = 0`). `startArPlayback()` unmutes + plays (with autoplay fallback to muted). `exitPreview()` pauses + rewinds and keeps the video shader material on the mesh so chroma sliders remain live in edit mode (`syncPlayButton()` resets label to `▶ Play animation`).
+
+**Chromakey shader** (Apr 18 simplification): BT.709 `rgbToChroma` + **binary `discard`** inside the key ball (`dist < similarity`) + a narrow spill-suppression fade just outside (`dist < similarity + smoothness` → desaturate toward BT.709 luma, scaled by `spill`). No neighbourhood sampling, no colour-bleed, no fractional alpha reaching the framebuffer — material is configured with `transparent: false; alphaTest: 0.5` on the A-Frame side so mobile Safari treats it as opaque. Identical shader source ships in all three sites: `assets/ar_plane_editor/index.html` (editor preview + phone preview), `templates/ar/gallery_page.html` (live gallery on Cloudflare), `templates/ar/image_target_page.html` (legacy single-experience).
 
 ## AR publishing / 8th Wall stack
 
 **Single gallery project**: `AR OUTPUTS/vizualizer-ar/`. One Cloudflare Pages project (`vizualizer-ar`) hosts every experience; one QR scans the whole catalogue.
 
-**Gallery HTML** (`templates/ar/gallery_page.html`):
+**Gallery HTML** (`templates/ar/gallery_page.html`, build `20260427-shared-video-v2-playkick`):
 - A-Frame 1.5.0 + `@8thwall/xrextras@1` + `@8thwall/engine-binary@1` (CDN).
-- `AFRAME.registerShader('chromakey-video', ...)` fragment shader for real-time keying on raw MP4s.
+- `AFRAME.registerShader('chromakey-video', ...)` fragment shader for real-time keying on raw MP4s.  Schema includes a `ready` float uniform (default `0.0`) whose first-line guard `if (ready < 0.5) discard;` keeps the plane fully invisible until JS has a decoded first frame — prevents the "black box takes over the screen" failure mode where a pre-decode black GPU texture failed the chroma test and rendered a giant black quad.
 - Reads `window.VIZUALIZER_GALLERY` JSON with `experiences[]`: each has `slug`, `title`, `aspect_w/h`, `overlay_relpath`, `target_data`, `chroma_hex`, `chroma_similarity/smoothness/spill`, `overlay_transform`.
-- Plane dimensions + position + rotation derived from `overlay_transform`.
+- Plane dimensions + position + rotation derived from `overlay_transform`.  Scales come from `_ar_canvas_fit_transform` (in `app.py`) and are mirrored in `eightwall_publish.DEFAULT_OVERLAY_TRANSFORM`; `_migrate_legacy_entry` strips legacy `uv_crop` and refreshes stale scale values on every `rebuild_gallery_index()`.
+- **Single-shared-`<video>` architecture (Apr 27)**: ONE `<video id="viz-shared-video">` element is created at page load and used by every plane.  Activating a postcard = swap `sharedVideo.src` to that postcard's `overlay.mp4` URL.  Tracking variable: `loadedSlug` (which slug's URL is currently bound).  Replaces the pre-Apr-27 "one `<video>` per postcard" architecture which exhausted iOS Safari's 3-4 hardware H.264 decoder slots and caused "first 2-3 cards work, the rest don't".  Audio is intrinsically singular — only one stream playing at any moment.
+- **Activation state machine**: `makeActive(slug)` retires the previous card → sets the new plane `ready: 0` → calls `loadSlugIntoSharedVideo(slug, onReady)` which does `pause() → loadedSlug = slug → src = url → muted = true → preload = 'auto' → wire one-shot canplay/loadeddata listeners → call sharedVideo.play() to kick the iOS first-frame decode (catching AbortError when superseded) → onReady(true)` → `atomicStart(slug)`: re-asserts `play()` with `muted = userMutePref`, flips `ready: 1` for that plane in the same synchronous tick so subject + music appear together.  Only `xrimagefound` promotes a card — `xrimageupdated` never switches `activeSlug`.  `STALE_ACTIVE_MS = 500` allows a competing `xrimagefound` to promote past a stale active card if its `lastUpdateAt` has aged out.  Without the explicit `sharedVideo.play()` after the `src` swap, iOS Safari leaves `readyState` at 1 forever and the second / third card never decodes.
+- **Grace window** (`GRACE_MS = 400`): when `xrimagelost` fires for the active slug, the plane stays visible + the video keeps playing for 400 ms so brief camera shake / occlusion doesn't pop the animation off-and-on.  At 400 ms the timer fires `sharedVideo.pause()` + `setPlaneReady(slug, false)`.  Replaces an earlier 3500 ms "leg room" window that bled audio between cards and prevented the next postcard from activating.  `STALE_ACTIVE_MS > GRACE_MS` is intentional (500 vs 400) — stale promotion can fire BEFORE the grace timer naturally expires.
+- **Start-AR overlay dismissal**: `window.vizDismissStart` is defined in a standalone `<script>` BEFORE the main IIFE, and wired via FOUR redundant paths (inline `onclick`, inline `ontouchend`, document-level capture listeners, 600 ms safety setTimeout).  `#viz-start` + its button carry `touch-action: manipulation` to disable iOS Safari's 300 ms double-tap-zoom delay.  The button has NO `transform` animation (iOS hit-test flakes on transforming elements); the "breathing" pulse is a `box-shadow` + `filter` animation instead.  See `brain/decisions.md` for the DO-NOT-REGRESS contract.
+- **iOS unmuted-autoplay unlock**: under the Start-AR gesture, we point `sharedVideo.src` at the first experience's `overlay.mp4` and call `sharedVideo.play()` with `muted = false`.  iOS grants the unmuted-autoplay privilege on the element for the rest of the session.  Subsequent `src` swaps inherit the privilege as long as we never call `sharedVideo.load()` (only `pause() → src = url → play()`).  See the 2026-04-23 contracts in `brain/decisions.md`.
 
 **Per-experience HTML** (`templates/ar/image_target_page.html`) — legacy single-marker page; still supported for per-postcard bundles.
 
@@ -199,9 +218,9 @@ Declared as `viz_ar_plane_editor` pointing at `assets/ar_plane_editor/` (single 
       "overlay_pix_fmt": "yuv420p",
       "overlay_has_alpha": false,
       "chroma_hex": "#00ff00",
-      "chroma_similarity": 0.35,
-      "chroma_smoothness": 0.08,
-      "chroma_spill": 0.15,
+      "chroma_similarity": 0.28,
+      "chroma_smoothness": 0.14,
+      "chroma_spill": 0.80,
       "overlay_transform": { "scale_x": 1.0, "scale_y": 1.0, "offset_x": 0.0, "offset_y": 0.0, "offset_z": 0.0, "rotation_z": 0.0 },
       "extra": {}
     }
@@ -212,8 +231,12 @@ Declared as `viz_ar_plane_editor` pointing at `assets/ar_plane_editor/` (single 
 
 ## Module summaries
 
-### `app.py` (~17,400 lines)
+### `app.py` (~20,500 lines)
 Streamlit shell; all UI; provider orchestration; session state; custom CSS. 100+ `render_*` functions. Single custom component declaration (`viz_ar_plane_editor` at `assets/ar_plane_editor`). AR is a single function (`render_ar_setup_page`) that renders both steps + publish.
+
+Idea-generation panels (vision-driven, GPT-4o):
+- `generate_animation_ideas` / `render_animation_idea_generator` — 4 ideas, 2×2 grid, animation prompts that preserve the postcard subjects exactly.
+- `generate_slogan_ideas` / `render_slogan_idea_generator` — 6 souvenir-ready slogans, 2×3 grid, mixed tones (pun / sweet / retro / cheeky / classic / bold), G-rated.  Mounted under the Slogan text input on the AR setup page.
 
 Key function families:
 - **Shell**: `main`, `_main_body`, `render_app_header`, `render_app_footer`, `inject_app_styles`, `_render_library_dialog`.
@@ -249,8 +272,8 @@ Canonical specs for all three surfaces:
 ### `utils.py` (~550 lines)
 Path constants: `ROOT_DIR`, `DESIGNS_DIR`, `DESIGNS_POSTCARDS_DIR`, `DESIGNS_STICKERS_DIR`, `DESIGNS_SCREEN_PRINTS_DIR`, `ANIMATIONS_DIR`, `ANIMATIONS_POSTCARDS_DIR`, `ANIMATIONS_STICKERS_DIR`, `ANIMATIONS_SCREEN_PRINTS_DIR`, `LIVE_PRODUCTS_DIR`, `LIVE_POSTCARD_SEA_LIFE_DIR`, `AUDIO_DIR`, `LEGACY_OUTPUTS_DIR`, `LEGACY_OUTPUTS_VIDEO_DIR`, `OUTPUTS_DIR` (= Designs/Postcards), `OUTPUTS_VIDEO_DIR` (= Animations/Postcards), `FINAL_PAIRS_LEGACY_DIR`, `PNG_EXPORTS_DIR`, `TRANSPARENT_CACHE_DIR`, `CUSTOM_TEMPLATES_PATH`. Re-exports product-specific dirs from `product_specs`. Helpers: `ensure_storage`, template I/O, `sanitize_filename_base`, `build_generation_paths`, `build_static_design_paths`, `build_final_pair_paths`, `next_available_path`, `save_generation_metadata`, `load_recent_generation_history`, `load_recent_image_records`, `summarize_text`. Dataclasses: `GenerationPathSet`, `StaticDesignPaths`, `FinalPairPaths`.
 
-### `prompts.py` (~1,140 lines)
-`FRAMING_INSTRUCTION`, `SOUVENIR_FOUNDATION`, `HUMAN_ILLUSTRATION_ONLY_RULE`, sticker + screen-print specs, `STYLE_CATEGORIES` (6 categories, 32 presets), `STYLE_PRESETS` (flat), `BUILT_IN_DESIGN_TEMPLATES` / `DESIGN_TEMPLATE_GUIDANCE` (6 entries), `DESIGN_TEMPLATE_STYLE_PRESETS`, `VARIATION_STRENGTH_INSTRUCTIONS`, `PROMPT_PRESETS`. Builders: `build_generation_prompt`, `build_variation_prompt`, `build_edit_prompt`, `build_sticker_redesign_prompt`, `build_screen_print_conversion_prompt`. Catalog accessors for UI (`get_*_names`, `resolve_style_preset_for_prompt`, `summarize_style_preset`, `serialize_style_catalog`). **Slogan graphic prompt lives in `slogan_art.py`** (`build_slogan_graphic_prompt`).
+### `prompts.py` (~1,200 lines)
+Global rule strings (`FRAMING_INSTRUCTION`, `SOUVENIR_FOUNDATION`, `ADULT_SOUVENIR_AUDIENCE_RULE`, `BACKGROUND_SPECIFICITY_RULE`, `CONTEMPORARY_FINISH_RULE`, `FLORIDA_LOCATION_RULE`, `ANIMATION_READY_RULE`, `RACK_REFERENCE_RULE`, `HUMAN_ILLUSTRATION_ONLY_RULE`, `STYLE_CONSISTENCY_RULE`, `DESIGN_TEMPLATE_AND_STYLE_LOCK`), sticker + screen-print specs.  `FLORIDA_LOCATION_RULE` is locked to iconic **vacation** Florida (beach / Miami / Key West / Everglades-airboat / tiki / palm-lined coast) and forbids ecology-documentary Florida (mangrove-tunnel wildlife, salt marsh, deep cypress swamp) — fauna is referenced by **common name only** (turtle / shark / dolphin / alligator / manatee / flamingo / octopus / axolotl / Skunk Ape / pelican), not by species (no loggerhead / bottlenose / hammerhead / spoonbill / tarpon / sailfish / Florida panther).  `ANIMATION_READY_RULE` forces every generation to be built around one clear primary animated element plus 1–2 light secondary motions so the postcard is ready for the later AR animation loop; it is wired into `build_generation_prompt` alongside the Florida + contemporary rules. **Design templates (9)**: `DESIGN_TEMPLATE_LABELS` → `Modern Souvenir Poster`, `Realistic Nature & Wildlife`, `Linocut & Woodblock Print`, `Cinematic Digital Painting`, `3D Vacation Scenes with Humans`, `Vibrant Hero Digital Illustration`, `Graphic Editorial Poster`, `Vector Commercial Illustration`, `Soft Illustrated Painting`; each has a `DESIGN_TEMPLATE_GUIDANCE` paragraph (concept/rendering direction) and 4–5 scoped style presets inside `DESIGN_TEMPLATE_STYLE_PRESETS` (~44 scoped presets total). The global "no cartoon" ban is **template-scoped**: `Vector Commercial Illustration` guidance + its preset prompts explicitly welcome **polished adult-commercial cartoon mascot illustration** (dimensional shading, painterly fills, confident clean line work — Hawaiian-shirt shark, guitar-playing alligator, Bigfoot surfer). All other templates' preset prompts still carry the full "NOT preschool / NOT 1930s rubber-hose / NOT Saturday-morning kids-TV / NOT chibi big-eye / NOT halftone-retro" suffix. This split is implemented as two per-preset suffixes (`MASCOT_OK` for Vector prompts, `NOT_CART` everywhere else) applied to the body of each preset. `STYLE_CATEGORIES` is an alias of `DESIGN_TEMPLATE_STYLE_PRESETS` so legacy accessors (`get_style_category_names`, `get_style_names_for_category`, `serialize_style_catalog`) still resolve against the same 9 buckets. `STYLE_PRESETS` (flat) is derived from `STYLE_CATEGORIES`. **Prompt presets (48 + blank, rack-aligned)**: `PROMPT_PRESETS` is the 48 slogan-free Florida postcard concepts, explicitly tilted toward the gaps the user didn't already have approved (painterly humans + graphic-editorial silhouettes + text posters), split **28 animal / 20 non-animal**, with strict per-animal quotas (Bigfoot 4, turtle 5, shark 4, dolphin 3, alligator 3, manatee 2, flamingo 2, pelican 2, octopus 1, axolotl 1, dog 1, mermaid 1).  Template distribution of the 48: **12 × 3D Vacation Scenes with Humans** (pirate, pinup, jet-ski couple, yoga woman, mermaid, beach wedding, family day, sunrise surfer, pool couple, catamaran, snorkeler+turtle, paddleboarder+manatee), **8 × Vector Commercial Illustration** (polished adult cartoon mascot: 2 Skunk Ape, 2 alligator, 1 shark, 1 baby turtle, 1 pelican, 1 dog), **7 × Graphic Editorial Poster** (yoga silo, yoga group, biker silo, surfer silo, Paradise-Found sailboat, flamingo gradient, Save-the-Turtles vintage stamp), **7 × Realistic Nature & Wildlife** (painterly realistic turtle / dolphin / alligator / manatee / pelican / flamingo / octopus), **5 × Modern Souvenir Poster** (pink convertible, Miami Art Deco night, Everglades airboat, 2 text-poster cards), **4 × Vibrant Hero Digital Illustration**, **3 × Cinematic Digital Painting**, **2 × Soft Illustrated Painting**.  Every preset carries an explicit `ANIMATION FOCUS:` line naming the primary animated element for the later AR loop, and a `"Blank custom prompt"` entry is appended. Every preset is tagged via `PROMPT_PRESET_TEMPLATES` (preset → design template) and `PROMPT_PRESET_STYLE_PRESETS` (preset → scoped style). Picking a preset in the UI auto-fills the design prompt AND snaps the design template + style preset to match (see `sync_prompt_with_preset` in `app.py`). Slogan text is NEVER baked into preset prompts — the `slogan_art.py` pipeline generates transparent-PNG slogan overlays that are composited at AR-setup time. Text-poster and vintage-stamp prompts explicitly reserve generous slogan real estate in the artwork. `VARIATION_STRENGTH_INSTRUCTIONS`. Builders: `build_generation_prompt`, `build_variation_prompt`, `build_edit_prompt`, `build_sticker_redesign_prompt`, `build_screen_print_conversion_prompt`. Accessors: `get_prompt_preset_names`, `get_prompt_preset_template`, `get_prompt_preset_style`, `get_design_template_names`, `get_style_names_for_design_template`, `resolve_style_preset_for_prompt`, `summarize_style_preset`, `serialize_style_catalog`, `get_style_category_names`, `get_style_names_for_category`. **Slogan graphic prompt lives in `slogan_art.py`** (`build_slogan_graphic_prompt`).
 
 ### `slogan_art.py` (~1,745 lines)
 Dataclasses: `FrontPlacement`, `FrontSloganEditPlan`, `SloganPlacementSettings` (scale, offset, rotation, warp, text/line spacing). Pipelines:
@@ -315,6 +338,7 @@ Thread-based background runner. `_MAX_VIDEO_TASK_SECONDS = 50*60`. Public: `star
 | `AR OUTPUTS/vizualizer-ar/` | `index.html`, `manifest.json`, `qr.png`, `.deploy_state.json`, `experiences/{slug}/overlay.mp4` + `image-targets/` |
 | `AR OUTPUTS/_staging/` | Ephemeral uploads during AR setup |
 | `AR OUTPUTS/.legacy-per-postcard-bundles/` | Archived pre-gallery per-postcard experiences |
+| `MP4s/` | Flat archive — every `*_animation.mp4` ever generated, copied from `Animations/...` by `mirror_animation_mp4_to_flat_archive()` for easy scrolling outside the structured tree |
 | `outputs_audio/` | ElevenLabs TTS/SFX/Music + mixed output + muxed video |
 | `outputs/` | Legacy pre-reorg postcard runs (preserved) |
 | `outputs_video/` | Legacy pre-reorg video runs (preserved); `director_briefings/` for audio briefings |

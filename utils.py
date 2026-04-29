@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import shutil
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +31,10 @@ ANIMATIONS_DIR = ROOT_DIR / "Animations"
 ANIMATIONS_POSTCARDS_DIR = ANIMATIONS_DIR / "Postcards"
 ANIMATIONS_STICKERS_DIR = ANIMATIONS_DIR / "Stickers"
 ANIMATIONS_SCREEN_PRINTS_DIR = ANIMATIONS_DIR / "Screen Prints"
+
+# Flat archive of every generated animation MP4 (canonical ``*_animation.mp4``
+# only — thumbnails, metadata, muxed ``*_with_audio`` clips stay elsewhere).
+MP4S_FLAT_ARCHIVE_DIR = ROOT_DIR / "MP4s"
 
 LIVE_PRODUCTS_DIR = ROOT_DIR / "Live Products"
 LIVE_POSTCARD_SEA_LIFE_DIR = LIVE_PRODUCTS_DIR / "Postcard Sea Life Line"
@@ -550,3 +555,62 @@ def _restore_json_special_types(value: Any) -> Any:
         key: _restore_json_special_types(item_value)
         for key, item_value in value.items()
     }
+
+
+def mirror_animation_mp4_to_flat_archive(source: Path | str) -> Path | None:
+    """Copy a finished ``*_animation.mp4`` into :data:`MP4S_FLAT_ARCHIVE_DIR`.
+
+    Only files whose stem ends with ``_animation`` are mirrored so muxed
+    exports, uploads, and cache artefacts are never duplicated here.
+
+    Returns the path written under ``MP4s/``, or ``None`` if nothing was
+    copied (missing file, wrong shape, or I/O error).
+    """
+    src = Path(source)
+    try:
+        if (
+            not src.is_file()
+            or src.suffix.lower() != ".mp4"
+            or not src.stem.endswith("_animation")
+        ):
+            return None
+    except OSError:
+        return None
+
+    MP4S_FLAT_ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
+    dest = MP4S_FLAT_ARCHIVE_DIR / src.name
+
+    try:
+        src_resolved = src.resolve()
+    except OSError:
+        src_resolved = src
+
+    try:
+        if dest.exists():
+            try:
+                if dest.resolve() == src_resolved:
+                    return dest
+            except OSError:
+                pass
+            try:
+                if dest.stat().st_size == src.stat().st_size:
+                    return dest
+            except OSError:
+                pass
+            stem, ext = src.stem, src.suffix
+            n = 2
+            while True:
+                candidate = MP4S_FLAT_ARCHIVE_DIR / f"{stem}__{n}{ext}"
+                if not candidate.exists():
+                    dest = candidate
+                    break
+                try:
+                    if candidate.stat().st_size == src.stat().st_size:
+                        return candidate
+                except OSError:
+                    pass
+                n += 1
+        shutil.copy2(src, dest)
+        return dest
+    except OSError:
+        return None

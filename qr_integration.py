@@ -71,7 +71,7 @@ def render_qr_integrated_front(
         position_offset_x_px,
         position_offset_y_px,
     )
-    canvas.alpha_composite(badge, (placement.box[0], placement.box[1]))
+    _safe_alpha_composite(canvas, badge, (placement.box[0], placement.box[1]))
     return canvas.convert("RGB"), placement
 
 
@@ -170,7 +170,9 @@ def _render_psd_template_badge(
     qr_x = qr_box[0] + ((qr_box[2] - qr_box[0] - qr_square.width) // 2)
     qr_y = qr_box[1] + ((qr_box[3] - qr_box[1] - qr_square.height) // 2)
     qr_y += int(round(recolored.height * QR_TEMPLATE_QR_VERTICAL_NUDGE_RATIO))
-    recolored.alpha_composite(qr_square, (qr_x, qr_y))
+    # ``_safe_alpha_composite`` handles over-sized / negative placements so
+    # users can push the QR scale well past the holder without crashing.
+    _safe_alpha_composite(recolored, qr_square, (qr_x, qr_y))
     return recolored.resize((size_px, size_px), Image.Resampling.LANCZOS)
 
 
@@ -272,7 +274,7 @@ def _render_fallback_scan_watch_badge(
     qr_square = _prepare_qr_square(qr_image, qr_box_size)
     qr_x = int(round((holder_bounds[0] + holder_bounds[2] - qr_box_size) / 2.0))
     qr_y = int(round((holder_bounds[1] + holder_bounds[3] - qr_box_size) / 2.0))
-    badge.alpha_composite(qr_square, (qr_x, qr_y))
+    _safe_alpha_composite(badge, qr_square, (qr_x, qr_y))
 
     return badge.resize((size_px, size_px), Image.Resampling.LANCZOS)
 
@@ -318,15 +320,30 @@ def _offset_placement(
     offset_x_px: int,
     offset_y_px: int,
 ) -> QRPlacementResult:
+    # Historical behaviour fully clamped the badge inside the image, which
+    # prevented the AR finalize "Nudge X/Y" sliders from moving the badge
+    # past the postcard edge.  We keep a *soft* clamp — at least one pixel
+    # of the badge must remain on the canvas so the paste target is valid —
+    # but otherwise respect whatever offset the user dialled in.  The
+    # compositor caller uses ``_safe_alpha_composite`` below to handle any
+    # residual off-canvas paste coordinates.
     left, top, right, bottom = placement.box
     width = right - left
     height = bottom - top
-    offset_box = _clamped_box(
-        left + int(offset_x_px),
-        top + int(offset_y_px),
-        width,
-        height,
-        image_size,
+    image_width, image_height = image_size
+    min_left = 1 - width
+    min_top = 1 - height
+    max_left = max(min_left, image_width - 1)
+    max_top = max(min_top, image_height - 1)
+    raw_left = left + int(offset_x_px)
+    raw_top = top + int(offset_y_px)
+    offset_left = max(min_left, min(raw_left, max_left))
+    offset_top = max(min_top, min(raw_top, max_top))
+    offset_box = (
+        offset_left,
+        offset_top,
+        offset_left + width,
+        offset_top + height,
     )
     return QRPlacementResult(
         requested_mode=placement.requested_mode,
@@ -338,6 +355,39 @@ def _offset_placement(
     )
 
 
+def _safe_alpha_composite(
+    canvas: Image.Image,
+    overlay: Image.Image,
+    position: tuple[int, int],
+) -> None:
+    """Alpha-composite ``overlay`` onto ``canvas`` at an arbitrary position.
+
+    PIL's ``Image.alpha_composite(im, dest)`` only accepts non-negative
+    destination coordinates and destinations that fully contain ``im``.
+    The AR finalize QR nudge sliders intentionally allow partial off-canvas
+    placement so the user can tuck the badge past a postcard edge.  This
+    helper mirrors ``slogan_art.alpha_composite_unbounded`` — it crops the
+    overlay to the visible rectangle and pastes only that slice.
+    """
+    overlay_rgba = overlay.convert("RGBA")
+    paste_x, paste_y = int(position[0]), int(position[1])
+    visible_left = max(0, paste_x)
+    visible_top = max(0, paste_y)
+    visible_right = min(canvas.width, paste_x + overlay_rgba.width)
+    visible_bottom = min(canvas.height, paste_y + overlay_rgba.height)
+    if visible_right <= visible_left or visible_bottom <= visible_top:
+        return
+
+    crop_left = visible_left - paste_x
+    crop_top = visible_top - paste_y
+    crop_right = crop_left + (visible_right - visible_left)
+    crop_bottom = crop_top + (visible_bottom - visible_top)
+    visible_overlay = overlay_rgba.crop(
+        (crop_left, crop_top, crop_right, crop_bottom)
+    )
+    canvas.paste(visible_overlay, (visible_left, visible_top), visible_overlay)
+
+
 def _compute_badge_size(image_size: tuple[int, int], badge_scale_pct: int) -> int:
     width, height = image_size
     normalized_scale = max(8.0, float(badge_scale_pct))
@@ -345,9 +395,13 @@ def _compute_badge_size(image_size: tuple[int, int], badge_scale_pct: int) -> in
 
 
 def _compute_inner_qr_size(base_size: int, qr_scale_pct: int) -> int:
-    # Keep the QR independently tunable while avoiding paste coordinates that
-    # would push it outside the PSD holder and break preview/export rendering.
-    normalized_scale = max(10.0, min(float(qr_scale_pct), 180.0)) / 100.0
+    # The UI deliberately exposes a very wide scale range (1–400%+) so
+    # users can push the QR beyond the badge holder if they want a
+    # stylized / bleed look.  We still floor at 10% to keep the QR
+    # scannable and avoid zero-sized pastes, but no longer cap the upper
+    # bound — downstream paste is handled by ``_safe_alpha_composite``
+    # which tolerates oversized overlays.
+    normalized_scale = max(10.0, float(qr_scale_pct)) / 100.0
     return max(24, int(round(base_size * normalized_scale)))
 
 

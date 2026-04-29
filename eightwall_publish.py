@@ -27,6 +27,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -68,14 +69,39 @@ OVERLAY_FILENAME = OVERLAY_MP4_FILENAME  # primary, kept for code touching this 
 OVERLAY_LEGACY_WEBM_FILENAME = "overlay.webm"
 INDEX_FILENAME = "index.html"
 
-# Identity overlay-plane transform.  Matches the postcard marker 1:1 —
-# scale (1.0, 1.0) means the plane covers the full marker width + its
-# full marker-derived height, centred, unrotated.  The gallery template
-# applies any non-default transform to the ``a-entity`` wrapping the
-# chromakey-video material on each named image target.
+# Default overlay-plane transform.
+#
+# SQUARE CANVAS (new default since 2026-04):
+#   Canvas: square, side = max(art_w, art_h) / scene_scale (e.g. ~2393px).
+#   Portrait postcard (1000×1316) fills ~41.8 % canvas width × 55 % height.
+#   No UV crop needed — the video maps cleanly to the square plane.
+#
+#   Correct scale values for a 1000×1316 postcard at scene_scale=0.55:
+#     scale_x = canvas_side / art_w ≈ 2393/1000 = 2.393
+#     scale_y = canvas_side / art_h ≈ 2393/1316 = 1.818
+#   These are computed per-experience in app.py at generation time and
+#   stored in the manifest's overlay_transform.  The default below is a
+#   fallback only (used when no overlay_transform is supplied by the caller).
+#
+# LEGACY LANDSCAPE CANVAS (pre-2026-04 experiences):
+#   Canvas: 1792×1024.  scale_x = scale_y = 1.818 with a uv_crop field
+#   stored per-experience in the manifest to correct the aspect mapping.
+#
+# BREAKOUT SPACE with square canvas, scale_x≈2.39, scale_y≈1.818:
+#   - Left/right:  (2.39 - 1.0) / 2 ≈ 0.70 physical-card-widths each side
+#   - Top/bottom: (1.316×1.818 - 1.316) / 2 ≈ 0.54 physical-card-heights
 DEFAULT_OVERLAY_TRANSFORM: dict[str, float] = {
-    "scale_x": 1.0,
-    "scale_y": 1.0,
+    # Calibrated for a 1280×720 landscape video canvas containing a
+    # standard portrait postcard (1410×1875) at scene_scale=0.55:
+    #   pc_h_on_canvas = 720 * 0.55 = 396
+    #   pc_w_on_canvas = 396 * (1410/1875) = 297.8
+    #   scale_x = 1280 / 297.8 = 4.298
+    #   scale_y = 720 / 396     = 1.818
+    # The publish path always overrides these with per-experience
+    # values from _ar_canvas_fit_transform, so this default only
+    # matters for callers that don't pass overlay_transform.
+    "scale_x": 4.298,
+    "scale_y": 1.818,
     "offset_x": 0.0,
     "offset_y": 0.0,
     # Lift off the marker plane, in marker-width units.  0 = flush on
@@ -111,6 +137,20 @@ GALLERY_DIR = AR_OUTPUTS_DIR / GALLERY_SLUG
 GALLERY_EXPERIENCES_SUBDIR = "experiences"
 GALLERY_MANIFEST_FILENAME = "manifest.json"
 GALLERY_TITLE_DEFAULT = "Vizualizer"
+
+
+def _relative_to_repo(path: Path) -> Path:
+    try:
+        return path.relative_to(PROJECT_ROOT)
+    except ValueError:
+        return path
+
+
+# Cloudflare Pages rejects any single static asset above 25 MiB.  We stay a
+# little under that so muxing / moov variance does not trip wrangler, while
+# keeping as much of the budget as possible for quality.
+CLOUDFLARE_PAGES_MAX_FILE_BYTES = 25 * 1024 * 1024
+CLOUDFLARE_PAGES_SAFE_FILE_BYTES = 25 * 1024 * 1024 - 400 * 1024
 
 # Finalized, print-ready postcard bundles live in the top-level
 # ``Live Products/Postcard Sea Life Line/<slug>/`` folder.  This keeps every
@@ -293,9 +333,9 @@ def build_ar_page(
     *,
     overlay_relpath: str = "overlay.mp4",
     chroma_hex: str | None = None,
-    chroma_similarity: float = 0.35,
-    chroma_smoothness: float = 0.08,
-    chroma_spill: float = 0.15,
+    chroma_similarity: float = 0.28,
+    chroma_smoothness: float = 0.14,
+    chroma_spill: float = 0.80,
 ) -> str:
     """Render the A-Frame HTML page for a single AR experience.
 
@@ -1232,6 +1272,331 @@ def _rewrite_target_paths(target_data: dict[str, Any], slug: str) -> dict[str, A
     return rewritten
 
 
+def _resolve_ffmpeg_exe() -> str:
+    """Return an ffmpeg binary path, preferring a system install."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception as exc:  # pragma: no cover - env specific
+        raise ARPublishError(
+            "ffmpeg is required to compress large overlay videos for Cloudflare Pages "
+            "(25 MiB max per file). Install ffmpeg (e.g. `brew install ffmpeg`) or "
+            f"`pip install imageio-ffmpeg`. Details: {exc}"
+        ) from exc
+
+
+def _invalidate_video_probe_caches() -> None:
+    _cached_stream_fields.cache_clear()
+    _cached_alpha_has_content.cache_clear()
+
+
+def _probe_duration_seconds(path: Path) -> float:
+    """Return container duration in seconds (best-effort)."""
+    out = _run_ffprobe(
+        [
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(path),
+        ]
+    )
+    if not out:
+        return 0.0
+    try:
+        return max(0.05, float(out.strip().split()[0]))
+    except (ValueError, IndexError):
+        return 0.0
+
+
+def _reencode_mp4_for_pages_limit(
+    src: Path,
+    dest: Path,
+    *,
+    max_bytes: int = CLOUDFLARE_PAGES_SAFE_FILE_BYTES,
+) -> None:
+    """Re-encode H.264 MP4 (or MOV/M4V) so ``dest`` is at most ``max_bytes``.
+
+    Uses **two-pass ABR** tuned to the byte budget first (much better quality
+    than cranking CRF / heavy downscaling).  Falls back to a **high-quality
+    CRF** ladder with ``preset=slow`` only if probing or two-pass fails.
+
+    Preserves audio when present (AAC).  Intended for chroma-key MP4s shipped
+    as ``overlay.mp4``.
+    """
+    ffmpeg = _resolve_ffmpeg_exe()
+    if not src.exists():
+        raise ARPublishError(f"Video not found for re-encode: {src}")
+
+    want_audio = video_has_audio_stream(src)
+    audio_kbps = 128 if want_audio else 0
+    duration = _probe_duration_seconds(src)
+
+    scale_filters: tuple[str | None, ...] = (
+        None,
+        "min(1920,iw):-2",
+        "min(1600,iw):-2",
+        "min(1280,iw):-2",
+        "min(960,iw):-2",
+    )
+
+    def _total_bitrate_kbps_for_budget() -> float:
+        # Bits we can spend per second across container + tracks (conservative).
+        usable_bits = max_bytes * 8 * 0.92
+        return usable_bits / duration / 1000.0
+
+    def _run_two_pass(video_kbps: int, vf: str | None, tmp_out: Path, passlog: Path) -> bool:
+        base_in = [ffmpeg, "-v", "error", "-y", "-i", str(src)]
+        v_flags = [
+            "-c:v",
+            "libx264",
+            "-b:v",
+            f"{video_kbps}k",
+            "-maxrate",
+            f"{video_kbps}k",
+            "-bufsize",
+            f"{max(video_kbps * 2, 400)}k",
+            "-preset",
+            "slow",
+            "-pix_fmt",
+            "yuv420p",
+        ]
+        for pass_n in (1, 2):
+            cmd = list(base_in)
+            if vf:
+                cmd.extend(["-vf", vf])
+            cmd.extend(v_flags)
+            cmd.extend(
+                [
+                    "-pass",
+                    str(pass_n),
+                    "-passlogfile",
+                    str(passlog),
+                ]
+            )
+            if pass_n == 1:
+                cmd.extend(["-an", "-f", "mp4", os.devnull])
+            else:
+                cmd.extend(["-movflags", "+faststart"])
+                if want_audio:
+                    cmd.extend(
+                        ["-c:a", "aac", "-b:a", f"{audio_kbps}k", "-ar", "48000"]
+                    )
+                else:
+                    cmd.append("-an")
+                cmd.append(str(tmp_out))
+            r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if r.returncode != 0:
+                return False
+        return True
+
+    def _cleanup_passlogs(passlog: Path) -> None:
+        parent = passlog.parent
+        stem = passlog.name
+        for pat in (f"{stem}-0.log", f"{stem}-0.log.mbtree"):
+            p = parent / pat
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+    with tempfile.TemporaryDirectory(dir=str(dest.parent)) as tmpdir:
+        tmpdir_path = Path(tmpdir)
+        tmp_out = tmpdir_path / "pages_limit.mp4"
+
+        if duration > 0:
+            for scale_idx, vf in enumerate(scale_filters):
+                total_kbps = _total_bitrate_kbps_for_budget()
+                video_kbps = int(total_kbps - audio_kbps)
+                video_kbps = max(350, min(video_kbps, 40000))
+                for attempt in range(14):
+                    passlog = tmpdir_path / f"x264_s{scale_idx}_a{attempt}"
+                    _cleanup_passlogs(passlog)
+                    tmp_out.unlink(missing_ok=True)
+                    ok = _run_two_pass(video_kbps, vf, tmp_out, passlog)
+                    _cleanup_passlogs(passlog)
+                    if not ok or not tmp_out.exists():
+                        video_kbps = max(260, int(video_kbps * 0.86))
+                        continue
+                    size = tmp_out.stat().st_size
+                    if 0 < size <= max_bytes:
+                        shutil.move(str(tmp_out), str(dest))
+                        _invalidate_video_probe_caches()
+                        return
+                    if size > max_bytes:
+                        video_kbps = max(260, int(video_kbps * 0.9))
+                        continue
+                    video_kbps = max(260, int(video_kbps * 0.86))
+
+        # Fallback: CRF ladder (quality-first, then a few higher steps if needed).
+        crf_sequence = (20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32)
+        for scale in scale_filters:
+            for crf in crf_sequence:
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
+                cmd: list[str] = [ffmpeg, "-v", "error", "-y", "-i", str(src)]
+                if scale:
+                    cmd.extend(["-vf", scale])
+                cmd.extend(
+                    [
+                        "-c:v",
+                        "libx264",
+                        "-crf",
+                        str(crf),
+                        "-preset",
+                        "slow",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-movflags",
+                        "+faststart",
+                    ]
+                )
+                if want_audio:
+                    cmd.extend(
+                        ["-c:a", "aac", "-b:a", f"{audio_kbps}k", "-ar", "48000"]
+                    )
+                else:
+                    cmd.append("-an")
+                cmd.append(str(tmp_out))
+
+                result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                if result.returncode != 0 or not tmp_out.exists():
+                    continue
+                size = tmp_out.stat().st_size
+                if size > 0 and size <= max_bytes:
+                    shutil.move(str(tmp_out), str(dest))
+                    _invalidate_video_probe_caches()
+                    return
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
+
+    rel = _relative_to_repo(dest)
+    raise ARPublishError(
+        f"Could not shrink `{rel}` below the Cloudflare Pages limit (~25 MiB per file) "
+        "with automatic re-encoding. Shorten the clip, lower export resolution, or "
+        "reduce bitrate in your video tool, then re-add the experience."
+    )
+
+
+def _reencode_webm_vp9_smaller(
+    src: Path,
+    dest: Path,
+    *,
+    max_bytes: int = CLOUDFLARE_PAGES_SAFE_FILE_BYTES,
+) -> None:
+    """Shrink a VP9/WebM overlay (including alpha) for Pages limits."""
+    ffmpeg = _resolve_ffmpeg_exe()
+    if not src.exists():
+        raise ARPublishError(f"WebM not found for re-encode: {src}")
+
+    has_alpha = video_has_alpha(src)
+    # Start closer to visually-transparent quality before stepping down.
+    crf_sequence = (28, 30, 32, 34, 36, 38, 40)
+
+    with tempfile.TemporaryDirectory(dir=str(dest.parent)) as tmpdir:
+        tmp_out = Path(tmpdir) / "pages_limit.webm"
+        for crf in crf_sequence:
+            cmd: list[str] = [
+                ffmpeg,
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                str(src),
+                "-c:v",
+                "libvpx-vp9",
+                "-crf",
+                str(crf),
+                "-b:v",
+                "0",
+                "-auto-alt-ref",
+                "0",
+            ]
+            if has_alpha:
+                cmd.extend(
+                    [
+                        "-pix_fmt",
+                        "yuva420p",
+                        "-metadata:s:v:0",
+                        "alpha_mode=1",
+                    ]
+                )
+            if video_has_audio_stream(src):
+                cmd.extend(["-c:a", "libopus", "-b:a", "64k"])
+            else:
+                cmd.append("-an")
+            cmd.append(str(tmp_out))
+
+            result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if result.returncode != 0 or not tmp_out.exists():
+                continue
+            size = tmp_out.stat().st_size
+            if size > 0 and size <= max_bytes:
+                shutil.move(str(tmp_out), str(dest))
+                _invalidate_video_probe_caches()
+                return
+            try:
+                tmp_out.unlink()
+            except OSError:
+                pass
+
+    rel = _relative_to_repo(dest)
+    raise ARPublishError(
+        f"Could not shrink WebM `{rel}` below the Cloudflare Pages limit. "
+        "Try a shorter clip or re-export with lower quality."
+    )
+
+
+def ensure_gallery_assets_fit_cloudflare_pages(
+    root: Path | None = None,
+) -> None:
+    """Walk the gallery tree and re-encode oversized videos in place.
+
+    Cloudflare Pages rejects files larger than 25 MiB.  Non-video files over
+    the safe limit raise :class:`ARPublishError` so the operator can fix them
+    manually.
+    """
+    gallery_root = Path(root or GALLERY_DIR).resolve()
+    if not gallery_root.exists():
+        return
+
+    for path in sorted(gallery_root.rglob("*")):
+        if not path.is_file():
+            continue
+        name = path.name
+        if name.startswith("."):
+            continue
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        if size <= CLOUDFLARE_PAGES_SAFE_FILE_BYTES:
+            continue
+
+        ext = path.suffix.lower()
+        if ext in {".mp4", ".mov", ".m4v"}:
+            _reencode_mp4_for_pages_limit(path, path)
+        elif ext == ".webm":
+            _reencode_webm_vp9_smaller(path, path)
+        else:
+            rel = _relative_to_repo(path)
+            mib = size / (1024 * 1024)
+            raise ARPublishError(
+                f"`{rel}` is {mib:.1f} MiB — Cloudflare Pages allows at most 25 MiB per file. "
+                "Compress or remove it before deploying."
+            )
+
+
 def add_experience_to_gallery(
     source_image: str | Path,
     overlay_webm: str | Path | None = None,
@@ -1242,9 +1607,9 @@ def add_experience_to_gallery(
     *,
     overlay_source: str | Path | None = None,
     chroma_hex: str | None = None,
-    chroma_similarity: float = 0.35,
-    chroma_smoothness: float = 0.08,
-    chroma_spill: float = 0.15,
+    chroma_similarity: float = 0.28,
+    chroma_smoothness: float = 0.14,
+    chroma_spill: float = 0.80,
     overlay_transform: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Register (or replace) a postcard in the unified gallery.
@@ -1320,6 +1685,16 @@ def add_experience_to_gallery(
             except OSError:
                 pass
 
+    try:
+        staged_bytes = overlay_dest.stat().st_size
+    except OSError:
+        staged_bytes = 0
+    if staged_bytes > CLOUDFLARE_PAGES_SAFE_FILE_BYTES:
+        if is_mp4_source:
+            _reencode_mp4_for_pages_limit(overlay_dest, overlay_dest)
+        elif ext == ".webm":
+            _reencode_webm_vp9_smaller(overlay_dest, overlay_dest)
+
     # The overlay plane must match the POSTCARD aspect, not the video —
     # 8th Wall's named image target puts the marker at width=1 world
     # unit with height=marker_h/marker_w.  Sizing the plane to match
@@ -1359,10 +1734,11 @@ def add_experience_to_gallery(
 
     # Plane transform — how the overlay quad is scaled / offset /
     # rotated in the marker's local coordinate space.  The gallery
-    # template reads these fields back at render time and applies them
-    # to the ``a-entity`` that hosts the chromakey-video material.
-    # Omitted from the manifest when the user left everything on the
-    # identity transform so we don't pollute old manifests.
+    # Always store overlay_transform in the manifest so the gallery JS
+    # never has to fall back to its built-in 1.0/1.0 default (which is
+    # wrong for any video canvas where the postcard doesn't fill the
+    # entire frame).  Starting from DEFAULT_OVERLAY_TRANSFORM ensures
+    # all keys are present even if the caller only passed a subset.
     transform = dict(DEFAULT_OVERLAY_TRANSFORM)
     if overlay_transform:
         for key in transform:
@@ -1371,8 +1747,7 @@ def add_experience_to_gallery(
                     transform[key] = float(overlay_transform[key])
                 except (TypeError, ValueError):
                     pass
-    if transform != DEFAULT_OVERLAY_TRANSFORM:
-        entry["overlay_transform"] = transform
+    entry["overlay_transform"] = transform
 
     if extra_metadata:
         entry["extra"] = extra_metadata
@@ -1393,11 +1768,21 @@ def add_experience_to_gallery(
     return entry
 
 
-def remove_experience_from_gallery(slug: str) -> bool:
+def remove_experience_from_gallery(
+    slug: str,
+    *,
+    delete_finalized_pair: bool = True,
+) -> bool:
     """Unregister an experience (deletes folder + manifest entry).
 
     Returns ``True`` if an entry was removed.  Re-renders the gallery index
     even on no-op so a manually-nuked folder gets cleaned out of the page.
+
+    Callers must still invoke :func:`deploy_gallery` afterwards to push
+    the removal live on Cloudflare — this function only cleans up local
+    state.  When ``delete_finalized_pair`` is true we also wipe the
+    print-ready TIFF folder so the Library modal doesn't keep showing
+    the removed postcard.
     """
     clean_slug = slugify(slug)
     manifest = load_gallery_manifest()
@@ -1410,8 +1795,59 @@ def remove_experience_from_gallery(slug: str) -> bool:
         shutil.rmtree(exp_dir, ignore_errors=True)
         changed = True
 
+    if delete_finalized_pair:
+        fin_dir = finalized_pair_dir_for(clean_slug)
+        if fin_dir.exists():
+            shutil.rmtree(fin_dir, ignore_errors=True)
+            changed = True
+
     rebuild_gallery_index()
     return changed
+
+
+def _migrate_legacy_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """Clean up legacy fields on a manifest entry so old experiences
+    render correctly under the current 1280×720 landscape canvas.
+
+    Two legacy patterns existed before April 2026 that crop subjects
+    inside the AR plane and need to be undone:
+
+    1. ``uv_crop`` — limits the video texture to a central strip
+       (typically u≈0.28..0.72, throwing away the left and right ~28 %
+       of the video).  The current chroma stage already centers the
+       postcard inside a 1280×720 frame so no UV correction is needed;
+       the field is stripped on every rebuild.
+
+    2. ``overlay_transform`` with ``scale_x ≈ scale_y ≈ 1.818`` — the
+       square-canvas default that pre-dated landscape video output.
+       For a 16:9 canvas with ``scene_scale = 0.55`` the correct
+       horizontal scale is ``(16/9) * aspect_h / 0.55`` ≈ 3.232 ×
+       aspect_h, not 1.818.  When we detect the legacy pattern we
+       overwrite scale_x / scale_y while preserving any offsets or
+       rotation the user dialled in by hand.
+    """
+    e = dict(entry)
+    e.pop("uv_crop", None)
+
+    xform = e.get("overlay_transform")
+    if isinstance(xform, dict):
+        sx = float(xform.get("scale_x", 1.0))
+        sy = float(xform.get("scale_y", 1.0))
+        is_legacy_square = (
+            abs(sx - 1.8182) < 0.05
+            and abs(sy - 1.8182) < 0.05
+        )
+        if is_legacy_square:
+            try:
+                aspect_h = float(e.get("aspect_h") or 1.0)
+            except (TypeError, ValueError):
+                aspect_h = 1.0
+            new_xform = dict(xform)
+            # 16:9 canvas, scene_scale=0.55 — see DEFAULT_OVERLAY_TRANSFORM.
+            new_xform["scale_x"] = round(3.232 * aspect_h, 3)
+            new_xform["scale_y"] = 1.818
+            e["overlay_transform"] = new_xform
+    return e
 
 
 def rebuild_gallery_index(title: str | None = None) -> Path:
@@ -1422,6 +1858,15 @@ def rebuild_gallery_index(title: str | None = None) -> Path:
     template = GALLERY_TEMPLATE_PATH.read_text(encoding="utf-8")
     manifest = load_gallery_manifest()
     gallery_title = title or GALLERY_TITLE_DEFAULT
+
+    # Migrate legacy entries in place so the on-disk manifest no longer
+    # carries the broken uv_crop / square-canvas scales.  Persisting
+    # the migration means subsequent reads see the corrected values
+    # without having to re-run this transform.
+    migrated_manifest = [_migrate_legacy_entry(e) for e in manifest]
+    if migrated_manifest != manifest:
+        save_gallery_manifest(migrated_manifest)
+        manifest = migrated_manifest
 
     # Strip the on-disk absolute source path from the inline JS payload — the
     # browser doesn't need it and it leaks local filesystem paths.
@@ -1440,6 +1885,34 @@ def rebuild_gallery_index(title: str | None = None) -> Path:
     out_path = gallery_index_html_path()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(html, encoding="utf-8")
+
+    # Cloudflare Pages ``_headers`` config — disables browser +
+    # edge caching of the HTML entry point so a deploy is seen by
+    # returning visitors immediately, while leaving the heavy
+    # overlay video assets cacheable (their URLs don't change
+    # within a deploy).  Without this, Safari aggressively holds
+    # onto the previous index.html and users can run for days on
+    # stale AR state-machine code — which is exactly how we ended
+    # up with "I deployed but the camera still doesn't open".
+    headers_body = (
+        "/\n"
+        "  Cache-Control: no-cache, no-store, must-revalidate\n"
+        "  Pragma: no-cache\n"
+        "  Expires: 0\n"
+        "\n"
+        "/index.html\n"
+        "  Cache-Control: no-cache, no-store, must-revalidate\n"
+        "  Pragma: no-cache\n"
+        "  Expires: 0\n"
+        "\n"
+        "/manifest.json\n"
+        "  Cache-Control: no-cache, no-store, must-revalidate\n"
+        "\n"
+        "/experiences/*\n"
+        "  Cache-Control: public, max-age=3600\n"
+    )
+    (GALLERY_DIR / "_headers").write_text(headers_body, encoding="utf-8")
+
     return out_path
 
 
@@ -1458,6 +1931,8 @@ def deploy_gallery(
         raise ARPublishError(
             "Gallery has not been built yet — add at least one postcard first."
         )
+
+    ensure_gallery_assets_fit_cloudflare_pages()
 
     wrangler_cmd = _resolve_wrangler_cmd(wrangler_bin)
     project_name = slugify(cloudflare_project or GALLERY_PROJECT_NAME)
@@ -1503,6 +1978,13 @@ def deploy_gallery(
                 "\n\nLikely cause: the Pages project creation step failed. Create "
                 "it manually via the Cloudflare dashboard → Workers & Pages → "
                 "Create application → Pages, with the name `vizualizer-ar`."
+            )
+        elif "25 mib" in lowered or "up to 25" in lowered:
+            hint = (
+                "\n\nA file in the gallery is still over Cloudflare's 25 MiB cap "
+                "(deploy runs automatic video re-encoding first — if this persists, "
+                "shorten the overlay or lower resolution, ensure `ffmpeg` works, "
+                "then deploy again)."
             )
         raise ARPublishError(
             "wrangler pages deploy failed for the gallery. "
