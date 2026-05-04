@@ -22,7 +22,10 @@ or scripts.
 from __future__ import annotations
 
 import functools
+import base64
+import hashlib
 import json
+import mimetypes
 import os
 import re
 import shutil
@@ -151,6 +154,14 @@ def _relative_to_repo(path: Path) -> Path:
 # keeping as much of the budget as possible for quality.
 CLOUDFLARE_PAGES_MAX_FILE_BYTES = 25 * 1024 * 1024
 CLOUDFLARE_PAGES_SAFE_FILE_BYTES = 25 * 1024 * 1024 - 400 * 1024
+
+# Wrangler uploads in parallel batches of ~3 files.  When those 3 slots
+# all contain large overlay videos (15-22 MB each), the combined ~50 MB of
+# concurrent outbound data reliably trips ISP / home-router EPIPE even though
+# every individual file is well under the 25 MiB Cloudflare hard cap.
+# Keeping overlays ≤ this budget means the worst-case concurrent burst is
+# 3 × 8 MB = 24 MB, which clears reliably even on consumer Wi-Fi.
+CLOUDFLARE_PAGES_OVERLAY_TARGET_BYTES = 8 * 1024 * 1024  # 8 MiB
 
 # Finalized, print-ready postcard bundles live in the top-level
 # ``Live Products/Postcard Sea Life Line/<slug>/`` folder.  This keeps every
@@ -1018,6 +1029,116 @@ def _create_pages_project(project_name: str, branch: str, wrangler_cmd: str) -> 
         )
 
 
+_WRANGLER_TRANSIENT_NETWORK_MARKERS: tuple[str, ...] = (
+    "epipe",
+    "econnreset",
+    "etimedout",
+    "econnrefused",
+    "enotfound",
+    "fetch failed",
+    "failed to upload files",
+    "socket hang up",
+)
+
+
+def _wrangler_output_is_transient_network_failure(output: str) -> bool:
+    """True if wrangler's combined stdout/stderr looks like a flaky-network drop.
+
+    Wrangler's internal 5-attempt retry loop can still bail with an empty
+    ``Error: {}`` when the OS-level TCP socket keeps getting torn down
+    (Wi-Fi blip, ISP middlebox, captive portal). Cloudflare Pages
+    content-addresses uploads via ``/pages/assets/check-missing``, so simply
+    re-running the deploy is essentially free — wrangler skips files that
+    were already received and only re-uploads the missing handful.
+    """
+    if not output:
+        return False
+    lowered = output.lower()
+    if "failed to upload files" not in lowered:
+        # Don't trigger our retry on non-upload errors; bare network markers
+        # could appear in completely unrelated wrangler messages.
+        return any(marker in lowered for marker in (
+            "fetch failed", "epipe", "econnreset", "socket hang up",
+        ))
+    return any(marker in lowered for marker in _WRANGLER_TRANSIENT_NETWORK_MARKERS)
+
+
+def _run_wrangler_pages_deploy(
+    cmd: list[str],
+    *,
+    context: str,
+    max_attempts: int = 3,
+    backoff_seconds: tuple[int, ...] = (8, 20),
+) -> tuple[int, str]:
+    """Run ``wrangler pages deploy`` with an outer retry on transient drops.
+
+    Returns ``(returncode, combined_output)`` after the final attempt. The
+    cumulative output from every attempt is concatenated so the caller can
+    still surface a useful error message if all attempts fail.
+
+    Retries only on network-shaped failures (see
+    :func:`_wrangler_output_is_transient_network_failure`); fast-fails on
+    auth errors, missing-project errors, and oversize-file errors so we
+    don't hide real problems behind 3× the wait time.
+    """
+    import time as _time
+
+    attempts: list[str] = []
+    last_returncode = 1
+    for attempt_index in range(1, max_attempts + 1):
+        result = subprocess.run(
+            cmd,
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        combined = (result.stdout or "") + "\n" + (result.stderr or "")
+        attempts.append(
+            f"=== {context}: attempt {attempt_index}/{max_attempts} "
+            f"(exit {result.returncode}) ===\n{combined.strip()}"
+        )
+        last_returncode = result.returncode
+
+        if result.returncode == 0:
+            break
+
+        if attempt_index >= max_attempts:
+            break
+
+        if not _wrangler_output_is_transient_network_failure(combined):
+            break
+
+        wait_seconds = backoff_seconds[
+            min(attempt_index - 1, len(backoff_seconds) - 1)
+        ]
+        # Print to stderr so the dev console / Streamlit logs show progress
+        # while the wrapper stalls. The Streamlit user sees the spinner only,
+        # but at least someone watching the terminal can see what's happening.
+        print(
+            f"{context}: transient network failure on attempt "
+            f"{attempt_index}/{max_attempts}, retrying in {wait_seconds}s "
+            "(Cloudflare Pages dedupes already-uploaded files, so the retry "
+            "should finish much faster than the first attempt)...",
+            flush=True,
+        )
+        _time.sleep(wait_seconds)
+
+    return last_returncode, "\n\n".join(attempts)
+
+
+def _network_failure_hint() -> str:
+    return (
+        "\n\nLikely cause: a transient network drop interrupted the upload "
+        "(see ``EPIPE`` / ``ECONNRESET`` / ``fetch failed`` in the output "
+        "above). The deploy wrapper auto-retried; if every attempt failed, "
+        "your network is currently too unstable for an ~half-GB upload. "
+        "Try a wired connection or a different Wi-Fi, then re-run the "
+        "deploy — Cloudflare Pages content-addresses files, so any uploads "
+        "that already succeeded will be skipped on the next attempt."
+    )
+
+
 def deploy_ar_experience(
     experience: ARExperience,
     cloudflare_project: str | None = None,
@@ -1052,17 +1173,11 @@ def deploy_ar_experience(
         "--commit-dirty=true",
     ]
 
-    result = subprocess.run(
-        cmd,
-        cwd=str(PROJECT_ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
+    returncode, combined_output = _run_wrangler_pages_deploy(
+        cmd, context=f"deploy_ar_experience[{project_name}]",
     )
 
-    combined_output = (result.stdout or "") + "\n" + (result.stderr or "")
-
-    if result.returncode != 0:
+    if returncode != 0:
         lowered = combined_output.lower()
         hint = ""
         if "/memberships" in lowered or (
@@ -1088,6 +1203,8 @@ def deploy_ar_experience(
                 "minimum set for Pages deploys is: Account → Cloudflare Pages: "
                 "Edit, plus User → User Details: Read."
             )
+        elif _wrangler_output_is_transient_network_failure(combined_output):
+            hint = _network_failure_hint()
         raise ARPublishError(
             "wrangler pages deploy failed. Did you run `npx wrangler login` or "
             "configure CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID?\n"
@@ -1562,9 +1679,19 @@ def ensure_gallery_assets_fit_cloudflare_pages(
 ) -> None:
     """Walk the gallery tree and re-encode oversized videos in place.
 
-    Cloudflare Pages rejects files larger than 25 MiB.  Non-video files over
-    the safe limit raise :class:`ARPublishError` so the operator can fix them
-    manually.
+    Two thresholds apply:
+    - ``CLOUDFLARE_PAGES_SAFE_FILE_BYTES`` (≈ 24.6 MiB): Cloudflare's hard cap
+      minus a small safety margin.  Any file over this will be rejected by the
+      API regardless of network conditions.
+    - ``CLOUDFLARE_PAGES_OVERLAY_TARGET_BYTES`` (8 MiB): a softer cap applied
+      specifically to ``overlay.mp4`` files.  Wrangler uploads 3 files
+      concurrently, so 3 × 22 MB = 66 MB of simultaneous outbound data
+      reliably causes EPIPE / ECONNRESET on home Wi-Fi even though each file
+      individually is within Cloudflare's hard cap.  Keeping overlays ≤ 8 MiB
+      caps the worst-case burst at 3 × 8 = 24 MB, which clears reliably.
+
+    Non-video files over the safe limit raise :class:`ARPublishError` so the
+    operator can fix them manually.
     """
     gallery_root = Path(root or GALLERY_DIR).resolve()
     if not gallery_root.exists():
@@ -1580,10 +1707,27 @@ def ensure_gallery_assets_fit_cloudflare_pages(
             size = path.stat().st_size
         except OSError:
             continue
+
+        ext = path.suffix.lower()
+        is_overlay = name in (OVERLAY_MP4_FILENAME, OVERLAY_LEGACY_WEBM_FILENAME)
+
+        # Overlay videos have a tighter per-file target to keep concurrent
+        # wrangler uploads from saturating the outbound pipe.
+        if is_overlay and ext in {".mp4", ".mov", ".m4v"}:
+            if size > CLOUDFLARE_PAGES_OVERLAY_TARGET_BYTES:
+                _reencode_mp4_for_pages_limit(
+                    path, path, max_bytes=CLOUDFLARE_PAGES_OVERLAY_TARGET_BYTES
+                )
+            continue
+        if is_overlay and ext == ".webm":
+            if size > CLOUDFLARE_PAGES_OVERLAY_TARGET_BYTES:
+                _reencode_webm_vp9_smaller(path, path)
+            continue
+
+        # All other files: only re-encode / reject at the hard cap.
         if size <= CLOUDFLARE_PAGES_SAFE_FILE_BYTES:
             continue
 
-        ext = path.suffix.lower()
         if ext in {".mp4", ".mov", ".m4v"}:
             _reencode_mp4_for_pages_limit(path, path)
         elif ext == ".webm":
@@ -1916,6 +2060,195 @@ def rebuild_gallery_index(title: str | None = None) -> Path:
     return out_path
 
 
+def _cf_pages_upload_missing_files_via_api(
+    gallery_root: Path,
+    project_name: str,
+    account_id: str,
+    api_token: str,
+    *,
+    per_file_timeout: int = 600,
+    max_file_retries: int = 12,
+    retry_delay_seconds: float = 8.0,
+) -> None:
+    """Upload any gallery files missing from Cloudflare Pages using the REST API directly.
+
+    This is a Python-native fallback for when wrangler's Node.js upload loop
+    keeps hitting EPIPE / ECONNRESET.  Root causes:
+
+    * wrangler opens 3 concurrent HTTP connections and uploads files as
+      base64-encoded JSON bodies (~9 MB per 7 MB MP4).  On consumer Wi-Fi the
+      combined outbound burst reliably kills all 3 connections simultaneously.
+    * After the first EPIPE, wrangler retries on the *same keep-alive socket*,
+      which is already dead.  Retries therefore fail in <1 s instead of
+      getting a fresh chance.
+
+    This function opens a **brand-new session for every file** and uploads
+    **one file at a time**, so each attempt starts with a clean TCP connection
+    and is not affected by prior failures.  Timeouts are 10 min per file so
+    even very slow connections (100 KB/s) can push a 7 MB file through.
+
+    The upload protocol mirrors what wrangler does internally:
+    1. ``GET  /accounts/{id}/pages/projects/{name}/upload-token``  → JWT
+    2. ``POST /pages/assets/check-missing`` {hashes} with JWT         → missing list
+    3. ``POST /pages/assets/upload`` [{key,value,metadata,base64}]    → 200 OK
+    """
+    import time as _time
+
+    try:
+        import requests as _requests
+    except ImportError as exc:
+        raise ARPublishError(
+            "The `requests` library is required for the API-direct upload fallback. "
+            "Install it with `pip install requests`."
+        ) from exc
+
+    CF_BASE = "https://api.cloudflare.com/client/v4"
+    auth_headers = {"Authorization": f"Bearer {api_token}"}
+
+    def _get_jwt() -> str:
+        resp = _requests.get(
+            f"{CF_BASE}/accounts/{account_id}/pages/projects/{project_name}/upload-token",
+            headers=auth_headers,
+            timeout=30,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        jwt = (data.get("result") or {}).get("jwt") or ""
+        if not jwt:
+            raise ARPublishError(
+                f"Cloudflare did not return an upload JWT for project `{project_name}`. "
+                f"Response: {resp.text[:400]}"
+            )
+        return jwt
+
+    def _hash_file(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    # Build the file map: {hash: path}
+    file_map: dict[str, Path] = {}
+    for p in sorted(gallery_root.rglob("*")):
+        if not p.is_file() or p.name.startswith("."):
+            continue
+        file_map[_hash_file(p)] = p
+
+    print(
+        f"[CF-API upload] {len(file_map)} files in gallery. "
+        f"Checking which are missing from Cloudflare …",
+        flush=True,
+    )
+
+    jwt = _get_jwt()
+    jwt_headers = {"Authorization": f"Bearer {jwt}", "Content-Type": "application/json"}
+
+    # Check which files are missing.
+    check_resp = _requests.post(
+        f"{CF_BASE}/pages/assets/check-missing",
+        headers=jwt_headers,
+        json={"hashes": list(file_map.keys())},
+        timeout=60,
+    )
+    check_resp.raise_for_status()
+    missing_hashes: list[str] = check_resp.json().get("result") or []
+    if not missing_hashes:
+        print("[CF-API upload] No missing files — all already on Cloudflare.", flush=True)
+        return
+
+    # Sort largest-first so the slowest uploads happen first (when retries
+    # are "free" — if a large file fails we lose less progress).
+    missing_paths = sorted(
+        [(h, file_map[h]) for h in missing_hashes if h in file_map],
+        key=lambda item: item[1].stat().st_size,
+        reverse=True,
+    )
+    total = len(missing_paths)
+    print(
+        f"[CF-API upload] {total} file(s) need uploading. "
+        f"Uploading one at a time with fresh connections (timeout={per_file_timeout}s each)…",
+        flush=True,
+    )
+
+    for idx, (file_hash, file_path) in enumerate(missing_paths, 1):
+        size_mb = file_path.stat().st_size / 1024 / 1024
+        rel = file_path.relative_to(gallery_root)
+        print(
+            f"[CF-API upload] [{idx}/{total}] {rel} ({size_mb:.1f} MB) …",
+            end=" ",
+            flush=True,
+        )
+        content = file_path.read_bytes()
+        encoded = base64.b64encode(content).decode("ascii")
+        ct = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+        payload = [
+            {
+                "key": file_hash,
+                "value": encoded,
+                "metadata": {"contentType": ct},
+                "base64": True,
+            }
+        ]
+
+        last_exc: Exception | None = None
+        for attempt in range(1, max_file_retries + 1):
+            # Refresh JWT if it might have expired (short-lived token).
+            if attempt > 1:
+                try:
+                    jwt = _get_jwt()
+                except Exception:
+                    pass  # Keep using the old JWT; the upload itself will tell us.
+            try:
+                # Open a FRESH session for every attempt — this is the key
+                # difference from wrangler, which reuses keep-alive sockets
+                # and gets immediate EPIPE on its retry attempts.
+                with _requests.Session() as session:
+                    session.headers.update(
+                        {
+                            "Authorization": f"Bearer {jwt}",
+                            "Content-Type": "application/json",
+                        }
+                    )
+                    up_resp = session.post(
+                        f"{CF_BASE}/pages/assets/upload",
+                        data=json.dumps(payload).encode("utf-8"),
+                        timeout=per_file_timeout,
+                    )
+                    if up_resp.status_code == 200:
+                        print("✓", flush=True)
+                        last_exc = None
+                        break
+                    # 401/403 → refresh JWT and retry
+                    if up_resp.status_code in (401, 403):
+                        jwt = _get_jwt()
+                        last_exc = RuntimeError(
+                            f"HTTP {up_resp.status_code} on upload attempt {attempt}"
+                        )
+                        _time.sleep(retry_delay_seconds)
+                        continue
+                    last_exc = RuntimeError(
+                        f"HTTP {up_resp.status_code}: {up_resp.text[:300]}"
+                    )
+                    print(
+                        f"⚠ attempt {attempt} HTTP {up_resp.status_code}, retrying …",
+                        flush=True,
+                    )
+                    _time.sleep(retry_delay_seconds * attempt)
+            except Exception as exc:
+                last_exc = exc
+                print(
+                    f"⚠ attempt {attempt}/{max_file_retries} failed ({type(exc).__name__}: {exc}), "
+                    f"retrying in {retry_delay_seconds:.0f}s …",
+                    flush=True,
+                )
+                _time.sleep(retry_delay_seconds * attempt)
+
+        if last_exc is not None:
+            raise ARPublishError(
+                f"[CF-API upload] Failed to upload `{rel}` after {max_file_retries} attempts. "
+                f"Last error: {last_exc}"
+            )
+
+    print(f"[CF-API upload] All {total} missing file(s) uploaded successfully.", flush=True)
+
+
 def deploy_gallery(
     cloudflare_project: str | None = None,
     wrangler_bin: str | None = None,
@@ -1952,44 +2285,99 @@ def deploy_gallery(
         "--commit-dirty=true",
     ]
 
-    result = subprocess.run(
-        cmd,
-        cwd=str(PROJECT_ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
+    returncode, combined_output = _run_wrangler_pages_deploy(
+        cmd, context=f"deploy_gallery[{project_name}]",
     )
-    combined_output = (result.stdout or "") + "\n" + (result.stderr or "")
 
-    if result.returncode != 0:
+    if returncode != 0:
         lowered = combined_output.lower()
-        hint = ""
-        if "/memberships" in lowered or (
+        is_network = _wrangler_output_is_transient_network_failure(combined_output)
+
+        # --- Python API-direct upload fallback ---
+        # When wrangler's 3-attempt retry exhausts itself with EPIPE /
+        # ECONNRESET, try uploading the missing files via the Cloudflare
+        # REST API in Python (serial, fresh connection per file, 10-min
+        # timeout), then re-run wrangler a final time.  At that point
+        # wrangler will see all files as already uploaded and only needs
+        # to create the deployment record — no large uploads required.
+        if is_network:
+            account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+            api_token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+            if account_id and api_token:
+                print(
+                    "\n[deploy_gallery] wrangler network failure detected; "
+                    "switching to Python API-direct upload (serial, "
+                    "fresh-connection per file) …",
+                    flush=True,
+                )
+                _cf_pages_upload_missing_files_via_api(
+                    GALLERY_DIR,
+                    project_name,
+                    account_id,
+                    api_token,
+                )
+                # Re-run wrangler — no file uploads needed now, just creates
+                # the deployment record.
+                print(
+                    "[deploy_gallery] API-direct upload done. "
+                    "Re-running wrangler to finalize the deployment …",
+                    flush=True,
+                )
+                returncode, combined_output = _run_wrangler_pages_deploy(
+                    cmd,
+                    context=f"deploy_gallery_finalize[{project_name}]",
+                    max_attempts=1,
+                )
+                if returncode == 0:
+                    # Fall through to the success path below.
+                    pass
+                else:
+                    raise ARPublishError(
+                        "API-direct upload succeeded but wrangler could not finalize "
+                        f"the deployment:\n{combined_output.strip()}"
+                    )
+            else:
+                raise ARPublishError(
+                    "wrangler pages deploy failed for the gallery. "
+                    f"{combined_output.strip()}{_network_failure_hint()}"
+                    "\n\nThe Python API-direct upload fallback requires "
+                    "``CLOUDFLARE_ACCOUNT_ID`` to be set in ``.env`` — add it "
+                    "to enable automatic recovery from network failures."
+                )
+
+        elif "/memberships" in lowered or (
             "authentication error" in lowered and "code: 10000" in lowered
         ):
-            hint = (
+            raise ARPublishError(
+                "wrangler pages deploy failed for the gallery. "
+                f"{combined_output.strip()}"
                 "\n\nLikely cause: your Cloudflare API token is scoped to a single "
                 "account, so Wrangler can't list memberships. Add "
                 "`CLOUDFLARE_ACCOUNT_ID=<your-32-char-account-id>` to `.env`, "
                 "then restart Streamlit."
             )
         elif "project not found" in lowered or "8000007" in lowered:
-            hint = (
+            raise ARPublishError(
+                "wrangler pages deploy failed for the gallery. "
+                f"{combined_output.strip()}"
                 "\n\nLikely cause: the Pages project creation step failed. Create "
                 "it manually via the Cloudflare dashboard → Workers & Pages → "
                 "Create application → Pages, with the name `vizualizer-ar`."
             )
         elif "25 mib" in lowered or "up to 25" in lowered:
-            hint = (
+            raise ARPublishError(
+                "wrangler pages deploy failed for the gallery. "
+                f"{combined_output.strip()}"
                 "\n\nA file in the gallery is still over Cloudflare's 25 MiB cap "
                 "(deploy runs automatic video re-encoding first — if this persists, "
                 "shorten the overlay or lower resolution, ensure `ffmpeg` works, "
                 "then deploy again)."
             )
-        raise ARPublishError(
-            "wrangler pages deploy failed for the gallery. "
-            f"{combined_output.strip()}{hint}"
-        )
+        else:
+            raise ARPublishError(
+                "wrangler pages deploy failed for the gallery. "
+                f"{combined_output.strip()}"
+            )
 
     match = _DEPLOY_URL_RE.search(combined_output)
     if not match:

@@ -9057,10 +9057,44 @@ def render_front_artwork_controls(
                 schedule_image_generation_dialog(_run_redesign_work)
 
         else:
-            selected_recent_image = render_recent_image_selector(
-                recent_image_lookup,
-                title="Recent image selector",
+            render_section_heading(
+                "Upload",
+                "Upload an image to edit",
+                "TIFF, PNG, JPG, WebP, or BMP. Overrides the recent-image selection below.",
             )
+            edit_upload = st.file_uploader(
+                "Upload any image to edit",
+                type=sorted(ext.lstrip(".") for ext in REFERENCE_IMAGE_EXTENSIONS),
+                key="edit_existing_upload",
+                help=(
+                    "Drop in any TIFF / PNG / JPG / WebP / BMP. The uploaded "
+                    "image becomes the base for the edit and replaces whatever "
+                    "is selected in the recent-image picker below."
+                ),
+            )
+
+            uploaded_edit_source = build_uploaded_edit_source(edit_upload)
+            if uploaded_edit_source:
+                preview_cols = st.columns([2, 1])
+                with preview_cols[0]:
+                    st.image(
+                        load_preview_image(uploaded_edit_source["image_path"]),
+                        caption=uploaded_edit_source["filename"],
+                        width="stretch",
+                    )
+                with preview_cols[1]:
+                    st.markdown(f"**{uploaded_edit_source['file_base']}**")
+                    st.caption(uploaded_edit_source["filename"])
+                    st.caption("Using uploaded file as base.")
+                # An uploaded file fully replaces the recent-image picker —
+                # rendering both at once is just visual clutter and confused
+                # users about which image was actually being edited.
+                selected_recent_image = uploaded_edit_source
+            else:
+                selected_recent_image = render_recent_image_selector(
+                    recent_image_lookup,
+                    title="Recent image selector",
+                )
 
             st.text_input(
                 "Project name",
@@ -9123,7 +9157,9 @@ def render_front_artwork_controls(
                                 "OPENAI_API_KEY is missing. Add it to your environment and try again."
                             )
                         if not selected_recent_image:
-                            raise RuntimeError("Please choose a recent image to edit.")
+                            raise RuntimeError(
+                                "Upload an image or pick a recent one to edit."
+                            )
                         if prompt_error:
                             raise RuntimeError(prompt_error)
     
@@ -14744,6 +14780,12 @@ def render_ar_setup_page(api_key: str) -> None:
         # ── TOP-RIGHT: chroma override + keyed status chip ─────────────────
         with step2_top_cols[1]:
             _ar_subsection_label("Chroma", first=True)
+            # The plane editor's "chroma" action stashes new hex values
+            # into ``*_pending_update`` (because Streamlit forbids writing
+            # to a widget key after instantiation). Fold any pending value
+            # in BEFORE the widget renders so the text_input reflects the
+            # live-tuned color from the editor.
+            apply_pending_field_update("ar_overlay_chroma_override")
             st.text_input(
                 "Chroma key hex (blank = auto)",
                 key="ar_overlay_chroma_override",
@@ -14887,9 +14929,26 @@ def render_ar_setup_page(api_key: str) -> None:
                         elif action == "chroma":
                             # Persist live-tuned chroma params so they survive
                             # reruns and reach the manifest at publish time.
+                            #
+                            # ``ar_overlay_chroma_override`` is bound to a
+                            # ``st.text_input`` rendered earlier in this
+                            # rerun, so we cannot assign it directly here —
+                            # Streamlit forbids writing to a widget's key
+                            # after the widget has been instantiated.  Stash
+                            # into the ``*_pending_update`` slot instead;
+                            # ``apply_pending_field_update("ar_overlay_chroma_override")``
+                            # runs at the top of the next rerun (before the
+                            # text input renders) and moves the value into
+                            # the live key.  The component already triggers
+                            # a rerun on ``setComponentValue`` so no extra
+                            # ``st.rerun()`` is needed here.
                             hex_val = str(editor_value.get("chroma_hex", "")).strip()
                             if hex_val:
-                                st.session_state["ar_overlay_chroma_override"] = hex_val
+                                st.session_state[
+                                    get_pending_field_update_key(
+                                        "ar_overlay_chroma_override"
+                                    )
+                                ] = hex_val
                             for _k in AR_CHROMA_DEFAULTS:
                                 _val = editor_value.get(f"chroma_{_k}")
                                 if _val is not None:
@@ -18886,6 +18945,14 @@ def render_postcard_back_workspace(api_key: str) -> None:
         st.error(f"Could not load the selected postcard design: {exc}")
         return
 
+    # Reset color overrides whenever the user switches to a different postcard.
+    _palette_src_key = str(selected_postcard.source_path)
+    if st.session_state.get("_slogan_color_palette_source") != _palette_src_key:
+        st.session_state["_slogan_color_palette_source"] = _palette_src_key
+        st.session_state["slogan_color_1"] = auto_border_colors[0]
+        st.session_state["slogan_color_2"] = auto_border_colors[1]
+        st.session_state["slogan_color_3"] = auto_border_colors[2]
+
     input_columns = st.columns([0.96, 1.04], gap="large")
     with input_columns[0]:
         st.image(source_preview, caption=selected_postcard.label, width="stretch")
@@ -18916,8 +18983,21 @@ def render_postcard_back_workspace(api_key: str) -> None:
             placeholder="Enter the slogan for the back of this postcard.",
         )
 
-    st.caption("Auto-matched border colors from the selected postcard")
-    render_locked_color_swatches(auto_border_colors)
+    st.caption("Slogan colors — auto-matched from the postcard. Use the pickers to override.")
+    _cpick_cols = st.columns([1, 1, 1, 0.65], gap="small")
+    _cpick_cols[0].color_picker("Color 1", key="slogan_color_1")
+    _cpick_cols[1].color_picker("Color 2", key="slogan_color_2")
+    _cpick_cols[2].color_picker("Color 3", key="slogan_color_3")
+    if _cpick_cols[3].button("Reset", key="reset_slogan_colors", help="Reset to auto-detected postcard colors", use_container_width=True):
+        st.session_state["slogan_color_1"] = auto_border_colors[0]
+        st.session_state["slogan_color_2"] = auto_border_colors[1]
+        st.session_state["slogan_color_3"] = auto_border_colors[2]
+        st.rerun()
+    effective_palette: tuple[str, str, str] = (
+        str(st.session_state.get("slogan_color_1") or auto_border_colors[0]),
+        str(st.session_state.get("slogan_color_2") or auto_border_colors[1]),
+        str(st.session_state.get("slogan_color_3") or auto_border_colors[2]),
+    )
     st.caption(
         f"Back export: {BACK_TARGET_WIDTH_PX} x {BACK_TARGET_HEIGHT_PX} px | "
         f"{BACK_TARGET_WIDTH_INCHES:.2f} x {BACK_TARGET_HEIGHT_INCHES:.2f} in | "
@@ -18974,7 +19054,7 @@ def render_postcard_back_workspace(api_key: str) -> None:
                         api_key=api_key,
                         selected_postcard=selected_postcard,
                         slogan_text=config.slogan_text,
-                        palette=auto_border_colors,
+                        palette=effective_palette,
                         layout_mode=st.session_state.back_slogan_layout_mode,
                         letter_spacing=st.session_state.back_slogan_letter_spacing,
                         variant_count=int(st.session_state.back_slogan_variant_count),
@@ -19021,6 +19101,13 @@ def render_postcard_back_results(api_key: str) -> None:
     except Exception:
         return
 
+    # Use user-overridden colors if they changed any picker; fall back to auto.
+    effective_palette: tuple[str, str, str] = (
+        str(st.session_state.get("slogan_color_1") or auto_border_colors[0]),
+        str(st.session_state.get("slogan_color_2") or auto_border_colors[1]),
+        str(st.session_state.get("slogan_color_3") or auto_border_colors[2]),
+    )
+
     config = PostcardBackConfig(
         location_name=st.session_state.get("back_location_name", "").strip(),
         slogan_text=st.session_state.get("back_slogan", "").strip(),
@@ -19035,7 +19122,7 @@ def render_postcard_back_results(api_key: str) -> None:
         current_slogan_signature = build_slogan_graphic_signature(
             selected_postcard,
             config.slogan_text,
-            auto_border_colors,
+            effective_palette,
             st.session_state.back_slogan_layout_mode,
             st.session_state.back_slogan_letter_spacing,
         )
@@ -19055,7 +19142,7 @@ def render_postcard_back_results(api_key: str) -> None:
     front_edit_plan = plan_front_slogan_edit(
         base_front_preview,
         config.slogan_text,
-        auto_border_colors,
+        effective_palette,
         subject_hint=selected_postcard.title or selected_postcard.postcard_code,
     )
     front_settings = build_slogan_placement_settings("front")
@@ -19773,6 +19860,66 @@ def get_recent_image_lookup() -> dict[str, dict[str, Any]]:
         if item.get("product_type", "Postcard") == _pt
     ]
     return {item["id"]: item for item in filtered}
+
+
+# Stable scratch folder for ad-hoc uploads in the Edit Existing flow.
+# We persist uploads here (instead of using ``NamedTemporaryFile``) so the
+# path survives Streamlit reruns and the deferred ``schedule_image_generation_dialog``
+# work — those run after the script body has already exited, by which time
+# a ``NamedTemporaryFile`` would have been GC'd. Hash-keyed names make the
+# write idempotent and let the same file re-resolve to the same path.
+EDIT_UPLOAD_DIR = Path(tempfile.gettempdir()) / "vizualize_edit_uploads"
+
+
+def build_uploaded_edit_source(uploaded_file: Any) -> dict[str, Any] | None:
+    """Persist an ad-hoc upload and return a ``selected_recent_image``-shaped dict.
+
+    The Edit Existing flow only reads ``image_path`` (for OpenAI),
+    ``file_base`` / ``generation_folder_name`` (for default project name),
+    and a handful of optional metadata fields used by ``build_edit_prompt``
+    (``original_user_prompt``, ``selected_style_preset`` etc.) — all of
+    which are safe as empty strings for an uploaded file. So we just
+    synthesize the shape rather than threading a separate code path.
+
+    Returns ``None`` if no file was provided.
+    """
+    if uploaded_file is None:
+        return None
+
+    raw_bytes = uploaded_file.getvalue()
+    if not raw_bytes:
+        return None
+
+    digest = hashlib.sha1(raw_bytes).hexdigest()[:16]
+    suffix = Path(uploaded_file.name or "upload").suffix.lower() or ".bin"
+    EDIT_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    target_path = EDIT_UPLOAD_DIR / f"{digest}{suffix}"
+    if not target_path.exists():
+        target_path.write_bytes(raw_bytes)
+
+    stem = Path(uploaded_file.name or "uploaded_image").stem or "uploaded_image"
+    file_base = sanitize_filename_base(stem) or "uploaded_image"
+    return {
+        "id": f"upload:{digest}",
+        "label": f"Upload | {uploaded_file.name}",
+        "product_type": _session_product_type(),
+        "image_kind": "uploaded",
+        "image_path": str(target_path.resolve()),
+        "filename": uploaded_file.name,
+        "generation_folder_name": file_base,
+        "generation_folder_path": "",
+        "timestamp": "Uploaded just now",
+        "prompt_summary": "",
+        "file_base": file_base,
+        "generation_mode": "uploaded",
+        "metadata_path": "",
+        "original_user_prompt": "",
+        "display_prompt_summary": "",
+        "selected_style_preset": "",
+        "selected_style_category": "",
+        "selected_template_name": "",
+        "selected_custom_style_template": "",
+    }
 
 
 def get_selected_recent_image(

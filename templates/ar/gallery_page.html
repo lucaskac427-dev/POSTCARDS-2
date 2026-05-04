@@ -204,7 +204,8 @@
     #viz-start {
       position: fixed;
       inset: 0;
-      z-index: 4;
+      /* Must sit above any 8th Wall overlays that inject themselves */
+      z-index: 99999;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -855,17 +856,12 @@
        continuous moment with the #viz-start scene it hands off to.
        ═══════════════════════════════════════════════════════════════ */
     #loadBackground {
-      background:
-        linear-gradient(180deg,
-          #1a0a4e  0%,
-          #4a1366 14%,
-          #9a2d72 30%,
-          #e04d72 48%,
-          #ff7b5e 66%,
-          #ffb27a 78%,
-          #ffd08a 86%,
-          #7fb6c8 92%,
-          #2d6d90 100%) !important;
+      /* Hidden entirely — we auto-proceed through xrextras-loading
+         programmatically from our Start AR handler so the user never
+         sees this screen.  display:none still allows element.click()
+         to fire the event handler, which is all we need. */
+      display: none !important;
+      pointer-events: none !important;
     }
     /* Suppress the default 8thwall logo image — we ship our own
        animated mark below.  The CSS fallback covers older xrextras
@@ -1009,6 +1005,18 @@
       border: 1px solid rgba(255, 255, 255, 0.14);
     }
     #viz-mute.visible { display: flex; }
+
+    /* Black cover shown immediately on Start AR tap to hide any
+       A-Frame / xrextras chrome before the camera feed takes over.
+       Dropped by a one-shot XR8 pipeline module on the first GPU frame. */
+    #viz-cam-cover {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 99998;  /* below our splash (99999) but above everything else */
+      background: #000;
+      pointer-events: none;
+    }
 
     #viz-empty {
       position: fixed;
@@ -1247,6 +1255,13 @@
           if (mb) mb.classList.add('visible');
         } catch (_e) {}
 
+        // Show black cover immediately so the user sees nothing between
+        // the splash and the camera feed — no A-Frame canvas flash.
+        try {
+          var cover = document.getElementById('viz-cam-cover');
+          if (cover) cover.style.display = 'block';
+        } catch (_e) {}
+
         // Hand off to the main script for audio priming + not-found
         // timer + overlay prefetch.  The main script listens for
         // this event (see IIFE below); if for any reason it has not
@@ -1275,6 +1290,68 @@
             try { e2.remove(); } catch (_e) {}
           }
         }, 600);
+
+        // ── Auto-proceed through the hidden xrextras-loading screen ────────
+        // xrextras-loading's UI is hidden via CSS but its logic still runs,
+        // ensuring the full 8th Wall pipeline-module registration sequence
+        // completes correctly (image tracking depends on this).  We trigger
+        // its "tap to start" action programmatically so the user only ever
+        // sees our splash — not the 8th Wall screen.
+        //
+        // Sequence:
+        //  1. Request DeviceOrientation permission from THIS user gesture
+        //     (iOS 13+).  xrextras-loading calls requestPermission() again
+        //     internally; since it's already granted it returns 'granted'
+        //     instantly with no dialog.
+        //  2. After permission resolves, wait for the XR8 engine to finish
+        //     loading (xrloaded).  Once loaded, give xrextras-loading one
+        //     tick to transition to its "tap to start" state, then click.
+        //  3. element.click() works even on display:none elements.
+        function _vizProceedXR() {
+          function clickLoadBg() {
+            // One-shot pipeline module: drop the black cover on the very
+            // first GPU frame the camera renders (= camera is live).
+            // Must be added before XR8.run() — clickLoadBg fires before
+            // xrextras-loading calls XR8.run(), so timing is correct.
+            try {
+              var _coverDropped = false;
+              window.XR8.addCameraPipelineModules([{
+                name: 'viz-drop-cover',
+                onProcessGpu: function () {
+                  if (_coverDropped) return;
+                  _coverDropped = true;
+                  var c = document.getElementById('viz-cam-cover');
+                  if (c) {
+                    c.style.transition = 'opacity 0.25s ease';
+                    c.style.opacity = '0';
+                    setTimeout(function () { c.style.display = 'none'; }, 280);
+                  }
+                }
+              }]);
+            } catch (_e) {}
+
+            var bg = document.getElementById('loadBackground');
+            if (bg) { try { bg.click(); } catch (_e) {} }
+          }
+          if (window.XR8) {
+            // xrloaded already fired — give xrextras-loading one tick
+            setTimeout(clickLoadBg, 50);
+          } else {
+            window.addEventListener('xrloaded', function () {
+              setTimeout(clickLoadBg, 50);
+            });
+          }
+        }
+        if (typeof DeviceOrientationEvent !== 'undefined' &&
+            typeof DeviceOrientationEvent.requestPermission === 'function') {
+          try {
+            DeviceOrientationEvent.requestPermission()
+              .then(_vizProceedXR)
+              .catch(_vizProceedXR);
+          } catch (_e) { _vizProceedXR(); }
+        } else {
+          _vizProceedXR();
+        }
       };
 
       // Listen at the document level too — ANY tap that lands inside
@@ -1339,10 +1416,18 @@
     <p>No postcards have been added to this gallery. Check back soon!</p>
   </div>
 
+  <!-- Black cover: shown on Start AR tap, hidden on first camera frame -->
+  <div id="viz-cam-cover"></div>
+
   <div id="viz-hint"><span id="viz-hint-text">Hold steady over a postcard</span></div>
   <div id="viz-title"><span id="viz-title-text"></span></div>
   <button id="viz-mute" aria-label="Toggle audio">🔇</button>
 
+  <!-- xrextras-loading is present so 8th Wall's full pipeline-module
+       registration sequence runs correctly (image tracking depends on it).
+       Its UI is hidden via CSS (#loadBackground { display:none }) — the
+       user never sees it.  vizDismissStart auto-proceeds through it after
+       requesting DeviceOrientation permission from our Start AR gesture. -->
   <a-scene
     xrextras-loading
     xrextras-runtime-error

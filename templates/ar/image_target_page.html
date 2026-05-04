@@ -10,22 +10,22 @@
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
   <meta http-equiv="Pragma" content="no-cache" />
   <meta http-equiv="Expires" content="0" />
-  <meta name="viz-build" content="20260421-camera-fix-2" />
+  <meta name="viz-build" content="20260501-direct-launch" />
   <title>{{title}}</title>
 
-  <!-- 8th Wall engine + xrextras (image tracking A-Frame components) -->
+  <!-- A-Frame core loads eagerly so its component registry is ready when
+       we stamp the <a-scene> into the DOM after the user taps Start AR. -->
   <script src="https://aframe.io/releases/1.5.0/aframe.min.js"></script>
-  <script
-    src="https://cdn.jsdelivr.net/npm/@8thwall/xrextras@1/dist/xrextras.js"
-    async
-    crossorigin="anonymous"
-  ></script>
-  <script
-    src="https://cdn.jsdelivr.net/npm/@8thwall/engine-binary@1/dist/xr.js"
-    async
-    data-preload-chunks="slam"
-    crossorigin="anonymous"
-  ></script>
+
+  <!-- Pre-download 8th Wall + xrextras in the background so they are in
+       the browser cache and execute instantly when the user taps Start AR.
+       We do NOT execute them before that tap — no <script> tags here. -->
+  <link rel="preload"
+    href="https://cdn.jsdelivr.net/npm/@8thwall/xrextras@1/dist/xrextras.js"
+    as="script" crossorigin="anonymous">
+  <link rel="preload"
+    href="https://cdn.jsdelivr.net/npm/@8thwall/engine-binary@1/dist/xr.js"
+    as="script" crossorigin="anonymous">
 
   <!-- Client-side chroma-key shader.  Keying happens per-pixel in WebGL
        so we can ship plain H.264 MP4 overlays — these play on every
@@ -146,7 +146,8 @@
     #viz-start {
       position: fixed;
       inset: 0;
-      z-index: 4;
+      /* Must sit above any 8th Wall overlays that might inject themselves */
+      z-index: 99999;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -215,144 +216,162 @@
   <div id="viz-hint"><span>Hold steady over the postcard</span></div>
   <button id="viz-mute" aria-label="Toggle audio">🔇</button>
 
-  <a-scene
-    xrextras-loading
-    xrextras-runtime-error
-    xrweb="disableWorldTracking: true"
-    renderer="colorManagement: true; alpha: true"
-  >
-    <a-assets>
-      <!-- Overlay <video> is created from JS so we can point it at the
-           correct overlay.mp4 / overlay.webm path and carry chroma
-           keying parameters into the shader material below. -->
-    </a-assets>
+  <!-- Scene template — NOT live HTML on page load.
+       Python fills in the {{...}} values server-side before serving.
+       The browser sees this as inert script text until the Start AR tap,
+       at which point we stamp its innerHTML into the body as real HTML.
+       xrextras-loading is intentionally absent: 8th Wall's permission
+       flow is now gated by our Start AR button instead of its own screen. -->
+  <script type="text/html" id="viz-scene-tpl">
+    <a-scene
+      xrextras-runtime-error
+      xrweb="disableWorldTracking: true"
+      renderer="colorManagement: true; alpha: true"
+    >
+      <a-assets>
+        <!-- Overlay <video> is created from JS so we can point it at the
+             correct overlay.mp4 path and carry chroma keying parameters
+             into the shader material below. -->
+      </a-assets>
 
-    <xrextras-named-image-target name="{{target_name}}">
-      <!-- The overlay plane.  width/height preserve the source video's real
-           aspect ratio (probed server-side via ffprobe).  8th Wall then
-           scales the whole plane to match the tracked marker.  Material
-           is set from JS once the <video> element is wired up. -->
-      <a-entity
-        id="viz-overlay-plane"
-        geometry="primitive: plane; width: {{overlay_aspect_w}}; height: {{overlay_aspect_h}}"
-        position="0 0 0"
-        rotation="0 0 0"
-      ></a-entity>
-    </xrextras-named-image-target>
+      <xrextras-named-image-target name="{{target_name}}">
+        <!-- The overlay plane.  width/height preserve the source video's real
+             aspect ratio (probed server-side via ffprobe).  8th Wall then
+             scales the whole plane to match the tracked marker.  Material
+             is set from JS once the <video> element is wired up. -->
+        <a-entity
+          id="viz-overlay-plane"
+          geometry="primitive: plane; width: {{overlay_aspect_w}}; height: {{overlay_aspect_h}}"
+          position="0 0 0"
+          rotation="0 0 0"
+        ></a-entity>
+      </xrextras-named-image-target>
 
-    <a-camera position="0 0 0"></a-camera>
-  </a-scene>
+      <a-camera position="0 0 0"></a-camera>
+    </a-scene>
+  </script>
 
   <script>
     (function () {
-      var hint = document.getElementById('viz-hint')
-      var start = document.getElementById('viz-start')
+      var hint     = document.getElementById('viz-hint')
+      var start    = document.getElementById('viz-start')
       var startBtn = document.getElementById('viz-start-btn')
-      var muteBtn = document.getElementById('viz-mute')
-      var plane = document.getElementById('viz-overlay-plane')
-      var assetsEl = document.querySelector('a-assets')
+      var muteBtn  = document.getElementById('viz-mute')
 
-      // Media architecture — two separate elements, one for pixels, one
-      // for sound:
-      //
-      //   <video id="viz-overlay">  — PERMANENTLY muted.  Used only as
-      //                              the chroma-key shader's texture
-      //                              source.  A-Frame / Three.js /
-      //                              8thWall can .play() it on their
-      //                              own schedule for GL texture
-      //                              refresh — because the element is
-      //                              hard-muted at construction time
-      //                              and never unmuted, it physically
-      //                              cannot emit audio no matter what
-      //                              the engine does.
-      //
-      //   <audio id="viz-audio">    — points at the SAME overlay.mp4,
-      //                              carries the audio track.  Only our
-      //                              state machine calls .play() on
-      //                              it, and only when the postcard is
-      //                              actually in view (isActive) and
-      //                              the user hasn't globally muted.
-      //                              This is the ONLY source of sound.
-      //
-      // This split eliminates the race where A-Frame's internal video
-      // texture play() calls could flip the video's muted flag and
-      // leak audio — that flag is irrelevant now because the <audio>
-      // element is what actually plays.
-      var cfg = window.VIZUALIZER_OVERLAY || {}
+      var cfg        = window.VIZUALIZER_OVERLAY || {}
       var overlaySrc = cfg.src || 'overlay.mp4'
 
-      var overlay = document.createElement('video')
-      overlay.id = 'viz-overlay'
-      overlay.src = overlaySrc
-      overlay.loop = true
-      overlay.muted = true
-      overlay.defaultMuted = true
-      overlay.setAttribute('muted', '')
-      overlay.preload = 'none'
-      overlay.autoplay = false
-      overlay.setAttribute('playsinline', '')
-      overlay.setAttribute('webkit-playsinline', '')
-      overlay.setAttribute('crossorigin', 'anonymous')
-      assetsEl.appendChild(overlay)
-
-      // Park the <audio> element OUTSIDE of <a-assets>.  A-Frame blocks
-      // scene initialisation until every media element inside <a-assets>
-      // fires a loadeddata event — and our audio uses preload='none' so
-      // that event never arrives without a user gesture, which would
-      // hang the AR engine forever (camera would never start).
-      var audioHost = document.createElement('div')
-      audioHost.id = 'viz-audio-host'
-      audioHost.style.display = 'none'
-      document.body.appendChild(audioHost)
-
-      var audioEl = document.createElement('audio')
-      audioEl.id = 'viz-audio'
-      audioEl.src = overlaySrc
-      audioEl.loop = true
-      audioEl.preload = 'none'
-      audioEl.setAttribute('playsinline', '')
-      audioEl.setAttribute('crossorigin', 'anonymous')
-      audioHost.appendChild(audioEl)
-
-      // Attach the material: shader-based chroma-key when a hex is given,
-      // flat texture otherwise (for legacy pre-keyed WebMs).
-      if (cfg.chromaHex) {
-        // transparent: false + alphaTest: 0.5 keeps the material in the
-        // opaque render queue — the shader's binary discard handles the
-        // backdrop, and no fractional-alpha blending against the camera
-        // feed can ever ghost the subject on iOS Safari / 8th Wall.
-        plane.setAttribute('material',
-          'shader: chromakey-video; src: #viz-overlay' +
-          '; chromaColor: ' + cfg.chromaHex +
-          '; similarity: ' + (cfg.similarity != null ? cfg.similarity : 0.28) +
-          '; smoothness: ' + (cfg.smoothness != null ? cfg.smoothness : 0.14) +
-          '; spill: ' + (cfg.spill != null ? cfg.spill : 0.80) +
-          '; transparent: false; alphaTest: 0.5; side: double'
-        )
-      } else {
-        plane.setAttribute('material',
-          'shader: flat; src: #viz-overlay; transparent: true; alphaTest: 0.01; side: double'
-        )
-      }
-
-      // ── Tracking state machine ───────────────────────────────────────
+      // ── Tracking state machine ───────────────────────────────────────────
       // isActive    : true while the marker is currently tracked (or
-      //               within the ~1.8s grace window after a loss).
-      // graceTimer  : pending "really lost" timer.  Gives the user leg
-      //               room to tilt the phone slightly off the postcard
-      //               without the animation snapping away.
-      // userMutePref: sticky user preference, survives loss/reacquire.
-      // cachedMatrix: the target's world pose at the last live update,
-      //               re-applied during the grace window so the plane
-      //               stays pinned to the card's last-seen location.
-      var GRACE_MS = 3500
-      var hasStarted = false
-      var isActive = false
-      var graceTimer = null
-      var graceRaf = null
+      //               within the ~3.5s grace window after a loss).
+      // graceTimer  : pending "really lost" timer.
+      // userMutePref: sticky mute preference, survives loss/reacquire.
+      // cachedMatrix: target's world pose at last live update, re-applied
+      //               during the grace window so the plane stays pinned.
+      var GRACE_MS     = 3500
+      var hasStarted   = false
+      var isActive     = false
+      var graceTimer   = null
+      var graceRaf     = null
       var userMutePref = false
       var cachedMatrix = null
-      var targetEl = document.querySelector('xrextras-named-image-target')
+
+      // Set after scene is stamped into the DOM:
+      var overlay  = null   // <video> — permanently muted texture source
+      var audioEl  = null   // <audio> — the only element that emits sound
+      var plane    = null   // <a-entity id="viz-overlay-plane">
+      var targetEl = null   // <xrextras-named-image-target>
+
+      // ── Audio watchdog ───────────────────────────────────────────────────
+      // Runs from page load; safe before the scene exists (overlay/audioEl
+      // are null until setupScene is called).
+      // Hard-enforces the media invariants every animation frame:
+      //   * <video> is ALWAYS muted (texture source only)
+      //   * <audio> is paused whenever card is not active or user muted
+      ;(function audioWatchdog() {
+        if (overlay && !overlay.muted) {
+          try { overlay.muted = true } catch (_e) {}
+        }
+        if (audioEl) {
+          var shouldBeAudible = hasStarted && isActive && !userMutePref
+          if (!shouldBeAudible && !audioEl.paused) {
+            try { audioEl.pause() } catch (_e) {}
+          }
+        }
+        requestAnimationFrame(audioWatchdog)
+      })()
+
+      // ── Scene setup ──────────────────────────────────────────────────────
+      // Called once after the <a-scene> element fires its 'loaded' event.
+      // All DOM queries for scene elements happen here, not at page load.
+      function setupScene() {
+        plane    = document.getElementById('viz-overlay-plane')
+        targetEl = document.querySelector('xrextras-named-image-target')
+        var assetsEl = document.querySelector('a-assets')
+
+        // Media architecture — two separate elements, one for pixels, one
+        // for sound:
+        //
+        //   <video id="viz-overlay">  — PERMANENTLY muted.  Used only as
+        //                              the chroma-key shader's texture
+        //                              source.  A-Frame / Three.js /
+        //                              8thWall can .play() it on their
+        //                              own schedule for GL texture
+        //                              refresh — because the element is
+        //                              hard-muted at construction time
+        //                              and never unmuted, it physically
+        //                              cannot emit audio no matter what
+        //                              the engine does.
+        //
+        //   <audio id="viz-audio">    — created in the Start AR handler
+        //                              (so the iOS audio prime happens
+        //                              inside the user gesture).  Points
+        //                              at the SAME overlay.mp4.  Only our
+        //                              state machine calls .play() on it,
+        //                              and only when the postcard is
+        //                              actually in view (isActive) and the
+        //                              user hasn't globally muted.
+        var vid = document.createElement('video')
+        vid.id = 'viz-overlay'
+        vid.src = overlaySrc
+        vid.loop = true
+        vid.muted = true
+        vid.defaultMuted = true
+        vid.setAttribute('muted', '')
+        vid.preload = 'none'
+        vid.autoplay = false
+        vid.setAttribute('playsinline', '')
+        vid.setAttribute('webkit-playsinline', '')
+        vid.setAttribute('crossorigin', 'anonymous')
+        assetsEl.appendChild(vid)
+        overlay = vid
+
+        // Attach the material: shader-based chroma-key when a hex is given,
+        // flat texture otherwise (for legacy pre-keyed WebMs).
+        if (cfg.chromaHex) {
+          // transparent: false + alphaTest: 0.5 keeps the material in the
+          // opaque render queue — the shader's binary discard handles the
+          // backdrop, and no fractional-alpha blending against the camera
+          // feed can ever ghost the subject on iOS Safari / 8th Wall.
+          plane.setAttribute('material',
+            'shader: chromakey-video; src: #viz-overlay' +
+            '; chromaColor: ' + cfg.chromaHex +
+            '; similarity: ' + (cfg.similarity != null ? cfg.similarity : 0.28) +
+            '; smoothness: ' + (cfg.smoothness != null ? cfg.smoothness : 0.14) +
+            '; spill: ' + (cfg.spill != null ? cfg.spill : 0.80) +
+            '; transparent: false; alphaTest: 0.5; side: double'
+          )
+        } else {
+          plane.setAttribute('material',
+            'shader: flat; src: #viz-overlay; transparent: true; alphaTest: 0.01; side: double'
+          )
+        }
+
+        if (window.XR8) onXrLoaded()
+        else window.addEventListener('xrloaded', onXrLoaded)
+      }
+
+      // ── Tracking helpers (identical to before — nothing here changed) ────
 
       function configureTarget() {
         if (!window.XR8 || !window.VIZUALIZER_AR_TARGET) return
@@ -374,8 +393,6 @@
         }
       }
 
-      // Start the audio track (if the user hasn't globally muted).
-      // Called whenever the card becomes active.
       function playAudio() {
         if (!hasStarted || userMutePref || !audioEl) return
         if (audioEl.paused || audioEl.ended) {
@@ -385,11 +402,6 @@
         }
       }
 
-      // Pause + rewind both media elements.  The video never emits
-      // audio (it's hard-muted for life), but we pause it so it doesn't
-      // burn background decode cycles.  The audio element is the only
-      // thing that can produce sound — pausing it unconditionally
-      // silences the card.
       function silence() {
         try { overlay.pause() } catch (e) {}
         try { overlay.currentTime = 0 } catch (e) {}
@@ -399,8 +411,6 @@
         }
       }
 
-      // Stash / restore the target's last-seen world matrix so the
-      // overlay stays pinned to the card during the grace window.
       function capturePose() {
         if (!targetEl || !targetEl.object3D) return
         targetEl.object3D.updateMatrixWorld(true)
@@ -466,10 +476,7 @@
         updateMuteUi()
       }
 
-      function onImageFound() {
-        capturePose()
-        activate()
-      }
+      function onImageFound()   { capturePose(); activate() }
 
       function onImageUpdated() {
         if (!hasStarted) return
@@ -497,9 +504,9 @@
       }
 
       function installListeners() {
-        window.addEventListener('xrimagefound', onImageFound)
+        window.addEventListener('xrimagefound',   onImageFound)
         window.addEventListener('xrimageupdated', onImageUpdated)
-        window.addEventListener('xrimagelost', onImageLost)
+        window.addEventListener('xrimagelost',    onImageLost)
 
         document.addEventListener('visibilitychange', function () {
           if (!document.hidden && isActive) {
@@ -518,69 +525,113 @@
         installListeners()
       }
 
-      if (window.XR8) onXrLoaded()
-      else window.addEventListener('xrloaded', onXrLoaded)
+      // ── Script + scene injection ─────────────────────────────────────────
 
-      // ── Audio watchdog ──────────────────────────────────────────────
-      // Hard-enforces the media invariants every animation frame:
-      //   * the <video> is ALWAYS muted (it's only a texture source);
-      //   * the <audio> is paused whenever the card is not active OR
-      //     the user has globally muted.
-      // If A-Frame, 8thWall, or anything else flips a flag behind our
-      // back, this corrects it within one frame.
-      (function audioWatchdog() {
-        if (overlay && !overlay.muted) {
-          try { overlay.muted = true } catch (_e) {}
+      function injectScene() {
+        var tpl = document.getElementById('viz-scene-tpl')
+        document.body.insertAdjacentHTML('beforeend', tpl.innerHTML)
+        var scene = document.querySelector('a-scene')
+        if (!scene) return
+        if (scene.hasLoaded) {
+          setupScene()
+        } else {
+          scene.addEventListener('loaded', setupScene)
         }
-        if (audioEl) {
-          var shouldBeAudible = hasStarted && isActive && !userMutePref
-          if (!shouldBeAudible && !audioEl.paused) {
-            try { audioEl.pause() } catch (_e) {}
-          }
-        }
-        requestAnimationFrame(audioWatchdog)
-      })()
+      }
 
-      // Start-AR tap handler.  Hide the overlay FIRST so the camera
-      // scene behind is revealed no matter what else fails; every
-      // downstream action is wrapped in try/catch.
+      // Load xrextras.js and xr.js in parallel (both are already in the
+      // browser cache thanks to the <link rel="preload"> in <head>), then
+      // stamp the scene HTML into the DOM once both have executed.
+      function loadScriptsAndLaunch() {
+        var remaining = 2
+        function onLoad() { if (--remaining === 0) injectScene() }
+
+        var s1 = document.createElement('script')
+        s1.src = 'https://cdn.jsdelivr.net/npm/@8thwall/xrextras@1/dist/xrextras.js'
+        s1.crossOrigin = 'anonymous'
+        s1.onload = onLoad
+        document.head.appendChild(s1)
+
+        var s2 = document.createElement('script')
+        s2.src = 'https://cdn.jsdelivr.net/npm/@8thwall/engine-binary@1/dist/xr.js'
+        s2.setAttribute('data-preload-chunks', 'slam')
+        s2.crossOrigin = 'anonymous'
+        s2.onload = onLoad
+        document.head.appendChild(s2)
+      }
+
+      // ── Start AR tap handler ─────────────────────────────────────────────
       startBtn.addEventListener('click', function () {
         if (hasStarted) return
         hasStarted = true
-        try {
-          start.classList.add('hidden')
-          start.style.display = 'none'
-        } catch (_e) {}
-        console.log('[viz] Start AR tapped, overlay hidden')
+
+        try { start.classList.add('hidden'); start.style.display = 'none' } catch (_e) {}
+        console.log('[viz] Start AR tapped')
         try { muteBtn.classList.add('visible') } catch (_e) {}
         userMutePref = false
+
+        // Create and prime the <audio> element RIGHT NOW while we are still
+        // inside the click handler — iOS requires a user gesture to grant
+        // future autoplay privilege for audio.  We play-then-pause here so
+        // that later calls to audioEl.play() (when the postcard is scanned)
+        // are unblocked.  The element lives outside <a-assets> so A-Frame
+        // never waits on its loadeddata event.
         try {
-          if (audioEl) {
-            audioEl.currentTime = 0
-            var p = audioEl.play()
-            try { audioEl.pause() } catch (_e) {}
-            audioEl.currentTime = 0
-            if (p && p.catch) p.catch(function () {})
-          }
+          var audioHost = document.createElement('div')
+          audioHost.id = 'viz-audio-host'
+          audioHost.style.display = 'none'
+          document.body.appendChild(audioHost)
+
+          var ae = document.createElement('audio')
+          ae.id = 'viz-audio'
+          ae.src = overlaySrc
+          ae.loop = true
+          ae.preload = 'none'
+          ae.setAttribute('playsinline', '')
+          ae.setAttribute('crossorigin', 'anonymous')
+          audioHost.appendChild(ae)
+          audioEl = ae
+
+          ae.currentTime = 0
+          var prime = ae.play()
+          try { ae.pause() } catch (_e) {}
+          ae.currentTime = 0
+          if (prime && prime.catch) prime.catch(function () {})
         } catch (_e) { console.warn('[viz] audio prime failed:', _e) }
+
         try { updateMuteUi() } catch (_e) {}
+
+        // Warm-up fetch of the overlay video (deferred 4 s so it doesn't
+        // compete with the 8th Wall initialisation bandwidth).
         setTimeout(function () {
           try {
             fetch(overlaySrc, { mode: 'no-cors', credentials: 'same-origin' })
               .catch(function () {})
           } catch (_e) {}
         }, 4000)
+
+        // On iOS 13+ DeviceOrientationEvent.requestPermission() MUST be
+        // called from a user gesture.  We fire it from THIS click handler
+        // so it resolves immediately (showing the iOS motion dialog if it
+        // hasn't been granted before), then load 8th Wall.  On Android and
+        // desktop the else-branch runs synchronously — no extra dialog.
+        function proceed() { loadScriptsAndLaunch() }
+
+        if (typeof DeviceOrientationEvent !== 'undefined' &&
+            typeof DeviceOrientationEvent.requestPermission === 'function') {
+          DeviceOrientationEvent.requestPermission()
+            .then(proceed)
+            .catch(proceed)   // proceed even if the user denies motion access
+        } else {
+          proceed()
+        }
       })
 
-      // Safety net — tap anywhere on the splash also dismisses it.
+      // Safety net — tapping anywhere on the splash also dismisses it.
       try {
         if (start) {
           start.addEventListener('click', function () {
-            if (hasStarted) return
-            hasStarted = true
-            start.classList.add('hidden')
-            start.style.display = 'none'
-            try { muteBtn.classList.add('visible') } catch (_e) {}
+            if (!hasStarted) startBtn.click()
           })
         }
       } catch (_e) {}

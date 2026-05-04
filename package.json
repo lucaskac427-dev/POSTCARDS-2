@@ -20,7 +20,7 @@
   "homepage": "https://github.com/lucaskac427-dev/POSTCARDS#readme",
   "devDependencies": {
     "@8thwall/image-target-cli": "^1.0.0",
-    "wrangler": "^4.83.0"
+    "wrangler": "^4.86.0"
   },
   "dependencies": {
     "@8thwall/engine-binary": "^1.0.0",
