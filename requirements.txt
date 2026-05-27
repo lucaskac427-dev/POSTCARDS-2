@@ -16,3 +16,4 @@ PyMuPDF>=1.24.0
 rembg>=2.0.50
 streamlit-image-coordinates>=0.2.2
 faster-whisper>=1.1.0
+blake3>=1.0

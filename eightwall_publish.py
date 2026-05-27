@@ -31,6 +31,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time as _time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -140,6 +141,101 @@ GALLERY_DIR = AR_OUTPUTS_DIR / GALLERY_SLUG
 GALLERY_EXPERIENCES_SUBDIR = "experiences"
 GALLERY_MANIFEST_FILENAME = "manifest.json"
 GALLERY_TITLE_DEFAULT = "Vizualizer"
+
+# ═════════════════════════════════════════════════════════════════════════
+# LINE REGISTRY — each line is an isolated Cloudflare Pages project with
+# its own gallery folder + custom subdomain.  Publishing into a line writes
+# the experience into THAT line's folder and deploys to THAT line's project.
+# QR codes generated within a line point to that line's subdomain.
+#
+# DEFAULT_LINE is the fallback when no line is specified — kept on the
+# legacy `vizualizer-ar` project so existing call sites continue to work
+# unchanged.  Pass an explicit ``line=...`` to route to a specific project.
+# ═════════════════════════════════════════════════════════════════════════
+LINES: dict[str, dict[str, Any]] = {
+    "postcards": {
+        "label": "Sea Life Postcards",
+        "cf_project": "vizualizer-postcards",
+        "subdomain": "postcards.vizualizeronline.com",
+        "gallery_dirname": "vizualizer-postcards",
+        "product_types": ("Postcard",),
+        "title": "Vizualizer · Postcards",
+    },
+    "sealife-stickers": {
+        "label": "Sea Life Stickers",
+        "cf_project": "vizualizer-sealife-stickers",
+        "subdomain": "sealifestickers.vizualizeronline.com",
+        "gallery_dirname": "vizualizer-sealife-stickers",
+        "product_types": ("Sticker",),
+        "title": "Vizualizer · Sea Life Stickers",
+    },
+    "mountainlife-stickers": {
+        "label": "Mountain Life Stickers",
+        "cf_project": "vizualizer-mountainlife-stickers",
+        "subdomain": "mountainlifestickers.vizualizeronline.com",
+        "gallery_dirname": "vizualizer-mountainlife-stickers",
+        "product_types": ("Sticker",),
+        "title": "Vizualizer · Mountain Life Stickers",
+    },
+    "timberwolf": {
+        "label": "Timberwolf (Alaska)",
+        "cf_project": "vizualizer-timberwolf",
+        "subdomain": "timberwolf.vizualizeronline.com",
+        "gallery_dirname": "vizualizer-timberwolf",
+        "product_types": ("Sticker",),
+        "title": "Timberwolf AR",
+    },
+}
+
+# When nothing is specified, fall through to the legacy combined gallery so
+# existing imports + scripts don't break.
+LEGACY_LINE_KEY = "_legacy"
+
+
+def line_config(line: str | None) -> dict[str, Any]:
+    """Resolve a line key to its config dict (or legacy fallback)."""
+    if line and line in LINES:
+        return LINES[line]
+    return {
+        "label": "Legacy gallery",
+        "cf_project": GALLERY_PROJECT_NAME,
+        "subdomain": (os.environ.get("AR_PUBLIC_DOMAIN") or "").strip()
+                     or f"{GALLERY_PROJECT_NAME}.pages.dev",
+        "gallery_dirname": GALLERY_SLUG,
+        "product_types": ("Postcard", "Sticker"),
+        "title": GALLERY_TITLE_DEFAULT,
+    }
+
+
+def gallery_root_for(line: str | None) -> Path:
+    """Return the local AR OUTPUTS folder for a given line."""
+    return AR_OUTPUTS_DIR / line_config(line)["gallery_dirname"]
+
+
+def cf_project_for(line: str | None) -> str:
+    """Return the Cloudflare Pages project name for a given line."""
+    return line_config(line)["cf_project"]
+
+
+def public_url_for(line: str | None) -> str:
+    """Return the public ``https://...`` URL for a given line's gallery."""
+    sub = line_config(line)["subdomain"]
+    if sub.startswith(("http://", "https://")):
+        return sub.rstrip("/")
+    return f"https://{sub}".rstrip("/")
+
+
+def default_line_for_product(product_type: str | None) -> str:
+    """Default line based on product type (UI prefills this; user can override)."""
+    pt = (product_type or "").strip()
+    if pt == "Postcard":
+        return "postcards"
+    if pt == "Sticker":
+        # No way to know which sticker line by product type alone; default to
+        # Timberwolf since that's the active sticker line.  User can change in
+        # the UI before publishing.
+        return "timberwolf"
+    return "postcards"
 
 
 def _relative_to_repo(path: Path) -> Path:
@@ -1334,14 +1430,18 @@ def gallery_qr_path() -> Path:
     return GALLERY_DIR / QR_FILENAME
 
 
-def load_gallery_manifest() -> list[dict[str, Any]]:
-    """Return the ordered list of registered gallery experiences.
+def load_gallery_manifest(line: str | None = None) -> list[dict[str, Any]]:
+    """Return the ordered list of registered gallery experiences for a line.
 
     Returns ``[]`` when the manifest is missing or malformed.  Each entry is a
     dict with at minimum: ``slug``, ``title``, ``aspect_w``, ``aspect_h``,
     ``overlay_relpath``, ``target_data`` (inline image-target JSON).
+
+    Pass ``line=...`` to read a specific line's manifest; ``None`` reads the
+    legacy combined gallery.
     """
-    path = gallery_manifest_path()
+    gallery_dir = gallery_root_for(line)
+    path = gallery_dir / GALLERY_MANIFEST_FILENAME
     if not path.exists():
         return []
     try:
@@ -1352,13 +1452,14 @@ def load_gallery_manifest() -> list[dict[str, Any]]:
     return entries if isinstance(entries, list) else []
 
 
-def save_gallery_manifest(entries: list[dict[str, Any]]) -> None:
-    GALLERY_DIR.mkdir(parents=True, exist_ok=True)
+def save_gallery_manifest(entries: list[dict[str, Any]], line: str | None = None) -> None:
+    gallery_dir = gallery_root_for(line)
+    gallery_dir.mkdir(parents=True, exist_ok=True)
     payload = {
-        "title": GALLERY_TITLE_DEFAULT,
+        "title": line_config(line).get("title", GALLERY_TITLE_DEFAULT),
         "experiences": entries,
     }
-    gallery_manifest_path().write_text(
+    (gallery_dir / GALLERY_MANIFEST_FILENAME).write_text(
         json.dumps(payload, indent=2),
         encoding="utf-8",
     )
@@ -1755,8 +1856,14 @@ def add_experience_to_gallery(
     chroma_smoothness: float = 0.14,
     chroma_spill: float = 0.80,
     overlay_transform: dict[str, float] | None = None,
+    line: str | None = None,
 ) -> dict[str, Any]:
     """Register (or replace) a postcard in the unified gallery.
+
+    Pass ``line=...`` to route into a specific line's gallery folder
+    (postcards / sealife-stickers / mountainlife-stickers / timberwolf).
+    When omitted, falls back to the legacy combined gallery for
+    backwards compat.
 
     Runs the 8th Wall image-target pipeline, copies the overlay video into
     ``experiences/<slug>/overlay.<ext>``, updates ``manifest.json`` (upsert by
@@ -1776,8 +1883,11 @@ def add_experience_to_gallery(
     ``overlay_webm`` is kept as a legacy kwarg alias for ``overlay_source``.
     """
     _ensure_toolchain()
-    GALLERY_DIR.mkdir(parents=True, exist_ok=True)
-    gallery_experiences_dir().mkdir(parents=True, exist_ok=True)
+    # Resolve which line's gallery folder we're writing into.
+    _line_gallery_dir = gallery_root_for(line)
+    _line_gallery_dir.mkdir(parents=True, exist_ok=True)
+    _line_experiences_dir = _line_gallery_dir / GALLERY_EXPERIENCES_SUBDIR
+    _line_experiences_dir.mkdir(parents=True, exist_ok=True)
 
     overlay_input = overlay_source if overlay_source is not None else overlay_webm
     if overlay_input is None:
@@ -1794,18 +1904,62 @@ def add_experience_to_gallery(
     if not clean_slug:
         raise ARPublishError("Experience slug cannot be empty after slugify.")
 
-    exp_dir = gallery_experiences_dir() / clean_slug
+    exp_dir = _line_experiences_dir / clean_slug
     exp_dir.mkdir(parents=True, exist_ok=True)
 
     marker_dir = exp_dir / IMAGE_TARGETS_SUBDIR
     marker_dir.mkdir(parents=True, exist_ok=True)
 
-    target_info = process_image_target(
-        source_image=source_path,
-        slug=clean_slug,
-        out_dir=marker_dir,
-        overwrite=True,
-    )
+    # ── Sticker-aware marker prep ────────────────────────────────────────
+    # Stickers ship as transparent-background PNGs.  Feeding the raw alpha
+    # PNG into 8thwall's marker pipeline produces a tracker that only has
+    # features INSIDE the sticker silhouette — when the user holds the
+    # printed sticker (which sits on white sticker stock), the surrounding
+    # white doesn't match the "transparent" marker reference, and tracking
+    # fails ("hold steady over the artwork" never resolves).  Compositing
+    # onto white before the marker pipeline makes the printed sticker
+    # match the marker reference.  No effect on postcards (opaque RGB).
+    effective_source_path = source_path
+    _tmp_dir_obj = None
+    try:
+        from PIL import Image as _PILImage
+        with _PILImage.open(source_path) as _src_img:
+            _has_alpha = _src_img.mode in ("RGBA", "LA") or (
+                _src_img.mode == "P" and "transparency" in _src_img.info
+            )
+            if _has_alpha:
+                _rgba = _src_img.convert("RGBA")
+                _white = _PILImage.new("RGB", _rgba.size, (255, 255, 255))
+                _white.paste(_rgba, mask=_rgba.split()[-1])
+                _tmp_dir_obj = tempfile.TemporaryDirectory(prefix="vz_marker_")
+                _flat_path = Path(_tmp_dir_obj.name) / f"{clean_slug}_flat.png"
+                _white.save(_flat_path, format="PNG", optimize=True)
+                effective_source_path = _flat_path
+                print(
+                    f"[add_experience_to_gallery] {clean_slug}: source has alpha "
+                    "→ flattened onto white for AR marker tracking.",
+                    flush=True,
+                )
+    except Exception as _alpha_exc:
+        print(
+            f"[add_experience_to_gallery] {clean_slug}: alpha-flatten failed "
+            f"({_alpha_exc}); using raw source.",
+            flush=True,
+        )
+
+    try:
+        target_info = process_image_target(
+            source_image=effective_source_path,
+            slug=clean_slug,
+            out_dir=marker_dir,
+            overwrite=True,
+        )
+    finally:
+        if _tmp_dir_obj is not None:
+            try:
+                _tmp_dir_obj.cleanup()
+            except Exception:
+                pass
     target_json_path = Path(target_info["targetJsonPath"])
     target_data_raw = json.loads(target_json_path.read_text(encoding="utf-8"))
     target_data = _rewrite_target_paths(target_data_raw, clean_slug)
@@ -1896,7 +2050,7 @@ def add_experience_to_gallery(
     if extra_metadata:
         entry["extra"] = extra_metadata
 
-    manifest = load_gallery_manifest()
+    manifest = load_gallery_manifest(line=line)
     found = False
     for idx, existing in enumerate(manifest):
         if existing.get("slug") == clean_slug:
@@ -1906,8 +2060,8 @@ def add_experience_to_gallery(
     if not found:
         manifest.append(entry)
 
-    save_gallery_manifest(manifest)
-    rebuild_gallery_index()
+    save_gallery_manifest(manifest, line=line)
+    rebuild_gallery_index(line=line)
 
     return entry
 
@@ -1916,6 +2070,7 @@ def remove_experience_from_gallery(
     slug: str,
     *,
     delete_finalized_pair: bool = True,
+    line: str | None = None,
 ) -> bool:
     """Unregister an experience (deletes folder + manifest entry).
 
@@ -1929,12 +2084,12 @@ def remove_experience_from_gallery(
     the removed postcard.
     """
     clean_slug = slugify(slug)
-    manifest = load_gallery_manifest()
+    manifest = load_gallery_manifest(line=line)
     remaining = [e for e in manifest if e.get("slug") != clean_slug]
     changed = len(remaining) != len(manifest)
-    save_gallery_manifest(remaining)
+    save_gallery_manifest(remaining, line=line)
 
-    exp_dir = gallery_experiences_dir() / clean_slug
+    exp_dir = gallery_root_for(line) / GALLERY_EXPERIENCES_SUBDIR / clean_slug
     if exp_dir.exists():
         shutil.rmtree(exp_dir, ignore_errors=True)
         changed = True
@@ -1945,7 +2100,7 @@ def remove_experience_from_gallery(
             shutil.rmtree(fin_dir, ignore_errors=True)
             changed = True
 
-    rebuild_gallery_index()
+    rebuild_gallery_index(line=line)
     return changed
 
 
@@ -1994,14 +2149,19 @@ def _migrate_legacy_entry(entry: dict[str, Any]) -> dict[str, Any]:
     return e
 
 
-def rebuild_gallery_index(title: str | None = None) -> Path:
-    """Re-render ``vizualizer-ar/index.html`` from the current manifest."""
+def rebuild_gallery_index(title: str | None = None, line: str | None = None) -> Path:
+    """Re-render a line's ``index.html`` from its current manifest.
+
+    Pass ``line=...`` to target a specific line's folder; ``None`` rebuilds
+    the legacy combined gallery.
+    """
     if not GALLERY_TEMPLATE_PATH.exists():
         raise ARPublishError(f"Gallery template missing: {GALLERY_TEMPLATE_PATH}")
 
     template = GALLERY_TEMPLATE_PATH.read_text(encoding="utf-8")
-    manifest = load_gallery_manifest()
-    gallery_title = title or GALLERY_TITLE_DEFAULT
+    manifest = load_gallery_manifest(line=line)
+    cfg = line_config(line)
+    gallery_title = title or cfg.get("title", GALLERY_TITLE_DEFAULT)
 
     # Migrate legacy entries in place so the on-disk manifest no longer
     # carries the broken uv_crop / square-canvas scales.  Persisting
@@ -2009,7 +2169,7 @@ def rebuild_gallery_index(title: str | None = None) -> Path:
     # without having to re-run this transform.
     migrated_manifest = [_migrate_legacy_entry(e) for e in manifest]
     if migrated_manifest != manifest:
-        save_gallery_manifest(migrated_manifest)
+        save_gallery_manifest(migrated_manifest, line=line)
         manifest = migrated_manifest
 
     # Strip the on-disk absolute source path from the inline JS payload — the
@@ -2026,7 +2186,8 @@ def rebuild_gallery_index(title: str | None = None) -> Path:
         .replace("{{experiences_json}}", json.dumps(trimmed))
         .replace("{{is_empty_json}}", json.dumps(not manifest))
     )
-    out_path = gallery_index_html_path()
+    gallery_dir = gallery_root_for(line)
+    out_path = gallery_dir / INDEX_FILENAME
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(html, encoding="utf-8")
 
@@ -2055,7 +2216,7 @@ def rebuild_gallery_index(title: str | None = None) -> Path:
         "/experiences/*\n"
         "  Cache-Control: public, max-age=3600\n"
     )
-    (GALLERY_DIR / "_headers").write_text(headers_body, encoding="utf-8")
+    (gallery_dir / "_headers").write_text(headers_body, encoding="utf-8")
 
     return out_path
 
@@ -2122,7 +2283,35 @@ def _cf_pages_upload_missing_files_via_api(
         return jwt
 
     def _hash_file(path: Path) -> str:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+        """Compute the content address Cloudflare Pages uses for the file.
+
+        Matches wrangler 4.86's algorithm byte-for-byte (verified against
+        ``node_modules/wrangler/wrangler-dist/cli.js``):
+
+            const base64Contents = contents.toString("base64");
+            const extension = path.extname(filepath).substring(1);
+            return blake3.hash(base64Contents + extension)
+                     .toString("hex").slice(0, 32);
+
+        Critical details:
+          • Contents are **base64-encoded** before hashing, NOT raw bytes.
+          • Extension has the leading dot **stripped** (``mp4``, not ``.mp4``).
+          • Result is BLAKE3 truncated to 16 bytes (32 hex chars).
+
+        If we get this wrong, ``check-missing`` returns every file as missing
+        and wrangler's finalize step re-uploads everything (which then hits
+        EPIPE on consumer Wi-Fi).  This was the silent bug that made the
+        Python fallback effectively useless.
+        """
+        contents = path.read_bytes()
+        b64 = base64.b64encode(contents).decode("ascii")
+        ext = path.suffix.lstrip(".")
+        payload = (b64 + ext).encode("utf-8")
+        try:
+            import blake3 as _blake3
+            return _blake3.blake3(payload).hexdigest()[:32]
+        except ImportError:
+            return hashlib.sha256(payload).hexdigest()[:32]
 
     # Build the file map: {hash: path}
     file_map: dict[str, Path] = {}
@@ -2249,29 +2438,350 @@ def _cf_pages_upload_missing_files_via_api(
     print(f"[CF-API upload] All {total} missing file(s) uploaded successfully.", flush=True)
 
 
+# ═════════════════════════════════════════════════════════════════════════
+# SMART DEPLOY — verified working 2026-05-27.
+#
+# Wrangler's stock flow uploads ALL files every deploy (because /pages/assets/
+# check-missing is JWT-session-scoped and returns "all missing" on every
+# fresh JWT).  This is wasteful: a one-sticker change re-uploads 300+ files.
+#
+# Cloudflare's deployment-create endpoint, however, DOES accept manifest
+# entries that reference content-hashes from any previous deployment in the
+# project (verified by test 2026-05-27 — POSTing a manifest with one new
+# hash + one hash from deployment d35ced2b returned HTTP 200 and produced a
+# live deployment).
+#
+# So the smart flow is:
+#   1. Walk local files, compute BLAKE3 hash for each.
+#   2. Query the project's recent deployment manifests to build a set of
+#      content-hashes Cloudflare already has stored.
+#   3. Upload ONLY the local hashes that aren't already in Cloudflare's
+#      storage (typically 5-10 for a new sticker/postcard).
+#   4. POST deployment-create with the full {path: hash} manifest.
+#
+# For a typical "add one sticker" change this drops the deploy from
+# uploading ~310 files (~500 MB) to uploading ~6 files (~7 MB).
+# ═════════════════════════════════════════════════════════════════════════
+
+def _python_pages_smart_deploy(
+    gallery_root: Path,
+    project_name: str,
+    account_id: str,
+    api_token: str,
+    branch: str = "main",
+    *,
+    progress_cb: Any = None,
+) -> dict[str, str]:
+    """Smart Pages deploy. Returns ``{"public_url": ..., "deployment_url": ...}``.
+
+    Uploads only files Cloudflare doesn't already have stored, then POSTs the
+    full manifest to create the deployment.  Skips the wrangler bottleneck
+    entirely — typically completes in 15-30 seconds for an incremental
+    change to the gallery.
+
+    Raises ``ARPublishError`` on any unrecoverable failure.
+    """
+    try:
+        import requests as _requests  # noqa: F401
+    except ImportError as exc:
+        raise ARPublishError("requests not installed in venv") from exc
+
+    CF_BASE = "https://api.cloudflare.com/client/v4"
+    PROJECT_BASE = f"{CF_BASE}/accounts/{account_id}/pages/projects/{project_name}"
+
+    def _emit(info: dict) -> None:
+        if progress_cb is None:
+            return
+        try:
+            progress_cb(info)
+        except Exception:
+            pass
+
+    def _hash_file(path: Path) -> str:
+        """BLAKE3(base64(contents) + ext_without_dot), first 16 bytes hex."""
+        contents = path.read_bytes()
+        b64 = base64.b64encode(contents).decode("ascii")
+        ext = path.suffix.lstrip(".")
+        payload = (b64 + ext).encode("utf-8")
+        try:
+            import blake3 as _blake3
+            return _blake3.blake3(payload).hexdigest()[:32]
+        except ImportError:
+            return hashlib.sha256(payload).hexdigest()[:32]
+
+    # ── Step 1: walk local files, build manifest + identify special files ──
+    _emit({"phase": "smart_walk",
+           "message": "Computing content hashes for gallery files…"})
+    manifest: dict[str, str] = {}
+    hash_to_path: dict[str, Path] = {}
+    special_files: dict[str, bytes] = {}   # _headers, _redirects, _routes.json
+
+    for p in sorted(gallery_root.rglob("*")):
+        if not p.is_file() or p.name.startswith("."):
+            continue
+        rel = p.relative_to(gallery_root)
+        rel_url = "/" + str(rel).replace("\\", "/")
+        if rel_url in ("/_headers", "/_redirects", "/_routes.json"):
+            special_files[p.name] = p.read_bytes()
+            continue
+        h = _hash_file(p)
+        manifest[rel_url] = h
+        hash_to_path[h] = p
+
+    print(
+        f"[smart-deploy] {len(manifest)} files in manifest, "
+        f"{len(special_files)} special files.",
+        flush=True,
+    )
+
+    # ── Step 2: query recent deployments to learn which hashes Cloudflare
+    #            already has stored (no need to re-upload those).
+    _emit({"phase": "smart_diff",
+           "message": "Querying Cloudflare for already-stored content…"})
+    known_hashes: set[str] = set()
+    headers = {"Authorization": f"Bearer {api_token}"}
+    try:
+        with _requests.Session() as s:
+            r = s.get(
+                f"{PROJECT_BASE}/deployments",
+                headers=headers,
+                params={"per_page": 25},
+                timeout=20,
+            )
+            r.raise_for_status()
+            for dep in r.json().get("result", []):
+                did = dep.get("id")
+                if not did:
+                    continue
+                try:
+                    r2 = s.get(
+                        f"{PROJECT_BASE}/deployments/{did}",
+                        headers=headers,
+                        timeout=15,
+                    )
+                    if r2.status_code != 200:
+                        continue
+                    files = r2.json().get("result", {}).get("files") or {}
+                    if isinstance(files, dict):
+                        known_hashes.update(files.values())
+                except Exception:
+                    continue  # one deployment's files unavailable isn't fatal
+    except Exception as exc:
+        print(
+            f"[smart-deploy] couldn't query past deployments ({exc}); "
+            "assuming nothing is cached — will upload everything.",
+            flush=True,
+        )
+
+    # ── Step 3: figure out what's missing
+    needed_hashes = [h for h in manifest.values() if h not in known_hashes]
+    print(
+        f"[smart-deploy] Cloudflare already has "
+        f"{len(manifest) - len(needed_hashes)} of {len(manifest)} files.  "
+        f"Will upload {len(needed_hashes)} new file(s).",
+        flush=True,
+    )
+    _emit({
+        "phase": "smart_diff_done",
+        "message": (
+            f"Cloudflare has {len(manifest) - len(needed_hashes)}/"
+            f"{len(manifest)} cached.  Uploading {len(needed_hashes)} new file(s)."
+        ),
+        "total_files": len(manifest),
+        "cached": len(manifest) - len(needed_hashes),
+        "to_upload": len(needed_hashes),
+    })
+
+    # ── Step 4: get a JWT and upload missing files (parallel-safe since
+    #            it's typically only a handful).
+    if needed_hashes:
+        jwt_resp = _requests.get(
+            f"{PROJECT_BASE}/upload-token",
+            headers=headers,
+            timeout=20,
+        )
+        jwt_resp.raise_for_status()
+        jwt = jwt_resp.json()["result"]["jwt"]
+
+        for idx, h in enumerate(needed_hashes, 1):
+            path = hash_to_path[h]
+            rel = path.relative_to(gallery_root)
+            size_mb = path.stat().st_size / 1024 / 1024
+            ct = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+            contents = path.read_bytes()
+            payload = [{
+                "key": h,
+                "value": base64.b64encode(contents).decode("ascii"),
+                "metadata": {"contentType": ct},
+                "base64": True,
+            }]
+            _emit({
+                "phase": "uploading",
+                "current": idx,
+                "total": len(needed_hashes),
+                "filename": str(rel),
+                "size_mb": size_mb,
+            })
+            last_exc: Exception | None = None
+            for attempt in range(1, 6):
+                try:
+                    r = _requests.post(
+                        f"{CF_BASE}/pages/assets/upload",
+                        headers={
+                            "Authorization": f"Bearer {jwt}",
+                            "Content-Type": "application/json",
+                        },
+                        data=json.dumps(payload).encode("utf-8"),
+                        timeout=600,
+                    )
+                    if r.status_code == 200:
+                        print(
+                            f"[smart-deploy] [{idx}/{len(needed_hashes)}] "
+                            f"{rel} ({size_mb:.1f} MB) ✓",
+                            flush=True,
+                        )
+                        last_exc = None
+                        break
+                    if r.status_code in (401, 403):
+                        # JWT expired — refresh and retry
+                        jwt_resp = _requests.get(
+                            f"{PROJECT_BASE}/upload-token",
+                            headers=headers, timeout=20,
+                        )
+                        jwt = jwt_resp.json()["result"]["jwt"]
+                        last_exc = RuntimeError(f"HTTP {r.status_code}")
+                        continue
+                    last_exc = RuntimeError(
+                        f"HTTP {r.status_code}: {r.text[:300]}"
+                    )
+                except Exception as exc:
+                    last_exc = exc
+                _time.sleep(4 * attempt)
+            if last_exc is not None:
+                raise ARPublishError(
+                    f"[smart-deploy] upload failed for {rel} after 5 attempts. "
+                    f"Last error: {last_exc}"
+                )
+    else:
+        print("[smart-deploy] Nothing new to upload — Cloudflare has everything.",
+              flush=True)
+
+    # ── Step 5: POST deployment-create with the full manifest
+    _emit({"phase": "creating_deployment",
+           "message": "Registering deployment with Cloudflare…"})
+    files_payload: list[tuple] = [
+        ("manifest", (None, json.dumps(manifest), "application/json")),
+    ]
+    for fname, content in special_files.items():
+        files_payload.append(
+            (fname, (fname, content, "application/octet-stream"))
+        )
+
+    deploy_resp = _requests.post(
+        f"{PROJECT_BASE}/deployments",
+        headers={"Authorization": f"Bearer {api_token}"},
+        files=files_payload,
+        data={"branch": branch, "commit_dirty": "true"},
+        timeout=300,
+    )
+    if deploy_resp.status_code != 200:
+        raise ARPublishError(
+            f"[smart-deploy] deployment-create failed: "
+            f"HTTP {deploy_resp.status_code} — {deploy_resp.text[:600]}"
+        )
+    deployment = deploy_resp.json().get("result", {})
+    deployment_url = (deployment.get("url") or "").rstrip("/.,;)")
+    if not deployment_url:
+        deployment_url = f"https://{project_name}.pages.dev"
+
+    print(
+        f"[smart-deploy] ✅ Deployment created: {deployment_url}",
+        flush=True,
+    )
+    _emit({"phase": "done", "message": f"Deploy complete: {deployment_url}"})
+
+    return {
+        "deployment_url": deployment_url,
+        "deployment_id": deployment.get("id", ""),
+    }
+
+
 def deploy_gallery(
     cloudflare_project: str | None = None,
     wrangler_bin: str | None = None,
     branch: str = "main",
+    *,
+    line: str | None = None,
 ) -> str:
-    """Deploy the gallery folder to Cloudflare Pages.
+    """Deploy a line's gallery folder to its Cloudflare Pages project.
 
-    Mirrors :func:`deploy_ar_experience` but targets the shared
-    ``vizualizer-ar`` Pages project and returns the public URL (custom domain
-    if ``AR_PUBLIC_DOMAIN`` is set, else the ``.pages.dev`` alias).
+    Pass ``line=...`` to deploy that line's folder + project (recommended).
+    For backwards compat, ``cloudflare_project`` overrides; ``None`` falls
+    back to the legacy combined gallery.
+
+    Returns the public URL (line's subdomain).
     """
-    if not gallery_index_html_path().exists():
+    # Resolve which gallery folder + project + URL this deploy targets.
+    gallery_dir = gallery_root_for(line)
+    default_project = cf_project_for(line)
+
+    if not (gallery_dir / INDEX_FILENAME).exists():
         raise ARPublishError(
             "Gallery has not been built yet — add at least one postcard first."
         )
 
-    ensure_gallery_assets_fit_cloudflare_pages()
+    ensure_gallery_assets_fit_cloudflare_pages(root=gallery_dir)
 
     wrangler_cmd = _resolve_wrangler_cmd(wrangler_bin)
-    project_name = slugify(cloudflare_project or GALLERY_PROJECT_NAME)
+    project_name = slugify(cloudflare_project or default_project)
 
     if not _pages_project_exists(project_name, wrangler_cmd):
         _create_pages_project(project_name, branch, wrangler_cmd)
+
+    # ─── PRIMARY: smart pure-Python deploy ────────────────────────────────
+    # Uses Cloudflare's content-addressed storage to avoid re-uploading
+    # files from past deployments.  Typical "add one sticker" change uploads
+    # ~5 files in ~15 seconds instead of wrangler's ~310 files / 15+ min.
+    account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    api_token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+    if account_id and api_token:
+        try:
+            result = _python_pages_smart_deploy(
+                gallery_dir,
+                project_name,
+                account_id,
+                api_token,
+                branch=branch,
+            )
+            deployment_url = result["deployment_url"]
+            public_url = public_url_for(line) if line else resolve_public_base_url(project_name)
+            (gallery_dir / ".deploy_state.json").write_text(
+                json.dumps({
+                    "public_url": public_url,
+                    "deployment_url": deployment_url,
+                    "cloudflare_project": project_name,
+                    "deployment_id": result.get("deployment_id", ""),
+                    "line": line,
+                    "path": "smart",
+                }, indent=2),
+                encoding="utf-8",
+            )
+            return public_url
+        except ARPublishError as exc:
+            print(
+                f"[deploy_gallery] smart-deploy failed: {exc}\n"
+                "Falling back to wrangler …",
+                flush=True,
+            )
+        except Exception as exc:
+            print(
+                f"[deploy_gallery] smart-deploy raised "
+                f"{type(exc).__name__}: {exc}\n"
+                "Falling back to wrangler …",
+                flush=True,
+            )
+
+    # ─── FALLBACK: wrangler (legacy, slow, but bulletproof) ───────────────
 
     cmd = [
         wrangler_cmd,
@@ -2578,34 +3088,48 @@ def save_finalized_pair(
         FINALIZED_FRONT_WIDTH_PX,
         FINALIZED_FRONT_HEIGHT_PX,
     )
-    sized_final_back = _resize_to_print_dims(
-        back_image,
-        FINALIZED_BACK_WIDTH_PX,
-        FINALIZED_BACK_HEIGHT_PX,
+    # Preserve alpha for stickers (transparent background printed on
+    # sticker stock).  Postcards are full-bleed RGB.  Detect by checking
+    # the source's mode + transparency info.
+    _front_has_alpha = (
+        sized_final_front.mode in ("RGBA", "LA")
+        or "transparency" in (getattr(sized_final_front, "info", None) or {})
     )
-
-    sized_final_front.convert("RGB").save(
+    _front_out_mode = "RGBA" if _front_has_alpha else "RGB"
+    sized_final_front.convert(_front_out_mode).save(
         front_path,
         format="TIFF",
         dpi=(target_dpi, target_dpi),
         compression="tiff_lzw",
     )
-    sized_final_back.convert("RGB").save(
-        back_path,
-        format="TIFF",
-        dpi=(target_dpi, target_dpi),
-        compression="tiff_lzw",
-    )
     paths["front_path"] = str(front_path.resolve())
-    paths["back_path"] = str(back_path.resolve())
+
+    # Back is OPTIONAL — stickers don't have one.  Skip the back-side TIFF
+    # entirely when no back_image is provided so save_finalized_pair() works
+    # for both postcards (two-sided) and stickers (one-sided).
+    sized_final_back = None
+    if back_image is not None:
+        sized_final_back = _resize_to_print_dims(
+            back_image,
+            FINALIZED_BACK_WIDTH_PX,
+            FINALIZED_BACK_HEIGHT_PX,
+        )
+        sized_final_back.convert("RGB").save(
+            back_path,
+            format="TIFF",
+            dpi=(target_dpi, target_dpi),
+            compression="tiff_lzw",
+        )
+        paths["back_path"] = str(back_path.resolve())
 
     payload: dict[str, Any] = {
         "slug": clean_slug,
         **{k: v for k, v in paths.items() if k != "dir"},
         "front_size_px": list(sized_final_front.size),
-        "back_size_px": list(sized_final_back.size),
         "dpi": target_dpi,
     }
+    if sized_final_back is not None:
+        payload["back_size_px"] = list(sized_final_back.size)
     if metadata:
         payload["inputs"] = metadata
     meta_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")

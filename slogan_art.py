@@ -491,6 +491,13 @@ def compose_slogan_on_front(
     placement: SloganPlacementSettings | None = None,
     movement_bounds: tuple[int, int, int, int] | None = None,
 ) -> Image.Image:
+    # Preserve alpha when the base already has it (stickers come in as
+    # RGBA with a transparent backdrop and must stay transparent through
+    # this composite — collapsing to RGB at the end would flatten the
+    # transparent pixels onto BLACK).
+    base_has_alpha = base_image.mode in ("RGBA", "LA") or (
+        base_image.mode == "P" and "transparency" in base_image.info
+    )
     canvas = base_image.convert("RGBA")
     safe_box = get_front_slogan_safe_box(plan)
     resolved_movement_bounds = movement_bounds or (
@@ -512,7 +519,7 @@ def compose_slogan_on_front(
         movement_bounds=resolved_movement_bounds,
     )
     alpha_composite_unbounded(canvas, prepared_art, (paste_x, paste_y))
-    return canvas.convert("RGB")
+    return canvas if base_has_alpha else canvas.convert("RGB")
 
 
 def get_front_slogan_safe_box(

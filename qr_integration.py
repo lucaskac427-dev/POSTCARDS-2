@@ -26,6 +26,19 @@ QR_TEMPLATE_FRAME_INDEX = 1
 QR_TEMPLATE_QR_BOX_RATIO = (0.278, 0.288, 0.722, 0.728)
 QR_TEMPLATE_QR_VERTICAL_NUDGE_RATIO = -0.004
 
+# Sticker variant — pre-rendered PNG containing the exact "STICKERS
+# COME TO LIFE" text the user supplied as reference.  Using this PNG
+# directly (rather than synthesising curved text at runtime) guarantees
+# the typography matches the reference one-for-one; the auto-recolour
+# pipeline still tints the three ribbons to match the artwork palette
+# the same way it does for the postcard PSD.
+STICKER_QR_TEMPLATE_PATH = (
+    Path(__file__).resolve().parent
+    / "assets"
+    / "qr_templates"
+    / "sticker_scan_watch_template.png"
+)
+
 
 @dataclass(frozen=True)
 class QRPlacementResult:
@@ -47,8 +60,22 @@ def render_qr_integrated_front(
     position_offset_x_px: int = 0,
     position_offset_y_px: int = 0,
     bottom_text: str = "",
+    surface_label: str | None = None,
 ) -> tuple[Image.Image, QRPlacementResult]:
-    """Render a local QR badge on top of a finished front postcard image."""
+    """Render a local QR badge on top of a finished front postcard image.
+
+    ``surface_label`` swaps the curved word at the bottom of the badge
+    ("POSTCARDS COME TO LIFE") for an arbitrary product noun — pass
+    ``"STICKERS"`` for sticker products so the printed badge reads
+    ``STICKERS COME TO LIFE``.  ``None`` (default) keeps the baked-in
+    PSD text untouched.
+    """
+    # Preserve alpha when the base already has it (stickers come in as
+    # RGBA with a transparent backdrop and need to stay transparent so
+    # the printed sticker is die-cut, not a rectangular slab).
+    base_has_alpha = base_image.mode in ("RGBA", "LA") or (
+        base_image.mode == "P" and "transparency" in base_image.info
+    )
     canvas = base_image.convert("RGBA")
     normalized_palette = _normalize_palette(palette)
     badge_size = _compute_badge_size(canvas.size, badge_scale_pct)
@@ -58,6 +85,7 @@ def render_qr_integrated_front(
         size_px=badge_size,
         qr_scale_pct=qr_scale_pct,
         bottom_text=bottom_text,
+        surface_label=surface_label,
     )
     placement = choose_qr_placement(
         canvas.convert("RGB"),
@@ -72,7 +100,7 @@ def render_qr_integrated_front(
         position_offset_y_px,
     )
     _safe_alpha_composite(canvas, badge, (placement.box[0], placement.box[1]))
-    return canvas.convert("RGB"), placement
+    return (canvas if base_has_alpha else canvas.convert("RGB")), placement
 
 
 def create_test_qr_image(seed_text: str = "postcard-tool") -> Image.Image:
@@ -129,12 +157,19 @@ def render_scan_watch_badge(
     size_px: int,
     qr_scale_pct: int = 100,
     bottom_text: str = "",
+    surface_label: str | None = None,
 ) -> Image.Image:
     """Create a color-matched QR badge from the PSD template."""
     _ = bottom_text
     size_px = max(120, int(size_px))
     try:
-        return _render_psd_template_badge(qr_image, palette, size_px, qr_scale_pct)
+        return _render_psd_template_badge(
+            qr_image,
+            palette,
+            size_px,
+            qr_scale_pct,
+            surface_label=surface_label,
+        )
     except Exception:
         return _render_fallback_scan_watch_badge(qr_image, palette, size_px, qr_scale_pct)
 
@@ -144,12 +179,33 @@ def _render_psd_template_badge(
     palette: tuple[str, str, str],
     size_px: int,
     qr_scale_pct: int,
+    surface_label: str | None = None,
 ) -> Image.Image:
-    template = _load_scan_watch_template()
+    # Sticker badges load a separate PNG variant of the scan-watch
+    # template that ships with "STICKERS COME TO LIFE" and "SCAN &
+    # WATCH" already baked into the artwork in the exact typography
+    # the reference image specifies.  For stickers we therefore use a
+    # palette-blend recolour that maps every source pixel onto a
+    # weighted mix of the two nearest canonical anchor colours
+    # (black / white / red / green / yellow), preserving anti-aliased
+    # edges cleanly so the recoloured badge is a pixel-faithful
+    # recolour of the reference rather than a posterised approximation
+    # or a runtime-redrawn approximation.
+    use_sticker_template = (
+        surface_label
+        and str(surface_label).strip().upper() == "STICKERS"
+        and STICKER_QR_TEMPLATE_PATH.exists()
+    )
+    template = _load_scan_watch_template(
+        "sticker" if use_sticker_template else "postcard"
+    )
     color_1, color_2, color_3 = [_hex_to_rgb(color) for color in _normalize_palette(palette)]
     colors = (color_1, color_2, color_3)
     outline_color = _choose_outline_color(colors)
-    recolored = _recolor_scan_watch_template(template, colors, outline_color)
+    if use_sticker_template:
+        recolored = _recolor_sticker_template(template, colors, outline_color)
+    else:
+        recolored = _recolor_scan_watch_template(template, colors, outline_color)
 
     qr_box = _scale_qr_box(recolored.size)
     qr_padding = max(2, int(min(recolored.size) * 0.006))
@@ -173,6 +229,12 @@ def _render_psd_template_badge(
     # ``_safe_alpha_composite`` handles over-sized / negative placements so
     # users can push the QR scale well past the holder without crashing.
     _safe_alpha_composite(recolored, qr_square, (qr_x, qr_y))
+    if use_sticker_template:
+        # Wrap the sticker badge in a smooth circular black bleed so
+        # the outermost silhouette reads as a clean die-cut circle
+        # instead of the jagged sawtooth tips.  Matches how the rest
+        # of the sticker line uses a thin black outline.
+        recolored = _wrap_with_circle_bleed(recolored)
     return recolored.resize((size_px, size_px), Image.Resampling.LANCZOS)
 
 
@@ -388,6 +450,83 @@ def _safe_alpha_composite(
     canvas.paste(visible_overlay, (visible_left, visible_top), visible_overlay)
 
 
+def _wrap_with_circle_bleed(
+    badge: Image.Image,
+    *,
+    bleed_ratio: float = 0.018,
+    supersample: int = 4,
+) -> Image.Image:
+    """Wrap the sticker badge in a smooth circular black bleed.
+
+    The sticker template's outermost silhouette is a sawtooth star,
+    which reads as jagged at every scale because the points and
+    valleys never form a true circle.  This helper renders a filled
+    black disc behind the badge at a supersampled resolution, then
+    downsamples so the outer edge is a clean anti-aliased circle.
+
+    The disc's radius is sized to fully encompass the badge's
+    outermost sawtooth tips and is then expanded by ``bleed_ratio``
+    (a fraction of the badge diameter) so a thin black ring is
+    visible past the tips — matching the die-cut outline used by
+    the rest of the sticker line.
+
+    Returns an RGBA image slightly larger than the input (the extra
+    ``bleed`` is added on every side) so the final resize step
+    preserves the bleed in the output.
+    """
+    badge_rgba = badge.convert("RGBA")
+    width, height = badge_rgba.size
+    diameter = min(width, height)
+    ss = max(1, int(supersample))
+
+    # Measure the badge's actual outer radius — the maximum distance
+    # from the badge's geometric centre to any opaque pixel.  This
+    # is the radius the sawtooth tips actually reach, which we use
+    # as the inner edge of the bleed ring (so the bleed always
+    # surrounds the artwork, never crops it).
+    cx = (width - 1) / 2.0
+    cy = (height - 1) / 2.0
+    alpha = badge_rgba.split()[-1]
+    alpha_pixels = alpha.load()
+    max_r_sq = 0.0
+    for y in range(height):
+        for x in range(width):
+            if alpha_pixels[x, y] == 0:
+                continue
+            dx = x - cx
+            dy = y - cy
+            r_sq = dx * dx + dy * dy
+            if r_sq > max_r_sq:
+                max_r_sq = r_sq
+    badge_outer_r = math.sqrt(max_r_sq) if max_r_sq > 0 else (diameter / 2.0)
+
+    bleed_px = max(2, int(round(diameter * bleed_ratio)))
+    final_radius = badge_outer_r + bleed_px
+    pad = int(math.ceil(final_radius - min(cx, cy))) + 1
+    pad = max(pad, bleed_px)
+    new_w = width + 2 * pad
+    new_h = height + 2 * pad
+
+    # Render the circle at supersampled resolution for a crisp edge.
+    big_w = new_w * ss
+    big_h = new_h * ss
+    canvas = Image.new("RGBA", (big_w, big_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    big_cx = big_w / 2.0
+    big_cy = big_h / 2.0
+    big_r = final_radius * ss
+    draw.ellipse(
+        (big_cx - big_r, big_cy - big_r, big_cx + big_r, big_cy + big_r),
+        fill=(0, 0, 0, 255),
+    )
+    # Composite the badge in the centre of the new canvas.
+    badge_big = badge_rgba.resize((width * ss, height * ss), Image.Resampling.LANCZOS)
+    paste_x = (big_w - badge_big.width) // 2
+    paste_y = (big_h - badge_big.height) // 2
+    canvas.alpha_composite(badge_big, (paste_x, paste_y))
+    return canvas.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+
 def _compute_badge_size(image_size: tuple[int, int], badge_scale_pct: int) -> int:
     width, height = image_size
     normalized_scale = max(8.0, float(badge_scale_pct))
@@ -405,8 +544,30 @@ def _compute_inner_qr_size(base_size: int, qr_scale_pct: int) -> int:
     return max(24, int(round(base_size * normalized_scale)))
 
 
-@lru_cache(maxsize=1)
-def _load_scan_watch_template() -> Image.Image:
+@lru_cache(maxsize=2)
+def _load_scan_watch_template(surface_kind: str = "postcard") -> Image.Image:
+    """Load the scan-watch badge template for a given surface.
+
+    ``surface_kind`` controls which source asset is loaded:
+      * ``"postcard"`` (default) → the layered PSD whose bottom ribbon
+        reads "POSTCARDS COME TO LIFE".
+      * ``"sticker"`` → the pre-rendered PNG variant whose bottom
+        ribbon reads "STICKERS COME TO LIFE", supplied as the reference
+        the sticker QR badge should match one-for-one.
+
+    Both templates are returned with transparent backgrounds, cropped
+    to their visible content bbox so the recolour pipeline operates on
+    pixel coordinates that align with the badge geometry constants
+    (``QR_TEMPLATE_QR_BOX_RATIO`` etc.).
+    """
+    if surface_kind == "sticker" and STICKER_QR_TEMPLATE_PATH.exists():
+        with Image.open(STICKER_QR_TEMPLATE_PATH) as template_file:
+            template = template_file.convert("RGBA")
+        bbox = template.getbbox()
+        if bbox:
+            return template.crop(bbox)
+        return template
+
     with Image.open(QR_TEMPLATE_PATH) as template_file:
         try:
             template_file.seek(QR_TEMPLATE_FRAME_INDEX)
@@ -428,6 +589,107 @@ def _scale_qr_box(template_size: tuple[int, int]) -> tuple[int, int, int, int]:
         int(round(width * right)),
         int(round(height * bottom)),
     )
+
+
+def _recolor_sticker_template(
+    template: Image.Image,
+    colors: tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]],
+    outline_color: tuple[int, int, int],
+) -> Image.Image:
+    """Recolour the sticker badge template by anchor-blend mapping.
+
+    The sticker template ships with five canonical pixel colours —
+    black (text outlines), white (white text + QR holder), red (top
+    sawtooth ribbon), green (centre disc) and yellow (bottom band).
+    For each opaque source pixel we find the two nearest anchors and
+    output a weighted mix of their *target* colours, where weights
+    are based on the pixel's distance to each anchor.  This preserves
+    the source artwork's anti-aliased edges cleanly — every halo
+    pixel that previously fell through the postcard recolour's
+    zone-based ``else: unchanged`` branch now resolves to a clean
+    blend of its two nearest target colours, so the recoloured badge
+    looks like a true colour swap of the reference image instead of
+    a noisy approximation.
+
+    Mapping:
+      * black anchor   → ``outline_color``
+      * white anchor   → white (kept unchanged so QR holder + white
+                          text contrast both stay readable)
+      * red anchor     → top band colour from
+                          :func:`_assign_template_colors`
+      * green anchor   → centre disc colour
+      * yellow anchor  → bottom band colour
+    """
+    top_color, center_color, bottom_color = _assign_template_colors(colors)
+    anchors: list[tuple[tuple[int, int, int], tuple[int, int, int]]] = [
+        ((0, 0, 0), outline_color),
+        ((255, 255, 255), (255, 255, 255)),
+        ((228, 69, 66), top_color),
+        ((40, 148, 80), center_color),
+        ((255, 240, 115), bottom_color),
+    ]
+
+    source = template.convert("RGBA")
+    width, height = source.size
+    output = Image.new("RGBA", source.size, (0, 0, 0, 0))
+    source_pixels = source.load()
+    output_pixels = output.load()
+
+    for y in range(height):
+        for x in range(width):
+            r, g, b, alpha = source_pixels[x, y]
+            if alpha == 0:
+                continue
+
+            nearest_idx = -1
+            nearest_dist_sq = -1
+            second_idx = -1
+            second_dist_sq = -1
+            for idx, (anchor_rgb, _target) in enumerate(anchors):
+                dr = r - anchor_rgb[0]
+                dg = g - anchor_rgb[1]
+                db = b - anchor_rgb[2]
+                d_sq = dr * dr + dg * dg + db * db
+                if nearest_idx == -1 or d_sq < nearest_dist_sq:
+                    second_idx = nearest_idx
+                    second_dist_sq = nearest_dist_sq
+                    nearest_idx = idx
+                    nearest_dist_sq = d_sq
+                elif second_idx == -1 or d_sq < second_dist_sq:
+                    second_idx = idx
+                    second_dist_sq = d_sq
+
+            if nearest_dist_sq == 0 or second_idx == -1:
+                target = anchors[nearest_idx][1]
+                output_pixels[x, y] = (target[0], target[1], target[2], alpha)
+                continue
+
+            # Inverse-distance blend between the two nearest anchors.
+            # ``d1`` and ``d2`` are euclidean distances to the
+            # nearest / second-nearest anchors; weights are based on
+            # the *other* distance so a pixel closer to anchor 1
+            # leans more on its target colour.
+            d1 = math.sqrt(nearest_dist_sq)
+            d2 = math.sqrt(second_dist_sq)
+            total = d1 + d2
+            if total <= 0:
+                target = anchors[nearest_idx][1]
+                output_pixels[x, y] = (target[0], target[1], target[2], alpha)
+                continue
+            w1 = d2 / total
+            w2 = d1 / total
+            t1 = anchors[nearest_idx][1]
+            t2 = anchors[second_idx][1]
+            blended_r = int(round(w1 * t1[0] + w2 * t2[0]))
+            blended_g = int(round(w1 * t1[1] + w2 * t2[1]))
+            blended_b = int(round(w1 * t1[2] + w2 * t2[2]))
+            output_pixels[x, y] = (
+                max(0, min(255, blended_r)),
+                max(0, min(255, blended_g)),
+                max(0, min(255, blended_b)),
+                alpha,
+            )
+    return output
 
 
 def _recolor_scan_watch_template(
@@ -620,6 +882,381 @@ def _draw_sawtooth_disc(
             )
         )
     draw.polygon(points, fill=fill)
+
+
+# Geometry of the bottom yellow ribbon in the scan-watch PSD template,
+# measured from the bbox-cropped template (the badge fills ~the whole
+# canvas).  Centre is at (0.5, 0.5).  These ratios were calibrated by
+# sampling the rendered template — see ``_replace_bottom_arc_text``.
+_BOTTOM_ARC_INNER_RADIUS_RATIO = 0.295
+_BOTTOM_ARC_OUTER_RADIUS_RATIO = 0.46
+# Position the **baseline** of the curved text at this radius — letters
+# extend INWARD from the baseline (their tops point toward the badge
+# centre) so their visible mass sits between the inner ribbon edge and
+# ``_BOTTOM_ARC_BASELINE_RADIUS``.  This is the same orientation the
+# baked PSD lettering uses: baseline on the OUTER side of the band,
+# ascenders reaching toward the green centre disc.
+_BOTTOM_ARC_BASELINE_RADIUS_RATIO = 0.405
+_BOTTOM_ARC_START_ANGLE_DEG = 148.0
+_BOTTOM_ARC_END_ANGLE_DEG = 32.0
+_BOTTOM_ARC_ERASE_ANGLE_LO_DEG = 12.0
+_BOTTOM_ARC_ERASE_ANGLE_HI_DEG = 168.0
+# Glyph cap height as a fraction of the badge's smaller side.  Tuned to
+# match the visual weight of the baked-in PSD lettering.
+_BOTTOM_ARC_FONT_HEIGHT_RATIO = 0.072
+# Supersample factor for the per-glyph render → rotate → downsample
+# pipeline.  Higher values produce crisper rotated glyphs at the cost of
+# slightly more memory and CPU per badge.
+_BOTTOM_ARC_SUPERSAMPLE = 4
+
+
+def _replace_bottom_arc_text(
+    template: Image.Image,
+    *,
+    outline_color: tuple[int, int, int],
+    band_color: tuple[int, int, int],
+    new_text: str,
+) -> Image.Image:
+    """Repaint the bottom yellow ribbon's curved text on the scan-watch
+    badge with ``new_text``.
+
+    The PSD ships with "POSTCARDS COME TO LIFE" rasterised into the
+    ribbon.  This helper:
+      1. Erases the existing text by replacing outline-coloured pixels
+         inside the ribbon's radial annulus with the ribbon's fill.
+      2. Draws ``new_text`` along the same curve using a high-quality
+         supersampled arc-text renderer (see
+         :func:`_draw_curved_text_clean`) so the replacement is sharp,
+         consistently spaced, and visually matches the baked PSD text.
+
+    The ring-sector mask is constrained to the lower arc (atan2 angle
+    roughly 25°–155° in image-down coords) so the upper red "SCAN &
+    WATCH" ribbon is never touched.
+    """
+    if not new_text:
+        return template
+
+    canvas = template.convert("RGBA").copy()
+    width, height = canvas.size
+    cx = width / 2.0
+    cy = height / 2.0
+    min_side = float(min(width, height))
+    r_inner = min_side * _BOTTOM_ARC_INNER_RADIUS_RATIO
+    r_outer = min_side * _BOTTOM_ARC_OUTER_RADIUS_RATIO
+
+    # Step 1 — erase the baked-in text inside the ribbon's annulus.
+    pixels = canvas.load()
+    or_, og_, ob_ = outline_color
+    band_rgba = (*band_color, 255)
+    color_tolerance = 80
+    r_inner_sq = r_inner * r_inner
+    r_outer_sq = r_outer * r_outer
+    angle_lo = _BOTTOM_ARC_ERASE_ANGLE_LO_DEG
+    angle_hi = _BOTTOM_ARC_ERASE_ANGLE_HI_DEG
+    y_start = int(max(0, cy))
+    y_end = int(min(height, cy + r_outer + 2))
+    for y in range(y_start, y_end):
+        dy = y - cy
+        dy_sq = dy * dy
+        for x in range(width):
+            dx = x - cx
+            r_sq = dx * dx + dy_sq
+            if r_sq < r_inner_sq or r_sq > r_outer_sq:
+                continue
+            ang_deg = math.degrees(math.atan2(dy, dx))
+            if ang_deg < angle_lo or ang_deg > angle_hi:
+                continue
+            pr, pg, pb, pa = pixels[x, y]
+            if pa == 0:
+                continue
+            if (
+                abs(pr - or_) <= color_tolerance
+                and abs(pg - og_) <= color_tolerance
+                and abs(pb - ob_) <= color_tolerance
+            ):
+                pixels[x, y] = band_rgba
+
+    # Step 2 — draw the replacement text using the clean curved-text
+    # renderer.  Baseline radius is INNER side of the band so glyph
+    # cap-height extends outward into the ribbon, matching how the PSD
+    # original sits.
+    baseline_radius = min_side * _BOTTOM_ARC_BASELINE_RADIUS_RATIO
+    target_font_size = max(14, int(round(min_side * _BOTTOM_ARC_FONT_HEIGHT_RATIO)))
+    _draw_curved_text_clean(
+        canvas,
+        new_text.upper(),
+        center=(cx, cy),
+        baseline_radius=baseline_radius,
+        start_angle=_BOTTOM_ARC_START_ANGLE_DEG,
+        end_angle=_BOTTOM_ARC_END_ANGLE_DEG,
+        font_size=target_font_size,
+        fill=(*outline_color, 255),
+        supersample=_BOTTOM_ARC_SUPERSAMPLE,
+    )
+    return canvas
+
+
+def _repaint_sticker_bottom_text(
+    *,
+    source_template: Image.Image,
+    recolored: Image.Image,
+    band_color: tuple[int, int, int],
+    outline_color: tuple[int, int, int],
+    new_text: str,
+) -> Image.Image:
+    """Wipe the baked-in bottom-band lettering on the sticker badge and
+    redraw ``new_text`` cleanly along the same arc.
+
+    The sticker template PNG ships with "STICKERS COME TO LIFE"
+    rasterised into the lower yellow ribbon, but the source artwork
+    has soft anti-aliased halos around every letter.  When the auto-
+    recolour pipeline retints the ribbon, those halo pixels fall
+    outside every classification branch and stay as muddy olive
+    specks, which the user sees as "white areas all around" the
+    black text.
+
+    Solution: use the ORIGINAL untouched template's bottom-ring annulus
+    to identify every pixel that is NOT pure yellow (i.e., text + every
+    halo pixel around it), and on the RECOLOURED copy, overwrite those
+    pixels with the freshly chosen ``band_color`` — leaving a clean
+    band underneath.  Then draw the new word with the supersampled
+    curved-text renderer so the lettering is crisp and halo-free.
+
+    The mask is strictly confined to the lower arc sector, so the
+    upper "SCAN & WATCH" ribbon is never touched.
+    """
+    if not new_text:
+        return recolored
+
+    canvas = recolored.convert("RGBA").copy()
+    source = source_template.convert("RGBA")
+    width, height = canvas.size
+    if source.size != canvas.size:
+        source = source.resize(canvas.size, Image.Resampling.LANCZOS)
+
+    cx = width / 2.0
+    cy = height / 2.0
+    min_side = float(min(width, height))
+    r_inner = min_side * _BOTTOM_ARC_INNER_RADIUS_RATIO
+    r_outer = min_side * _BOTTOM_ARC_OUTER_RADIUS_RATIO
+    r_inner_sq = r_inner * r_inner
+    r_outer_sq = r_outer * r_outer
+    angle_lo = _BOTTOM_ARC_ERASE_ANGLE_LO_DEG
+    angle_hi = _BOTTOM_ARC_ERASE_ANGLE_HI_DEG
+
+    source_pixels = source.load()
+    canvas_pixels = canvas.load()
+    band_rgba = (*band_color, 255)
+
+    # Reference yellow used in the sticker template's bottom band —
+    # measured from the source PNG.  Anti-aliased text halos sit far
+    # enough from this reference for a generous distance threshold to
+    # cleanly separate them from band fill.
+    yellow_ref = (255, 240, 115)
+    yr, yg, yb = yellow_ref
+    # Squared euclidean distance threshold.  ~110² covers everything
+    # from pure black text (dist ≈ 380) down through dark-olive halo
+    # pixels (dist ≈ 110) while leaving honest yellow-band pixels
+    # (dist < 60) untouched.
+    distance_threshold_sq = 110 * 110
+
+    y_start = int(max(0, cy))
+    y_end = int(min(height, cy + r_outer + 2))
+    for y in range(y_start, y_end):
+        dy = y - cy
+        dy_sq = dy * dy
+        for x in range(width):
+            dx = x - cx
+            r_sq = dx * dx + dy_sq
+            if r_sq < r_inner_sq or r_sq > r_outer_sq:
+                continue
+            ang_deg = math.degrees(math.atan2(dy, dx))
+            if ang_deg < angle_lo or ang_deg > angle_hi:
+                continue
+            sr, sg, sb, sa = source_pixels[x, y]
+            if sa == 0:
+                continue
+            dr = sr - yr
+            dg = sg - yg
+            db = sb - yb
+            if (dr * dr + dg * dg + db * db) > distance_threshold_sq:
+                canvas_pixels[x, y] = band_rgba
+
+    baseline_radius = min_side * _BOTTOM_ARC_BASELINE_RADIUS_RATIO
+    target_font_size = max(14, int(round(min_side * _BOTTOM_ARC_FONT_HEIGHT_RATIO)))
+    _draw_curved_text_clean(
+        canvas,
+        new_text.upper(),
+        center=(cx, cy),
+        baseline_radius=baseline_radius,
+        start_angle=_BOTTOM_ARC_START_ANGLE_DEG,
+        end_angle=_BOTTOM_ARC_END_ANGLE_DEG,
+        font_size=target_font_size,
+        fill=(*outline_color, 255),
+        supersample=_BOTTOM_ARC_SUPERSAMPLE,
+    )
+    return canvas
+
+
+def _draw_curved_text_clean(
+    canvas: Image.Image,
+    text: str,
+    *,
+    center: tuple[float, float],
+    baseline_radius: float,
+    start_angle: float,
+    end_angle: float,
+    font_size: int,
+    fill: tuple[int, int, int, int],
+    supersample: int = 4,
+) -> None:
+    """Render ``text`` along an arc with crisp, supersampled glyphs.
+
+    Unlike :func:`_draw_arc_text` (which rotates a small per-glyph layer
+    with BICUBIC interpolation — soft for rotated bold lettering), this
+    helper renders every glyph at ``supersample`` × the target size,
+    rotates the high-res glyph, then downsamples with LANCZOS so the
+    final composite has minimal rotation blur.
+
+    Glyphs are baseline-aligned: each glyph's baseline rests on the
+    circle of radius ``baseline_radius``, with ascenders extending
+    radially outward (toward the badge edge).  Letter spacing is
+    advance-width based with proportional kerning along the arc so the
+    text reads with even rhythm regardless of length.
+    """
+    cleaned = text.strip()
+    if not cleaned:
+        return
+    ss = max(1, int(supersample))
+    ss_font_size = max(8, int(font_size) * ss)
+    font = _load_bold_font(ss_font_size)
+
+    # Measure advance widths and ascent for baseline alignment.
+    measure_draw = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    ascent, descent = font.getmetrics() if hasattr(font, "getmetrics") else (ss_font_size, 0)
+    glyphs: list[tuple[str, float]] = []  # (char, advance_in_supersampled_px)
+    space_advance_px = max(
+        ss_font_size * 0.36,
+        float(measure_draw.textlength(" ", font=font))
+        if hasattr(measure_draw, "textlength")
+        else ss_font_size * 0.36,
+    )
+    for char in cleaned:
+        if char == " ":
+            glyphs.append((char, space_advance_px))
+            continue
+        try:
+            advance_px = float(measure_draw.textlength(char, font=font))
+        except Exception:
+            bbox = measure_draw.textbbox((0, 0), char, font=font)
+            advance_px = float(max(1, bbox[2] - bbox[0]))
+        glyphs.append((char, max(1.0, advance_px)))
+
+    # Convert each glyph's advance from supersampled pixels into degrees
+    # of arc.  Baseline radius (in supersampled units) determines the
+    # angular subtension of each letter so spacing reads evenly along
+    # the curve.
+    arc_radius_ss = baseline_radius * ss
+    advances_deg: list[float] = []
+    for _char, advance_px in glyphs:
+        advances_deg.append(math.degrees(advance_px / max(1.0, arc_radius_ss)))
+
+    requested_span = abs(end_angle - start_angle)
+    direction = 1.0 if end_angle >= start_angle else -1.0
+    total_advance = sum(advances_deg)
+
+    # If the natural advance exceeds the available arc, compress letter
+    # spacing uniformly so every character still fits.  If we have room
+    # to spare, distribute the surplus as even tracking between chars so
+    # the text is centred along the arc.
+    if total_advance > requested_span and total_advance > 0:
+        compression = requested_span / total_advance
+        advances_deg = [a * compression for a in advances_deg]
+        gap_deg = 0.0
+    elif len(glyphs) > 1 and total_advance < requested_span:
+        gap_deg = (requested_span - total_advance) / (len(glyphs) - 1)
+    else:
+        gap_deg = 0.0
+
+    # Compute the centre angle for each glyph along the arc.
+    glyph_angles: list[float] = []
+    cursor = float(start_angle)
+    for index, advance_deg in enumerate(advances_deg):
+        cursor += direction * (advance_deg / 2.0)
+        glyph_angles.append(cursor)
+        if index < len(glyphs) - 1:
+            cursor += direction * ((advance_deg / 2.0) + gap_deg)
+
+    cx, cy = center
+    # Glyph layer size: we always pad enough so that the baseline-centre
+    # of any character sits at the exact CENTRE of its own layer.  That
+    # way ``rotate(angle, expand=True)`` keeps the baseline-centre at
+    # the centre of the rotated bounding box, and we can paste with a
+    # simple (target - rotated_center) offset.
+    pad_ss = max(8, int(ss_font_size * 0.30))
+    max_glyph_advance = max((adv for _c, adv in glyphs), default=ss_font_size)
+    glyph_half_extent = max(ascent + descent, ss_font_size) + pad_ss
+    layer_side_ss = int(
+        math.ceil(2 * max(max_glyph_advance / 2 + pad_ss, glyph_half_extent))
+    )
+    # Ensure even — PIL ``expand=True`` rotation centres around (w/2,h/2).
+    if layer_side_ss % 2 == 1:
+        layer_side_ss += 1
+    half_ss = layer_side_ss / 2.0
+
+    for (char, advance_px), angle_deg in zip(glyphs, glyph_angles):
+        if char == " ":
+            continue
+
+        layer = Image.new("RGBA", (layer_side_ss, layer_side_ss), (0, 0, 0, 0))
+        layer_draw = ImageDraw.Draw(layer)
+        # Draw with anchor="ms" (middle-baseline) so the glyph's
+        # horizontal centre lands at x=half_ss and its baseline at
+        # y=half_ss.  This puts the baseline-centre exactly at the
+        # layer's geometric centre — the rotation pivot.
+        layer_draw.text(
+            (half_ss, half_ss),
+            char,
+            font=font,
+            fill=fill,
+            anchor="ms",
+        )
+
+        # PIL ``rotate(α)`` is CCW math-wise (which visually appears CW
+        # in y-down image space).  We want each glyph at angle θ along
+        # the bottom arc to have its TOP pointing radially INWARD —
+        # i.e., toward the badge centre — matching the baked PSD text
+        # where letters sit on the outer ring with caps reaching toward
+        # the green centre disc.  Solving the rotation matrix gives
+        # ``pil_rotation = θ − 90``: 0° at θ=90 (upright at bottom),
+        # +62° at θ=152 (top points up-and-toward-centre at lower
+        # left), −62° at θ=28 (top points up-and-toward-centre at
+        # lower right).
+        pil_rotation = angle_deg - 90.0
+        rotated = layer.rotate(
+            pil_rotation,
+            resample=Image.Resampling.BICUBIC,
+            expand=True,
+        )
+
+        # After ``expand=True`` the baseline-centre is at the centre of
+        # the rotated image.  Downsample with LANCZOS for crisp edges.
+        target_w = max(1, int(round(rotated.width / ss)))
+        target_h = max(1, int(round(rotated.height / ss)))
+        downsampled = rotated.resize(
+            (target_w, target_h), Image.Resampling.LANCZOS
+        )
+        rot_cx = downsampled.width / 2.0
+        rot_cy = downsampled.height / 2.0
+
+        # Position the glyph so its baseline-centre lands on the arc at
+        # the glyph's centre angle.
+        radians = math.radians(angle_deg)
+        target_x = cx + math.cos(radians) * baseline_radius
+        target_y = cy + math.sin(radians) * baseline_radius
+        paste_x = int(round(target_x - rot_cx))
+        paste_y = int(round(target_y - rot_cy))
+        canvas.alpha_composite(downsampled, (paste_x, paste_y))
 
 
 def _draw_arc_text(

@@ -2,14 +2,24 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>Vizualizer AR Plane Editor</title>
+<title>JARVIS Studio · AR Plane Editor</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
 <style>
   html, body {
     width: 100%; height: 100%; margin: 0; padding: 0;
-    background: #0b0d14;
+    background: #050810;
     overflow: hidden;
-    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', sans-serif;
-    color: #e8eaf2;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    color: #E2E8F0;
+  }
+  .pill button, #readout, #targetSel, #modeBar, #actions {
+    font-family: 'JetBrains Mono', ui-monospace, monospace !important;
+  }
+  .pill button {
+    text-transform: uppercase !important;
+    letter-spacing: 0.15em !important;
   }
   /* Soft vignette + corner auroras over the entire editor. Non-interactive. */
   body::before {
@@ -18,8 +28,8 @@
     pointer-events: none;
     z-index: 1;
     background:
-      radial-gradient(1200px 900px at 15% -10%, rgba(124, 92, 255, 0.22), transparent 60%),
-      radial-gradient(1000px 800px at 110% 120%, rgba(46, 203, 255, 0.18), transparent 55%),
+      radial-gradient(1200px 900px at 15% -10%, rgba(103, 232, 249, 0.22), transparent 60%),
+      radial-gradient(1000px 800px at 110% 120%, rgba(34, 211, 238, 0.18), transparent 55%),
       radial-gradient(1600px 1100px at 50% 50%, transparent 40%, rgba(4, 5, 11, 0.55) 100%);
     mix-blend-mode: screen;
     opacity: 0.85;
@@ -40,8 +50,8 @@
     to   { opacity: 1; transform: translateX(-50%) translateY(0); }
   }
   @keyframes viz-glow-pulse {
-    0%, 100% { box-shadow: 0 0 0 1px rgba(124,92,255,0.55), 0 0 18px rgba(124,92,255,0.35); }
-    50%      { box-shadow: 0 0 0 1px rgba(255,110,196,0.65), 0 0 22px rgba(255,110,196,0.45); }
+    0%, 100% { box-shadow: 0 0 0 1px rgba(103,232,249,0.55), 0 0 18px rgba(103,232,249,0.35); }
+    50%      { box-shadow: 0 0 0 1px rgba(167,139,250,0.65), 0 0 22px rgba(167,139,250,0.45); }
   }
   .pill {
     position: absolute;
@@ -80,10 +90,10 @@
   }
   .pill button:active { transform: translateY(1px); }
   .pill button.active {
-    background: linear-gradient(135deg, #7c5cff, #ff6ec4);
+    background: linear-gradient(135deg, #67E8F9, #A78BFA);
     color: #fff;
     border-color: rgba(255,255,255,0.25);
-    box-shadow: 0 4px 14px rgba(124,92,255,0.45), inset 0 1px 0 rgba(255,255,255,0.3);
+    box-shadow: 0 4px 14px rgba(103,232,249,0.45), inset 0 1px 0 rgba(255,255,255,0.3);
   }
   .pill .sep { width: 1px; background: rgba(255,255,255,0.08); margin: 2px 2px; }
   #hint {
@@ -118,11 +128,12 @@
     animation: viz-chrome-in 0.36s cubic-bezier(.2,.9,.3,1.1) both;
   }
   #readout b {
-    background: linear-gradient(135deg,#ffd86b,#ff8c3b);
+    background: linear-gradient(135deg,#FFFFFF,#67E8F9);
     -webkit-background-clip: text;
             background-clip: text;
     color: transparent;
     font-weight: 700;
+    text-shadow: 0 0 12px rgba(103,232,249,0.3);
   }
   #readout .label {
     display: inline-block; width: 52px;
@@ -136,9 +147,12 @@
     position: absolute; inset: 0;
     display: none;
     align-items: center; justify-content: center;
-    background: rgba(8,9,16,0.92);
-    color: #ffb4b4;
-    font-size: 13px;
+    background: rgba(5,8,16,0.94);
+    color: #F87171;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 12px;
+    letter-spacing: 0.15em;
+    text-transform: uppercase;
     text-align: center;
     padding: 20px;
     z-index: 10;
@@ -171,7 +185,7 @@
       0 0 0 0.5px rgba(255,255,255,0.08) inset,
       0 1.5px 0 rgba(255,255,255,0.12) inset,
       0 -1.5px 0 rgba(255,255,255,0.04) inset,
-      0 0 60px rgba(124,92,255,0.18);
+      0 0 60px rgba(103,232,249,0.18);
     display: none;
     z-index: 20;
     animation: viz-phone-in 0.55s cubic-bezier(.2,.9,.3,1.1),
@@ -412,7 +426,7 @@
     position: absolute;
     top: 0; left: 0; right: 0;
     height: 1px;
-    background: linear-gradient(90deg, transparent, rgba(124,92,255,0.6), rgba(255,110,196,0.6), transparent);
+    background: linear-gradient(90deg, transparent, rgba(103,232,249,0.6), rgba(167,139,250,0.6), transparent);
     opacity: 0.8;
   }
   #chromaPanel .title {
@@ -453,7 +467,7 @@
   }
   #chromaPanel input[type="range"] {
     width: 100%;
-    accent-color: #7c5cff;
+    accent-color: #67E8F9;
     height: 4px;
   }
   #chromaPanel .val {
@@ -538,18 +552,18 @@
     padding: 9px 0;
     font-size: 11px;
     font-weight: 700;
-    background: linear-gradient(135deg,#7c5cff,#ff6ec4);
+    background: linear-gradient(135deg,#67E8F9,#A78BFA);
     color: #fff;
     border: 0;
     border-radius: 9px;
     cursor: pointer;
     letter-spacing: 0.05em;
     text-transform: uppercase;
-    box-shadow: 0 6px 16px rgba(124,92,255,0.4), inset 0 1px 0 rgba(255,255,255,0.3);
+    box-shadow: 0 6px 16px rgba(103,232,249,0.4), inset 0 1px 0 rgba(255,255,255,0.3);
     transition: transform 0.08s, box-shadow 0.15s;
   }
   #chromaPanel .playpause:hover {
-    box-shadow: 0 8px 22px rgba(124,92,255,0.55), inset 0 1px 0 rgba(255,255,255,0.35);
+    box-shadow: 0 8px 22px rgba(103,232,249,0.55), inset 0 1px 0 rgba(255,255,255,0.35);
   }
   #chromaPanel .playpause:active { transform: translateY(1px); }
   #chromaPanel .playpause.playing {
@@ -591,7 +605,7 @@
     position: absolute;
     top: 0; left: 0; right: 0;
     height: 1px;
-    background: linear-gradient(90deg, transparent, rgba(46,203,255,0.55), rgba(124,92,255,0.55), transparent);
+    background: linear-gradient(90deg, transparent, rgba(34,211,238,0.55), rgba(103,232,249,0.55), transparent);
     opacity: 0.8;
   }
   #transformPanel .title {
@@ -658,8 +672,8 @@
   }
   #transformPanel input[type="number"]:focus {
     outline: none;
-    border-color: rgba(124,92,255,0.6);
-    background: rgba(124,92,255,0.08);
+    border-color: rgba(103,232,249,0.6);
+    background: rgba(103,232,249,0.08);
   }
   #transformPanel input[type="number"]::-webkit-outer-spin-button,
   #transformPanel input[type="number"]::-webkit-inner-spin-button {
@@ -682,7 +696,7 @@
   }
   #transformPanel input[type="range"] {
     width: 100%;
-    accent-color: #7c5cff;
+    accent-color: #67E8F9;
     height: 4px;
   }
   #transformPanel .val {
@@ -709,8 +723,8 @@
     transition: background 0.15s, border-color 0.15s, color 0.15s;
   }
   #transformPanel .btn-row button:hover {
-    background: rgba(124,92,255,0.18);
-    border-color: rgba(124,92,255,0.5);
+    background: rgba(103,232,249,0.18);
+    border-color: rgba(103,232,249,0.5);
     color: #fff;
   }
   /* Custom scrollbar for the transform panel */
@@ -1251,8 +1265,8 @@ function makeStudioBackground() {
   g.fillRect(0, 0, w, h);
   // Faint secondary glow on the lower right
   const g2 = g.createRadialGradient(w * 0.88, h * 0.92, 10, w * 0.88, h * 0.92, w * 0.55);
-  g2.addColorStop(0, 'rgba(46, 203, 255, 0.18)');
-  g2.addColorStop(1, 'rgba(46, 203, 255, 0)');
+  g2.addColorStop(0, 'rgba(34, 211, 238, 0.18)');
+  g2.addColorStop(1, 'rgba(34, 211, 238, 0)');
   g.fillStyle = g2;
   g.fillRect(0, 0, w, h);
   const tex = new THREE.CanvasTexture(c);

@@ -26,5 +26,8 @@
     "@8thwall/engine-binary": "^1.0.0",
     "@8thwall/landing-page": "^1.0.0",
     "@8thwall/xrextras": "^1.0.0"
+  },
+  "volta": {
+    "node": "20.20.2"
   }
 }

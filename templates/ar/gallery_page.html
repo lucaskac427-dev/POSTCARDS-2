@@ -201,6 +201,28 @@
        halo + specular sweep + waterdrop ripple on hover.
        Respects prefers-reduced-motion.
        ═══════════════════════════════════════════════════════════════ */
+    /* ═══════════════════════════════════════════════════════════════════
+       JARVIS-style splash + boot sequence.
+       Replaces the previous Florida Sunset palette with a holographic
+       midnight aesthetic: perspective grid receding into infinity,
+       orbital ring system around a glowing core, particle drift,
+       scan-line sweep, gradient cyan→violet typography.
+       After "Start AR" tap, the splash hands off to a boot-sequence
+       overlay that runs status lines while the camera permission popup
+       resolves — so the user never sits on a black screen.
+       Respects prefers-reduced-motion.
+       ═══════════════════════════════════════════════════════════════════ */
+    :root {
+      --jv-cyan: #67E8F9;
+      --jv-cyan-soft: rgba(103,232,249,0.18);
+      --jv-cyan-hot: rgba(103,232,249,0.55);
+      --jv-violet: #A78BFA;
+      --jv-violet-soft: rgba(167,139,250,0.18);
+      --jv-pink: #F472B6;
+      --jv-bg-0: #050810;
+      --jv-bg-1: #0B1020;
+      --jv-bg-2: #141C30;
+    }
     #viz-start {
       position: fixed;
       inset: 0;
@@ -1034,6 +1056,457 @@
     #viz-empty.visible { display: flex; }
     #viz-empty h2 { font-size: 20px; margin: 0; font-weight: 600; }
     #viz-empty p  { font-size: 14px; opacity: 0.82; max-width: 340px; margin: 0; }
+
+    /* ═══════════════════════════════════════════════════════════════════
+       SUNSHINE SOUVENIR OVERRIDE LAYER
+       Replaces the original splash with a warm magical-vacation aesthetic.
+       Sunset gradient sky, drifting gold sparkles, soft palm silhouettes,
+       coral CTA, friendly playful typography.  The boot-sequence overlay
+       runs the same flow but in souvenir warmth (gold/coral/cream).
+       Respects prefers-reduced-motion.
+       ═══════════════════════════════════════════════════════════════════ */
+    @import url('https://fonts.googleapis.com/css2?family=Fraunces:wght@400;600;800;900&family=Outfit:wght@300;400;500;600;700&display=swap');
+
+    :root {
+      --ss-dusk:    #2A0E3E;
+      --ss-magenta: #C026D3;
+      --ss-coral:   #FB7185;
+      --ss-orange:  #FB923C;
+      --ss-gold:    #FCD34D;
+      --ss-cream:   #FFF7ED;
+      --ss-teal:    #14B8A6;
+      --ss-aqua:    #5EEAD4;
+    }
+
+    /* Hide every Florida-legacy element + any leftover JARVIS chrome. */
+    .fl-sun, .fl-rays, .fl-trail, .fl-clouds, .fl-grid,
+    .fl-flamingo, .fl-palms, .viz-waves, .viz-plankton,
+    .jv-floor, .jv-orbit, .jv-core, .jv-corners, .jv-hud-top {
+      display: none !important;
+    }
+
+    #viz-start {
+      background:
+        radial-gradient(ellipse at 50% 110%,
+          rgba(252, 211, 77, 0.55) 0%,
+          rgba(251, 146, 60, 0.40) 18%,
+          rgba(251, 113, 133, 0.30) 38%,
+          rgba(192, 38, 211, 0.20) 60%,
+          transparent 80%),
+        linear-gradient(180deg,
+          #2A0E3E 0%,
+          #5B1B6F 25%,
+          #C026D3 50%,
+          #FB7185 72%,
+          #FB923C 88%,
+          #FCD34D 100%) !important;
+      color: var(--ss-cream) !important;
+      font-family: 'Outfit', system-ui, sans-serif !important;
+      overflow: hidden !important;
+    }
+    #viz-start::before, #viz-start::after { content: none !important; }
+
+    /* ── Sun glow at horizon ── */
+    .ss-sun {
+      position: absolute; bottom: -180px; left: 50%;
+      transform: translateX(-50%);
+      width: 540px; height: 540px;
+      border-radius: 50%;
+      background: radial-gradient(circle,
+        rgba(255, 255, 230, 0.95) 0%,
+        rgba(252, 211, 77, 0.75) 18%,
+        rgba(251, 146, 60, 0.50) 36%,
+        rgba(251, 113, 133, 0.30) 60%,
+        transparent 78%);
+      filter: blur(2px);
+      animation: ssSunBreath 6s ease-in-out infinite;
+      pointer-events: none;
+      z-index: 0;
+    }
+    @keyframes ssSunBreath {
+      0%,100% { transform: translateX(-50%) scale(1);    opacity: 0.92; }
+      50%     { transform: translateX(-50%) scale(1.06); opacity: 1; }
+    }
+
+    /* ── Rotating ray fan behind the title (soft sunbeams) ── */
+    .ss-rays {
+      position: absolute; bottom: -60vh; left: 50%;
+      width: 200vmax; height: 200vmax;
+      transform: translateX(-50%);
+      background:
+        repeating-conic-gradient(
+          from 0deg at 50% 50%,
+          rgba(255, 240, 200, 0.10) 0deg 6deg,
+          transparent 6deg 18deg);
+      mix-blend-mode: screen;
+      animation: ssRays 60s linear infinite;
+      pointer-events: none;
+      z-index: 0;
+      opacity: 0.55;
+    }
+    @keyframes ssRays {
+      from { transform: translateX(-50%) rotate(0deg); }
+      to   { transform: translateX(-50%) rotate(360deg); }
+    }
+
+    /* ── Distant ocean horizon shimmer ── */
+    .ss-horizon {
+      position: absolute; bottom: 0; left: 0; right: 0;
+      height: 18vh;
+      background:
+        linear-gradient(to bottom,
+          rgba(251, 146, 60, 0.15) 0%,
+          rgba(94, 234, 212, 0.20) 60%,
+          rgba(20, 184, 166, 0.30) 100%);
+      mask-image: linear-gradient(to top, #000 0%, #000 60%, transparent 100%);
+      -webkit-mask-image: linear-gradient(to top, #000 0%, #000 60%, transparent 100%);
+      pointer-events: none;
+      z-index: 1;
+    }
+    .ss-horizon::after {
+      content: ''; position: absolute; inset: 0;
+      background:
+        repeating-linear-gradient(
+          to right,
+          transparent 0px,
+          rgba(255, 255, 255, 0.16) 1px,
+          transparent 3px,
+          transparent 14px);
+      animation: ssHorizonShimmer 8s linear infinite;
+    }
+    @keyframes ssHorizonShimmer {
+      from { background-position: 0 0; }
+      to   { background-position: 200px 0; }
+    }
+
+    /* ── Palm silhouettes (corners) ── */
+    .ss-palm {
+      position: absolute; bottom: 0;
+      width: 200px; height: 320px;
+      pointer-events: none;
+      z-index: 2;
+      opacity: 0.55;
+      filter: drop-shadow(0 -20px 60px rgba(192, 38, 211, 0.4));
+    }
+    .ss-palm.left  { left: -10px;  transform: scaleX(1); }
+    .ss-palm.right { right: -10px; transform: scaleX(-1); }
+
+    /* ── Drifting gold sparkles (replacing JARVIS particles) ── */
+    .ss-sparkles { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
+    .ss-sparkle {
+      position: absolute;
+      width: 4px; height: 4px;
+      border-radius: 50%;
+      background: radial-gradient(circle, #FFFAF0 0%, #FCD34D 40%, transparent 70%);
+      box-shadow: 0 0 8px rgba(252, 211, 77, 0.8);
+      opacity: 0;
+      animation: ssSparkleDrift linear infinite;
+    }
+    @keyframes ssSparkleDrift {
+      0%   { transform: translate3d(0, 0, 0) scale(0.6); opacity: 0; }
+      8%   { opacity: 1; }
+      50%  { transform: translate3d(8px, -50vh, 0) scale(1); }
+      92%  { opacity: 1; }
+      100% { transform: translate3d(-6px, -110vh, 0) scale(0.7); opacity: 0; }
+    }
+
+    /* ── Floating tropical icons (subtle background depth) ── */
+    .ss-icons { position: absolute; inset: 0; pointer-events: none; z-index: 1; }
+    .ss-icon {
+      position: absolute;
+      font-size: 24px;
+      opacity: 0.18;
+      animation: ssIconFloat ease-in-out infinite;
+      text-shadow: 0 0 16px rgba(255, 244, 200, 0.6);
+    }
+    @keyframes ssIconFloat {
+      0%,100% { transform: translateY(0) rotate(0deg); }
+      50%     { transform: translateY(-22px) rotate(8deg); }
+    }
+
+    /* ── Glassmorphism title card (warm, cream-tinted) ── */
+    .viz-start-inner {
+      position: relative !important;
+      z-index: 5 !important;
+      background: linear-gradient(135deg,
+        rgba(255, 247, 237, 0.18) 0%,
+        rgba(255, 247, 237, 0.10) 100%) !important;
+      backdrop-filter: blur(22px) saturate(1.6) !important;
+      -webkit-backdrop-filter: blur(22px) saturate(1.6) !important;
+      border: 1px solid rgba(255, 247, 237, 0.45) !important;
+      border-radius: 28px !important;
+      padding: 44px 48px 36px !important;
+      max-width: 460px !important;
+      box-shadow:
+        0 30px 80px rgba(74, 14, 78, 0.45),
+        0 0 0 1px rgba(255, 247, 237, 0.10),
+        0 0 80px rgba(252, 211, 77, 0.18) !important;
+      animation: ssCardEnter 0.95s cubic-bezier(0.16, 1, 0.3, 1) backwards !important;
+    }
+    @keyframes ssCardEnter {
+      from { opacity: 0; transform: translateY(28px) scale(0.94); filter: blur(8px); }
+      to   { opacity: 1; transform: translateY(0)    scale(1);    filter: blur(0); }
+    }
+    .viz-start-inner::before, .viz-start-inner::after { content: none !important; }
+
+    .viz-start-eyebrow {
+      display: inline-block !important;
+      font-family: 'Outfit', sans-serif !important;
+      font-size: 11px !important;
+      letter-spacing: 0.4em !important;
+      text-transform: uppercase !important;
+      color: rgba(255, 247, 237, 0.85) !important;
+      margin-bottom: 18px !important;
+      padding: 6px 14px !important;
+      border-radius: 999px !important;
+      background: linear-gradient(135deg, rgba(252,211,77,0.25), rgba(251,113,133,0.25)) !important;
+      border: 1px solid rgba(255, 247, 237, 0.4) !important;
+      text-shadow: 0 0 14px rgba(252, 211, 77, 0.5) !important;
+    }
+    .viz-start-eyebrow::before { content: "✨ "; margin-right: 4px; }
+
+    .viz-start-inner h1 {
+      font-family: 'Fraunces', serif !important;
+      font-weight: 900 !important;
+      font-style: italic !important;
+      font-size: clamp(36px, 7vw, 60px) !important;
+      line-height: 1.0 !important;
+      letter-spacing: -0.015em !important;
+      margin: 0 0 16px !important;
+      background: linear-gradient(135deg,
+        #FFF7ED 0%,
+        #FCD34D 30%,
+        #FB923C 60%,
+        #FB7185 100%) !important;
+      -webkit-background-clip: text !important;
+              background-clip: text !important;
+      color: transparent !important;
+      text-shadow: 0 0 40px rgba(252, 211, 77, 0.35) !important;
+    }
+    .viz-start-inner p {
+      color: rgba(255, 247, 237, 0.85) !important;
+      font-size: 16px !important;
+      line-height: 1.55 !important;
+      margin: 0 0 28px !important;
+      font-family: 'Outfit', sans-serif !important;
+      font-weight: 400 !important;
+    }
+
+    /* ── CTA button: coral → gold gradient, big pillowy glow ── */
+    #viz-start-btn,
+    #viz-start button {
+      display: inline-flex !important;
+      align-items: center !important; justify-content: center !important;
+      gap: 12px !important;
+      font-family: 'Outfit', sans-serif !important;
+      font-weight: 700 !important;
+      font-size: 17px !important;
+      letter-spacing: 0.04em !important;
+      padding: 18px 40px !important;
+      border-radius: 999px !important;
+      border: none !important;
+      background: linear-gradient(135deg, #FCD34D 0%, #FB923C 50%, #FB7185 100%) !important;
+      color: #2A0E3E !important;
+      cursor: pointer !important;
+      position: relative !important;
+      overflow: hidden !important;
+      box-shadow:
+        0 6px 24px rgba(251, 113, 133, 0.55),
+        0 14px 60px rgba(252, 211, 77, 0.35),
+        0 0 0 1px rgba(255, 255, 255, 0.28) inset !important;
+      transition: transform 0.2s cubic-bezier(0.16,1,0.3,1),
+                  box-shadow 0.2s ease !important;
+      animation: ssBtnPulse 2.6s ease-in-out infinite !important;
+    }
+    @keyframes ssBtnPulse {
+      0%,100% { box-shadow: 0 6px 24px rgba(251,113,133,0.55), 0 14px 60px rgba(252,211,77,0.35), 0 0 0 1px rgba(255,255,255,0.28) inset; }
+      50%     { box-shadow: 0 10px 40px rgba(251,113,133,0.75), 0 22px 90px rgba(252,211,77,0.55), 0 0 0 1px rgba(255,255,255,0.4) inset; }
+    }
+    #viz-start-btn:hover, #viz-start button:hover { transform: translateY(-2px) !important; }
+    #viz-start-btn:active, #viz-start button:active { transform: translateY(1px) scale(0.98) !important; }
+    .viz-ripple {
+      position: absolute !important;
+      inset: 0 !important;
+      background: linear-gradient(120deg, transparent 0%, rgba(255,255,255,0.65) 50%, transparent 100%) !important;
+      transform: translateX(-100%) !important;
+      animation: ssRipple 2.6s ease-in-out infinite !important;
+      pointer-events: none !important;
+    }
+    @keyframes ssRipple {
+      0%   { transform: translateX(-100%); }
+      50%  { transform: translateX(100%); }
+      100% { transform: translateX(100%); }
+    }
+    .viz-btn-arrow {
+      display: inline-block !important;
+      font-size: 18px !important;
+      transition: transform 0.2s ease !important;
+    }
+    #viz-start-btn:hover .viz-btn-arrow { transform: translateX(7px) !important; }
+
+    .viz-start-hint {
+      margin-top: 22px !important;
+      font-family: 'Outfit', sans-serif !important;
+      font-size: 12px !important;
+      letter-spacing: 0.15em !important;
+      color: rgba(255, 247, 237, 0.75) !important;
+    }
+    .viz-start-hint::before { content: "🌴 " !important; margin-right: 4px !important; }
+
+    /* ═══════════════════════════════════════════════════════════════════
+       BOOT SEQUENCE — same warm vacation vibe.  Sun gathering with
+       gold dust converging into the center, friendly status copy.
+       ═══════════════════════════════════════════════════════════════════ */
+    #viz-boot {
+      position: fixed; inset: 0;
+      z-index: 99998;
+      display: none;
+      flex-direction: column;
+      align-items: center; justify-content: center;
+      background:
+        radial-gradient(ellipse at 50% 40%, rgba(252,211,77,0.45) 0%, transparent 55%),
+        radial-gradient(ellipse at 50% 90%, rgba(251,113,133,0.30) 0%, transparent 60%),
+        linear-gradient(180deg, #2A0E3E 0%, #5B1B6F 30%, #C026D3 60%, #FB7185 100%);
+      pointer-events: auto;
+      color: var(--ss-cream);
+      font-family: 'Outfit', sans-serif;
+      overflow: hidden;
+    }
+    #viz-boot.visible { display: flex; animation: ssBootFadeIn 0.5s ease both; }
+    #viz-boot.fadeout { animation: ssBootFadeOut 0.55s ease forwards; }
+    @keyframes ssBootFadeIn  { from { opacity: 0; } to { opacity: 1; } }
+    @keyframes ssBootFadeOut { from { opacity: 1; } to { opacity: 0; pointer-events: none; } }
+
+    /* The boot overlay reuses .ss-sparkles + a sun-core convergence. */
+    .ss-boot-sun {
+      position: relative;
+      width: 200px; height: 200px;
+      margin-bottom: 36px;
+      z-index: 3;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%,
+        rgba(255,255,250,0.95),
+        rgba(255,240,180,0.85) 18%,
+        rgba(252,211,77,0.70) 38%,
+        rgba(251,146,60,0.50) 60%,
+        rgba(251,113,133,0.25) 82%,
+        transparent 100%);
+      box-shadow:
+        0 0 90px rgba(252,211,77,0.65),
+        0 0 220px rgba(251,146,60,0.45);
+      animation: ssBootSun 2s ease-in-out infinite;
+    }
+    @keyframes ssBootSun {
+      0%,100% { transform: scale(1);    opacity: 0.95; }
+      50%     { transform: scale(1.07); opacity: 1; }
+    }
+    .ss-boot-sun::after {
+      content: ''; position: absolute; inset: -28px;
+      border-radius: 50%;
+      border: 1.5px dashed rgba(255, 247, 237, 0.55);
+      animation: ssSpin 14s linear infinite;
+    }
+    @keyframes ssSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    .ss-boot-sun span {
+      position: absolute; top: 50%; left: 50%;
+      transform: translate(-50%, -50%);
+      font-family: 'Fraunces', serif;
+      font-weight: 900; font-style: italic;
+      font-size: 28px;
+      color: #2A0E3E;
+      text-shadow: 0 0 16px rgba(255,255,250,0.7);
+      z-index: 2;
+    }
+
+    .ss-boot-title {
+      font-family: 'Fraunces', serif;
+      font-weight: 600;
+      font-style: italic;
+      font-size: 22px;
+      color: var(--ss-cream);
+      margin-bottom: 6px;
+      letter-spacing: 0.02em;
+      z-index: 3;
+      text-shadow: 0 0 18px rgba(252, 211, 77, 0.5);
+    }
+    .ss-boot-sub {
+      font-family: 'Outfit', sans-serif;
+      font-size: 12px;
+      letter-spacing: 0.35em;
+      text-transform: uppercase;
+      color: rgba(255, 247, 237, 0.70);
+      margin-bottom: 28px;
+      z-index: 3;
+    }
+
+    .ss-boot-status {
+      width: min(380px, 86vw);
+      z-index: 3;
+      font-family: 'Outfit', sans-serif;
+      font-size: 14px;
+      color: rgba(255, 247, 237, 0.65);
+    }
+    .ss-boot-line {
+      display: flex; align-items: center; gap: 12px;
+      padding: 7px 0;
+      opacity: 0;
+      transform: translateX(-10px);
+      transition: opacity 0.45s ease, transform 0.45s ease;
+    }
+    .ss-boot-line.active {
+      opacity: 1;
+      transform: translateX(0);
+      color: var(--ss-cream);
+    }
+    .ss-boot-line.done {
+      opacity: 0.6;
+      color: rgba(255, 247, 237, 0.62);
+    }
+    .ss-boot-line .ind {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 22px; height: 22px;
+      flex-shrink: 0;
+      font-size: 14px;
+    }
+    .ss-boot-line .ind::after {
+      content: "○";
+      color: rgba(255, 247, 237, 0.35);
+      font-size: 16px;
+    }
+    .ss-boot-line.active .ind::after {
+      content: "✦";
+      color: var(--ss-gold);
+      text-shadow: 0 0 10px var(--ss-gold);
+      animation: ssIndPulse 1.4s ease-in-out infinite;
+    }
+    @keyframes ssIndPulse {
+      0%,100% { transform: scale(1); }
+      50%     { transform: scale(1.18); }
+    }
+    .ss-boot-line.done .ind::after {
+      content: "✓";
+      color: var(--ss-aqua);
+      text-shadow: 0 0 8px rgba(94, 234, 212, 0.55);
+    }
+    .ss-boot-line .label { flex: 1; font-weight: 400; }
+
+    .ss-boot-foot {
+      position: absolute; bottom: 28px; left: 50%;
+      transform: translateX(-50%);
+      font-family: 'Outfit', sans-serif;
+      font-size: 11px;
+      letter-spacing: 0.25em;
+      text-transform: uppercase;
+      color: rgba(255, 247, 237, 0.55);
+      z-index: 3;
+    }
+    .ss-boot-foot::before { content: "🌴 "; margin-right: 6px; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .ss-sun, .ss-rays, .ss-horizon, .ss-icon, .ss-sparkle,
+      .ss-boot-sun, .ss-boot-sun::after, .viz-ripple,
+      #viz-start-btn, .ss-boot-line.active .ind::after { animation: none !important; }
+    }
   </style>
 </head>
 <body>
@@ -1163,10 +1636,49 @@
       </svg>
     </div>
 
+    <!-- ═══ Souvenir splash chrome ═══ -->
+    <div class="ss-rays" aria-hidden="true"></div>
+    <div class="ss-sun" aria-hidden="true"></div>
+    <div class="ss-horizon" aria-hidden="true"></div>
+    <div class="ss-icons" aria-hidden="true">
+      <span class="ss-icon" style="top:14%; left:10%;  animation-duration:7s;  animation-delay:0s;   ">🌴</span>
+      <span class="ss-icon" style="top:22%; left:84%;  animation-duration:9s;  animation-delay:-2s;  ">🐚</span>
+      <span class="ss-icon" style="top:62%; left:6%;   animation-duration:8s;  animation-delay:-4s;  ">🦩</span>
+      <span class="ss-icon" style="top:48%; left:88%;  animation-duration:11s; animation-delay:-1s;  ">🌺</span>
+      <span class="ss-icon" style="top:8%;  left:50%;  animation-duration:10s; animation-delay:-3s;  ">☀️</span>
+      <span class="ss-icon" style="top:75%; left:48%;  animation-duration:6s;  animation-delay:-5s;  ">🌊</span>
+    </div>
+    <div class="ss-sparkles" id="ss-sparkles" aria-hidden="true"></div>
+
+    <svg class="ss-palm left" viewBox="0 0 200 320" preserveAspectRatio="xMinYMax meet" aria-hidden="true">
+      <path d="M82 320 C 76 270, 74 220, 78 170 C 84 120, 92 70, 100 30 C 106 14, 112 4, 116 0"
+            stroke="#2A0E3E" stroke-width="9" stroke-linecap="round" fill="none"/>
+      <g fill="#2A0E3E">
+        <path d="M116 0 Q90 -8 60 -22 Q44 -28 30 -22 Q60 -14 82 0 Q102 8 116 0 Z"/>
+        <path d="M116 0 Q82 -2 48 6 Q28 14 16 32 Q48 12 76 16 Q104 16 116 0 Z"/>
+        <path d="M116 0 Q86 6 60 32 Q42 50 32 76 Q58 46 86 24 Q108 6 116 0 Z"/>
+        <path d="M116 0 Q132 -16 158 -28 Q174 -34 184 -24 Q160 -16 142 -6 Q126 4 116 0 Z"/>
+        <path d="M116 0 Q146 -6 174 4 Q188 12 188 32 Q162 12 138 12 Q124 4 116 0 Z"/>
+        <path d="M116 0 Q146 10 170 36 Q186 56 188 78 Q158 50 134 26 Q122 6 116 0 Z"/>
+      </g>
+    </svg>
+    <svg class="ss-palm right" viewBox="0 0 200 320" preserveAspectRatio="xMinYMax meet" aria-hidden="true">
+      <path d="M82 320 C 76 270, 74 220, 78 170 C 84 120, 92 70, 100 30 C 106 14, 112 4, 116 0"
+            stroke="#2A0E3E" stroke-width="9" stroke-linecap="round" fill="none"/>
+      <g fill="#2A0E3E">
+        <path d="M116 0 Q90 -8 60 -22 Q44 -28 30 -22 Q60 -14 82 0 Q102 8 116 0 Z"/>
+        <path d="M116 0 Q82 -2 48 6 Q28 14 16 32 Q48 12 76 16 Q104 16 116 0 Z"/>
+        <path d="M116 0 Q86 6 60 32 Q42 50 32 76 Q58 46 86 24 Q108 6 116 0 Z"/>
+        <path d="M116 0 Q132 -16 158 -28 Q174 -34 184 -24 Q160 -16 142 -6 Q126 4 116 0 Z"/>
+        <path d="M116 0 Q146 -6 174 4 Q188 12 188 32 Q162 12 138 12 Q124 4 116 0 Z"/>
+        <path d="M116 0 Q146 10 170 36 Q186 56 188 78 Q158 50 134 26 Q122 6 116 0 Z"/>
+      </g>
+    </svg>
+
     <div class="viz-start-inner">
-      <span class="viz-start-eyebrow">Vizualize · Sunshine State</span>
+      <span class="viz-start-eyebrow">Souvenir comes to life</span>
       <h1>{{gallery_title}}</h1>
-      <p>Point your camera at any registered postcard to watch the sunshine state unfold.</p>
+      <p>Point your camera at any design and watch the magic unfold.</p>
       <!-- Inline handlers below are a deliberate belt-and-suspenders.
            The main script further down also attaches click + touchend
            + pointerdown listeners on this element.  Any ONE of those
@@ -1219,6 +1731,75 @@
   <script>
     (function () {
       var dismissed = false;
+      // ═══ Sunshine sparkle spawner — drift gold dust upward ═══
+      function ssSpawnSparkles(host, count) {
+        if (!host) return;
+        for (var i = 0; i < count; i++) {
+          var p = document.createElement('span');
+          p.className = 'ss-sparkle';
+          p.style.left = (Math.random() * 100) + '%';
+          p.style.bottom = (-10 - Math.random() * 30) + 'vh';
+          p.style.animationDuration = (8 + Math.random() * 14) + 's';
+          p.style.animationDelay    = (-Math.random() * 18) + 's';
+          var s = 2.5 + Math.random() * 4;
+          p.style.width = p.style.height = s + 'px';
+          // 30% coral pop, 70% gold
+          if (Math.random() < 0.3) {
+            p.style.background = 'radial-gradient(circle, #FFFAF0 0%, #FB7185 50%, transparent 75%)';
+            p.style.boxShadow  = '0 0 10px rgba(251, 113, 133, 0.85)';
+          }
+          host.appendChild(p);
+        }
+      }
+      try {
+        ssSpawnSparkles(document.getElementById('ss-sparkles'), 44);
+        ssSpawnSparkles(document.getElementById('ss-boot-sparkles'), 44);
+      } catch (_e) {}
+
+      // ═══ Boot sequence — friendly souvenir-vibe status tick ═══
+      var ssBootTimers = [];
+      window.jvShowBoot = function () {
+        var boot = document.getElementById('viz-boot');
+        if (!boot) return;
+        boot.classList.add('visible');
+        boot.classList.remove('fadeout');
+        var lines = boot.querySelectorAll('.ss-boot-line');
+        if (!lines.length) return;
+        lines.forEach(function (l) { l.classList.remove('active', 'done'); });
+        // Tick — gentle pacing, camera-request step is the longest.
+        var schedule = [
+          { idx: 0, after: 0    },
+          { idx: 1, after: 700  },  // asking camera (slowest — user dialog)
+          { idx: 2, after: 2600 },
+          { idx: 3, after: 3500 },
+          { idx: 4, after: 4600 },
+        ];
+        schedule.forEach(function (step) {
+          ssBootTimers.push(setTimeout(function () {
+            for (var j = 0; j < step.idx; j++) {
+              lines[j].classList.remove('active');
+              lines[j].classList.add('done');
+            }
+            if (lines[step.idx]) lines[step.idx].classList.add('active');
+          }, step.after));
+        });
+      };
+      window.jvHideBoot = function () {
+        var boot = document.getElementById('viz-boot');
+        if (!boot) return;
+        var lines = boot.querySelectorAll('.ss-boot-line');
+        lines.forEach(function (l) {
+          l.classList.remove('active');
+          l.classList.add('done');
+        });
+        ssBootTimers.forEach(function (t) { clearTimeout(t); });
+        ssBootTimers = [];
+        boot.classList.add('fadeout');
+        setTimeout(function () {
+          boot.classList.remove('visible', 'fadeout');
+        }, 600);
+      };
+
       window.vizDismissStart = function (event) {
         // Stop the browser from synthesising a delayed click after a
         // touchend (iOS 15+) — without this a ``touchend`` + ``click``
@@ -1262,6 +1843,11 @@
           if (cover) cover.style.display = 'block';
         } catch (_e) {}
 
+        // Also fire up the JARVIS boot-sequence overlay so the user
+        // gets status lines instead of a black void while the camera
+        // permission popup + XR8 init resolve.
+        try { window.jvShowBoot && window.jvShowBoot(); } catch (_e) {}
+
         // Hand off to the main script for audio priming + not-found
         // timer + overlay prefetch.  The main script listens for
         // this event (see IIFE below); if for any reason it has not
@@ -1290,6 +1876,11 @@
             try { e2.remove(); } catch (_e) {}
           }
         }, 600);
+
+
+      // ── Auto-proceed continuation (originally inline in vizDismissStart) ─
+      // Still runs inside vizDismissStart's body; the JV particle + boot
+      // helpers above just got defined before this point.
 
         // ── Auto-proceed through the hidden xrextras-loading screen ────────
         // xrextras-loading's UI is hidden via CSS but its logic still runs,
@@ -1326,6 +1917,8 @@
                     c.style.opacity = '0';
                     setTimeout(function () { c.style.display = 'none'; }, 280);
                   }
+                  // Also fade out the JARVIS boot overlay.
+                  try { window.jvHideBoot && window.jvHideBoot(); } catch (_e) {}
                 }
               }]);
             } catch (_e) {}
@@ -1419,7 +2012,31 @@
   <!-- Black cover: shown on Start AR tap, hidden on first camera frame -->
   <div id="viz-cam-cover"></div>
 
-  <div id="viz-hint"><span id="viz-hint-text">Hold steady over a postcard</span></div>
+  <!-- ═══════════════════════════════════════════════════════════════════
+       BOOT SEQUENCE OVERLAY — shows AFTER user taps Start AR while the
+       camera permission popup is resolving + XR8 is booting.  Status
+       lines tick through ("Initializing AR engine…", "Requesting camera…",
+       etc.) so the user never sees a frozen black screen.  Auto-hides
+       when first camera frame arrives.
+       ═══════════════════════════════════════════════════════════════════ -->
+  <div id="viz-boot" aria-hidden="true">
+    <div class="ss-rays"></div>
+    <div class="ss-horizon"></div>
+    <div class="ss-sparkles" id="ss-boot-sparkles"></div>
+    <div class="ss-boot-sun"><span>✦</span></div>
+    <div class="ss-boot-title">Gathering the magic</div>
+    <div class="ss-boot-sub">Just a moment</div>
+    <div class="ss-boot-status">
+      <div class="ss-boot-line" data-step="1"><span class="ind"></span><span class="label">Catching sunshine</span></div>
+      <div class="ss-boot-line" data-step="2"><span class="ind"></span><span class="label">Asking your camera to play</span></div>
+      <div class="ss-boot-line" data-step="3"><span class="ind"></span><span class="label">Tuning the scanner</span></div>
+      <div class="ss-boot-line" data-step="4"><span class="ind"></span><span class="label">Unpacking your experience</span></div>
+      <div class="ss-boot-line" data-step="5"><span class="ind"></span><span class="label">Ready in three… two… one…</span></div>
+    </div>
+    <div class="ss-boot-foot">Hold your device 6–12 inches from the design</div>
+  </div>
+
+  <div id="viz-hint"><span id="viz-hint-text">Hold steady over the artwork</span></div>
   <div id="viz-title"><span id="viz-title-text"></span></div>
   <button id="viz-mute" aria-label="Toggle audio">🔇</button>
 

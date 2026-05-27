@@ -170,6 +170,12 @@ from background_tasks import (  # noqa: E402 — keep grouped imports
     start_video_generation,
     update_task_progress,
 )
+from jarvis_theme import (  # noqa: E402 — JARVIS HUD re-skin layer
+    inject_jarvis_overrides,
+    hud_status_html,
+    hud_title_html,
+    crosshair_corners_html,
+)
 from video_pipeline import (
     CHROMA_KEY_OPTIONS,
     OPENAI_VIDEO_SIZE_OPTIONS,
@@ -218,17 +224,17 @@ DISPLAY_TITLE = "Vizualize"
 # in BRAND_ICON_REGISTRY (populated further down in this section).
 #
 # Colors intentionally reuse existing tokens:
-#   --hot  = #c9a347 (burnished gold)
-#   --cool = #e8d4a8 (pale champagne)
+#   --hot  = #67E8F9 (JARVIS cyan)
+#   --cool = #A5F3FC (JARVIS cool cyan)
 # SVGs hardcode the hex values so they render correctly in <img>/favicon
 # contexts where CSS custom properties are not available.
 # ─────────────────────────────────────────────────────────────────────────────
 
 BRAND_NAME = "Vizualize"
 BRAND_SHORT = "Vz"
-BRAND_HOT = "#c9a347"
-BRAND_COOL = "#e8d4a8"
-BRAND_WHITE = "#f5efe4"
+BRAND_HOT = "#67E8F9"   # JARVIS cyan (was #67E8F9 burnished gold)
+BRAND_COOL = "#A5F3FC"  # JARVIS cool cyan (was #A5F3FC champagne)
+BRAND_WHITE = "#F8FAFC"  # JARVIS slate-50 (was #F8FAFC limewash)
 BRAND_PRIMARY_ICON = "eye"
 
 
@@ -1033,47 +1039,47 @@ def inject_app_styles() -> None:
             color-scheme: dark;
 
             /* ── Burnished gold + champagne duo ────────────────── */
-            /* --hot  = burnished gold  (#c9a347 · rgb 201,163,71) */
-            /* --cool = pale champagne  (#e8d4a8 · rgb 232,212,168) */
-            --hot:        #c9a347;
-            --cool:       #e8d4a8;
-            --hot-dim:    rgba(201, 163, 71, 0.22);
-            --cool-dim:   rgba(232, 212, 168, 0.22);
-            --hot-glow:   rgba(201, 163, 71, 0.55);
-            --cool-glow:  rgba(232, 212, 168, 0.55);
-            --duo:        linear-gradient(135deg, #e8d4a8 0%, #c9a347 50%, #8a6f2a 100%);
-            --duo-soft:   linear-gradient(135deg, rgba(232,212,168,.18) 0%, rgba(201,163,71,.18) 100%);
+            /* --hot  = burnished gold  (#67E8F9 · rgb 103,232,249) */
+            /* --cool = pale champagne  (#A5F3FC · rgb 165,243,252) */
+            --hot:        #67E8F9;
+            --cool:       #A5F3FC;
+            --hot-dim:    rgba(103, 232, 249, 0.22);
+            --cool-dim:   rgba(165, 243, 252, 0.22);
+            --hot-glow:   rgba(103, 232, 249, 0.55);
+            --cool-glow:  rgba(165, 243, 252, 0.55);
+            --duo:        linear-gradient(135deg, #A5F3FC 0%, #67E8F9 50%, #1E40AF 100%);
+            --duo-soft:   linear-gradient(135deg, rgba(165,243,252,.18) 0%, rgba(103,232,249,.18) 100%);
 
             /* ── Surface system — warm charcoal ────────────────── */
-            --base-0:     #0f0d08;
-            --base-1:     #1a1712;
-            --base-2:     #262219;
-            --base-3:     #332d22;
+            --base-0:     #050810;
+            --base-1:     #0B1020;
+            --base-2:     #141C30;
+            --base-3:     #1E2946;
 
             /* ── Glass ────────────────────────────────────────── */
             /* Strong-glass formulation: 86% warm-charcoal slab reads
                crisply over the static warm-charcoal backdrop.  The
                1px dark contour ring in --glass-shadow makes every
                panel snap forward regardless of the hue behind it.    */
-            --glass-tint:    rgba(16, 13, 9, 0.86);
-            --glass-border:  rgba(245, 239, 228, 0.16);
+            --glass-tint:    rgba(11, 16, 32, 0.86);
+            --glass-border:  rgba(248, 250, 252, 0.16);
             --glass-edge:    linear-gradient(135deg,
-                               rgba(232,212,168,0.28) 0%,
-                               rgba(245,239,228,0.06) 40%,
-                               rgba(201,163,71,0.28) 100%);
+                               rgba(165,243,252,0.28) 0%,
+                               rgba(248,250,252,0.06) 40%,
+                               rgba(103,232,249,0.28) 100%);
             --glass-shadow:  0 28px 80px -12px rgba(0, 0, 0, 0.85),
                              0 0 0 1px rgba(0, 0, 0, 0.35),
-                             0 2px 0 inset rgba(245, 239, 228, 0.08);
+                             0 2px 0 inset rgba(248, 250, 252, 0.08);
 
             /* ── Text ─ limewash hierarchy ─────────────────────── */
-            --text-0:     #f5efe4;
-            --text-1:     #c9c1b3;
-            --text-2:     #7a7265;
+            --text-0:     #F8FAFC;
+            --text-1:     #CBD5E1;
+            --text-2:     #7B8AB0;
 
             /* ── Status ───────────────────────────────────────── */
-            --danger:     #d95562;
-            --warn:       #d4a952;
-            --success:    #8fa896;
+            --danger:     #F87171;
+            --warn:       #F59E0B;
+            --success:    #34D399;
 
             /* ── Motion ───────────────────────────────────────── */
             --e-spring:    cubic-bezier(0.25, 1.5, 0.35, 1);
@@ -1106,13 +1112,13 @@ def inject_app_styles() -> None:
             --pt-glass: var(--glass-tint); --pt-glass-strong: var(--base-2);
             --pt-text-0: var(--text-0); --pt-text-1: var(--text-1);
             --pt-text-2: var(--text-2); --pt-text-3: var(--text-2);
-            --pt-border: var(--glass-border); --pt-border-strong: rgba(245,239,228,0.12);
+            --pt-border: var(--glass-border); --pt-border-strong: rgba(248,250,252,0.12);
             --pt-border-glow: var(--hot-glow);
             --pt-accent: var(--hot); --pt-accent-2: var(--cool);
             --pt-accent-glass: var(--hot-dim);
             --pt-pink-glass: var(--hot-dim);
             --pt-gold: var(--hot); --pt-gold-light: var(--cool);
-            --pt-rose: var(--danger); --pt-lilac: #b8935a;
+            --pt-rose: var(--danger); --pt-lilac: #A78BFA;
             --pt-blur: var(--blur-1); --pt-blur-strong: var(--blur-2);
             --pt-spring: var(--e-spring); --pt-ease: var(--e-smooth);
             --pt-focus-ring: 0 0 0 3px var(--cool-dim);
@@ -1130,9 +1136,9 @@ def inject_app_styles() -> None:
             --accent-glow: var(--hot-glow);
             --bg-0: var(--base-0); --bg-1: var(--base-1);
             --bg-2: var(--base-2); --bg-3: var(--base-3);
-            --bg-4: #3d3426;
-            --line-1: var(--glass-border); --line-2: rgba(245,239,228,0.12);
-            --line-3: rgba(245,239,228,0.18);
+            --bg-4: #28344E;
+            --line-1: var(--glass-border); --line-2: rgba(248,250,252,0.12);
+            --line-3: rgba(248,250,252,0.18);
         }
 
         /* ═══ 01 · reset + typography ══════════════════════════════════ */
@@ -1236,8 +1242,8 @@ def inject_app_styles() -> None:
            1.50's theme engine which also uses !important on its own
            backgroundColor rules.                                     */
         html, body {
-            background: linear-gradient(175deg, #0f0d08 0%, #1a1712 60%, #0a0805 100%) fixed !important;
-            background-color: #0f0d08 !important;
+            background: linear-gradient(175deg, #050810 0%, #0B1020 60%, #0a0805 100%) fixed !important;
+            background-color: #050810 !important;
         }
         html body .stApp,
         html body [data-testid="stApp"],
@@ -1373,7 +1379,7 @@ def inject_app_styles() -> None:
             font-family: var(--font-display);
             font-size: 14px; font-weight: 600; font-style: normal;
             letter-spacing: -0.02em;
-            background: linear-gradient(135deg, var(--hot) 0%, #f5efe4 40%, var(--cool) 100%);
+            background: linear-gradient(135deg, var(--hot) 0%, #F8FAFC 40%, var(--cool) 100%);
             background-size: 200% auto;
             -webkit-background-clip: text !important;
             -webkit-text-fill-color: transparent !important;
@@ -1389,13 +1395,13 @@ def inject_app_styles() -> None:
         }
         .vz-lockup .vz-mark {
             display: block; flex-shrink: 0;
-            filter: drop-shadow(0 0 8px rgba(201, 163, 71,0.18))
-                    drop-shadow(0 0 14px rgba(232, 212, 168,0.10));
+            filter: drop-shadow(0 0 8px rgba(103, 232, 249,0.18))
+                    drop-shadow(0 0 14px rgba(165, 243, 252,0.10));
             transition: filter var(--d-med) var(--e-smooth);
         }
         .vz-lockup:hover .vz-mark {
-            filter: drop-shadow(0 0 12px rgba(201, 163, 71,0.28))
-                    drop-shadow(0 0 20px rgba(232, 212, 168,0.18));
+            filter: drop-shadow(0 0 12px rgba(103, 232, 249,0.28))
+                    drop-shadow(0 0 20px rgba(165, 243, 252,0.18));
         }
         .vz-lockup .vz-wordmark { display: block; }
         a.vz-lockup, a.vz-lockup:visited, a.vz-lockup:hover {
@@ -1417,9 +1423,9 @@ def inject_app_styles() -> None:
         .vz-lab-hero::before {
             content: ""; position: absolute; inset: 0;
             background: radial-gradient(ellipse at 30% 30%,
-                rgba(201, 163, 71,0.12), transparent 60%),
+                rgba(103, 232, 249,0.12), transparent 60%),
                 radial-gradient(ellipse at 70% 70%,
-                rgba(232, 212, 168,0.10), transparent 60%);
+                rgba(165, 243, 252,0.10), transparent 60%);
             pointer-events: none;
         }
         .vz-lab-hero .vz-signature { width: min(640px, 92%); height: auto; position: relative; z-index: 1; }
@@ -1449,11 +1455,11 @@ def inject_app_styles() -> None:
         }
         .vz-lab-card:hover {
             transform: translateY(-2px);
-            border-color: rgba(201, 163, 71,0.35);
+            border-color: rgba(103, 232, 249,0.35);
         }
         .vz-lab-card.is-selected {
-            border-color: rgba(232, 212, 168,0.55);
-            box-shadow: 0 0 22px rgba(232, 212, 168,0.18);
+            border-color: rgba(165, 243, 252,0.55);
+            box-shadow: 0 0 22px rgba(165, 243, 252,0.18);
         }
         .vz-lab-card-sizes {
             display: flex; align-items: flex-end; justify-content: center;
@@ -1469,11 +1475,11 @@ def inject_app_styles() -> None:
             min-height: 120px;
         }
         .vz-lab-wordmark-panel.is-light {
-            background: linear-gradient(135deg, #f5efe4, #e8d4a8);
+            background: linear-gradient(135deg, #F8FAFC, #A5F3FC);
             border: 1px solid rgba(0,0,0,0.06);
         }
         .vz-lab-wordmark-panel.is-dark {
-            background: linear-gradient(135deg, #0f0d08, #1a1712);
+            background: linear-gradient(135deg, #050810, #0B1020);
             border: 1px solid var(--glass-border);
         }
         .vz-lab-lockup-row {
@@ -1504,8 +1510,8 @@ def inject_app_styles() -> None:
         .vz-lab-preview-boot {
             height: 180px; border-radius: var(--r-md);
             background: radial-gradient(ellipse at center,
-                rgba(232, 212, 168, 0.12), transparent 60%),
-                linear-gradient(175deg, #0f0d08, #1a1712);
+                rgba(165, 243, 252, 0.12), transparent 60%),
+                linear-gradient(175deg, #050810, #0B1020);
             display: flex; align-items: center; justify-content: center;
         }
         .vz-lab-preview-boot .vz-signature { width: min(380px, 90%); height: auto; }
@@ -1582,22 +1588,22 @@ def inject_app_styles() -> None:
         .pt-nav-btn::before, .pt-nav-btn::after { display: none; }
         .pt-nav-btn:hover {
             color: var(--text-0) !important;
-            background: rgba(201, 163, 71,0.08);
-            border-color: rgba(201, 163, 71,0.15);
+            background: rgba(103, 232, 249,0.08);
+            border-color: rgba(103, 232, 249,0.15);
         }
         .pt-nav-active {
             color: var(--hot) !important;
             background: var(--hot-dim);
-            border-color: rgba(201, 163, 71,0.25) !important;
+            border-color: rgba(103, 232, 249,0.25) !important;
             font-weight: 600 !important;
-            box-shadow: 0 0 16px rgba(201, 163, 71,0.12) !important;
-            text-shadow: 0 0 10px rgba(201, 163, 71,0.25);
+            box-shadow: 0 0 16px rgba(103, 232, 249,0.12) !important;
+            text-shadow: 0 0 10px rgba(103, 232, 249,0.25);
             animation: none;
         }
         .pt-nav-active:hover {
             color: var(--hot) !important;
-            background: rgba(201, 163, 71,0.14);
-            border-color: rgba(201, 163, 71,0.30) !important;
+            background: rgba(103, 232, 249,0.14);
+            border-color: rgba(103, 232, 249,0.30) !important;
         }
 
         /* ── Workspace selector pills ──────────────────────────────── */
@@ -1615,17 +1621,17 @@ def inject_app_styles() -> None:
         .pt-ws-btn:hover {
             color: var(--cool) !important;
             background: var(--cool-dim);
-            border-color: rgba(232, 212, 168,0.15);
+            border-color: rgba(165, 243, 252,0.15);
         }
         .pt-ws-active {
             color: var(--cool) !important;
             background: var(--cool-dim) !important;
-            border-color: rgba(232, 212, 168,0.25) !important;
+            border-color: rgba(165, 243, 252,0.25) !important;
             font-weight: 600; box-shadow: none !important;
         }
         .pt-ws-active:hover {
             color: var(--cool) !important;
-            background: rgba(232, 212, 168,0.16) !important;
+            background: rgba(165, 243, 252,0.16) !important;
         }
         /* AR setup hero pill — larger, prominent, always visible */
         .pt-ws-btn.pt-ws-ar-hero {
@@ -1634,19 +1640,19 @@ def inject_app_styles() -> None:
             font-weight: 600;
             letter-spacing: 0.01em;
             border-radius: var(--r-md);
-            background: linear-gradient(135deg, rgba(232,212,168,0.14), rgba(232,212,168,0.06));
-            border: 1px solid rgba(232, 212, 168, 0.28);
+            background: linear-gradient(135deg, rgba(165,243,252,0.14), rgba(165,243,252,0.06));
+            border: 1px solid rgba(165, 243, 252, 0.28);
             color: var(--cool) !important;
-            box-shadow: 0 1px 0 rgba(255,255,255,0.04) inset, 0 6px 18px -10px rgba(232,212,168,0.35);
+            box-shadow: 0 1px 0 rgba(255,255,255,0.04) inset, 0 6px 18px -10px rgba(165,243,252,0.35);
         }
         .pt-ws-btn.pt-ws-ar-hero:hover {
-            background: linear-gradient(135deg, rgba(232,212,168,0.24), rgba(232,212,168,0.10));
-            border-color: rgba(232, 212, 168, 0.45);
+            background: linear-gradient(135deg, rgba(165,243,252,0.24), rgba(165,243,252,0.10));
+            border-color: rgba(165, 243, 252, 0.45);
         }
         .pt-ws-btn.pt-ws-ar-hero.pt-ws-active {
-            background: linear-gradient(135deg, rgba(232,212,168,0.32), rgba(232,212,168,0.14)) !important;
-            border-color: rgba(232, 212, 168, 0.55) !important;
-            box-shadow: 0 0 0 1px rgba(232,212,168,0.12) inset, 0 8px 22px -10px rgba(232,212,168,0.55) !important;
+            background: linear-gradient(135deg, rgba(165,243,252,0.32), rgba(165,243,252,0.14)) !important;
+            border-color: rgba(165, 243, 252, 0.55) !important;
+            box-shadow: 0 0 0 1px rgba(165,243,252,0.12) inset, 0 8px 22px -10px rgba(165,243,252,0.55) !important;
         }
 
         /* ── Calm mode text toggle ─────────────────────────────────── */
@@ -1685,8 +1691,8 @@ def inject_app_styles() -> None:
             content: "";
             position: absolute; bottom: -1px; left: 25%; right: 25%; height: 1px;
             background: linear-gradient(90deg,
-                transparent 0%, rgba(232, 212, 168,0.20) 30%,
-                rgba(201, 163, 71,0.20) 70%, transparent 100%);
+                transparent 0%, rgba(165, 243, 252,0.20) 30%,
+                rgba(103, 232, 249,0.20) 70%, transparent 100%);
             background-size: 200% 100%;
             animation: pt-topbar-line 10s ease-in-out infinite;
             opacity: 0.5;
@@ -1710,12 +1716,12 @@ def inject_app_styles() -> None:
         .pt-pt-active {
             color: var(--hot) !important;
             background: var(--hot-dim) !important;
-            border-color: rgba(201, 163, 71,0.22) !important;
+            border-color: rgba(103, 232, 249,0.22) !important;
             font-weight: 600; box-shadow: none !important;
         }
         .pt-pt-active:hover {
             color: var(--hot) !important;
-            background: rgba(201, 163, 71,0.14) !important;
+            background: rgba(103, 232, 249,0.14) !important;
         }
 
         /* ═══ 04 · hero + headings ═════════════════════════════════════ */
@@ -1802,8 +1808,8 @@ def inject_app_styles() -> None:
         }
         .pt-stat-card-link { text-decoration: none !important; }
         .pt-stat-card-link:hover {
-            border-color: rgba(201, 163, 71,0.25);
-            box-shadow: 0 12px 40px rgba(0,0,0,0.50), 0 0 30px rgba(201, 163, 71,0.12);
+            border-color: rgba(103, 232, 249,0.25);
+            box-shadow: 0 12px 40px rgba(0,0,0,0.50), 0 0 30px rgba(103, 232, 249,0.12);
             transform: translateY(-3px);
         }
         .pt-stat-label {
@@ -1848,8 +1854,8 @@ def inject_app_styles() -> None:
             pointer-events: none;
         }
         div[data-testid="stVerticalBlockBorderWrapper"]:hover {
-            border-color: rgba(201, 163, 71,0.18);
-            box-shadow: 0 12px 40px rgba(0,0,0,0.45), 0 0 24px rgba(201, 163, 71,0.06);
+            border-color: rgba(103, 232, 249,0.18);
+            box-shadow: 0 12px 40px rgba(0,0,0,0.45), 0 0 24px rgba(103, 232, 249,0.06);
             transform: translateY(-1px);
         }
 
@@ -1861,8 +1867,8 @@ def inject_app_styles() -> None:
             transition: all var(--d-med) ease;
         }
         div[data-testid="stMetric"]:hover {
-            border-color: rgba(232, 212, 168,0.18);
-            box-shadow: 0 6px 24px rgba(0,0,0,0.35), 0 0 14px rgba(232, 212, 168,0.06);
+            border-color: rgba(165, 243, 252,0.18);
+            box-shadow: 0 6px 24px rgba(0,0,0,0.35), 0 0 14px rgba(165, 243, 252,0.06);
             transform: translateY(-1px);
         }
         div[data-testid="stMetricValue"] {
@@ -1891,7 +1897,7 @@ def inject_app_styles() -> None:
         div.stButton > button::before {
             content: ""; position: absolute; top: 0; left: -100%;
             width: 60%; height: 100%;
-            background: linear-gradient(90deg, transparent, rgba(201, 163, 71,0.10), rgba(232, 212, 168,0.10), transparent);
+            background: linear-gradient(90deg, transparent, rgba(103, 232, 249,0.10), rgba(165, 243, 252,0.10), transparent);
             transform: skewX(-20deg); pointer-events: none;
         }
         div.stButton > button:hover::before {
@@ -1899,27 +1905,27 @@ def inject_app_styles() -> None:
         }
         div.stButton > button::after { display: none; }
         div.stButton > button:hover {
-            background: var(--base-3); border-color: rgba(201, 163, 71,0.22);
+            background: var(--base-3); border-color: rgba(103, 232, 249,0.22);
             transform: translateY(-1px);
-            box-shadow: 0 6px 20px rgba(0,0,0,0.35), 0 0 12px rgba(201, 163, 71,0.06);
+            box-shadow: 0 6px 20px rgba(0,0,0,0.35), 0 0 12px rgba(103, 232, 249,0.06);
         }
         div.stButton > button:focus-visible {
             outline: none; box-shadow: var(--pt-focus-ring);
         }
         div.stButton > button:active {
-            background: #332d22;
+            background: #1E2946;
             box-shadow: 0 1px 3px rgba(0,0,0,0.30) inset;
             transform: translateY(0); transition: all 80ms ease;
         }
 
         /* Primary — polished gold gradient with espresso text (gold bar) */
         div.stButton > button[kind="primary"] {
-            background: linear-gradient(135deg, #e8d4a8 0%, #c9a347 35%, #8a6f2a 70%, #c9a347 100%);
+            background: linear-gradient(135deg, #A5F3FC 0%, #67E8F9 35%, #1E40AF 70%, #67E8F9 100%);
             background-size: 200% auto;
-            border: 1px solid rgba(232, 212, 168, 0.55);
+            border: 1px solid rgba(165, 243, 252, 0.55);
             color: #2a2620; font-weight: 600;
             text-shadow: 0 1px 0 rgba(255, 240, 200, 0.35);
-            box-shadow: 0 4px 16px rgba(201, 163, 71, 0.45),
+            box-shadow: 0 4px 16px rgba(103, 232, 249, 0.45),
                         0 1px 2px rgba(0, 0, 0, 0.25),
                         0 0 0 1px rgba(255, 240, 200, 0.28) inset;
         }
@@ -1929,20 +1935,20 @@ def inject_app_styles() -> None:
         div.stButton > button[kind="primary"]::after { display: none; }
         div.stButton > button[kind="primary"]:hover {
             background-position: 100% 0;
-            border-color: rgba(232, 212, 168, 0.85);
+            border-color: rgba(165, 243, 252, 0.85);
             transform: translateY(-2px);
-            box-shadow: 0 8px 28px rgba(201, 163, 71, 0.55),
+            box-shadow: 0 8px 28px rgba(103, 232, 249, 0.55),
                         0 2px 4px rgba(0, 0, 0, 0.22),
                         0 0 0 1px rgba(255, 240, 200, 0.42) inset;
         }
         div.stButton > button[kind="primary"]:active {
-            background: linear-gradient(135deg, #8a6f2a 0%, #5e4a1c 100%);
-            color: #1a1712;
-            box-shadow: 0 1px 4px rgba(201, 163, 71, 0.35) inset;
+            background: linear-gradient(135deg, #1E40AF 0%, #5e4a1c 100%);
+            color: #0B1020;
+            box-shadow: 0 1px 4px rgba(103, 232, 249, 0.35) inset;
             transform: translateY(0);
         }
         div.stButton > button[kind="primary"]:focus-visible {
-            box-shadow: 0 0 0 3px rgba(201, 163, 71,0.40);
+            box-shadow: 0 0 0 3px rgba(103, 232, 249,0.40);
         }
         div.stButton > button:disabled, div.stButton > button[disabled] {
             opacity: 0.30; transform: none !important;
@@ -1971,7 +1977,7 @@ def inject_app_styles() -> None:
         div[data-baseweb="base-input"]:focus-within,
         textarea:focus, input:focus {
             border-color: var(--cool) !important;
-            box-shadow: 0 0 0 3px var(--cool-dim), 0 0 20px rgba(232, 212, 168,0.08) !important;
+            box-shadow: 0 0 0 3px var(--cool-dim), 0 0 20px rgba(165, 243, 252,0.08) !important;
             background: var(--base-2) !important;
         }
         textarea::placeholder, input::placeholder {
@@ -1983,7 +1989,7 @@ def inject_app_styles() -> None:
             color: var(--text-1) !important;
         }
         [data-testid="stNumberInput"] button:hover {
-            background: #332d22 !important;
+            background: #1E2946 !important;
             border-color: var(--hot) !important;
             color: var(--hot) !important;
         }
@@ -2000,7 +2006,7 @@ def inject_app_styles() -> None:
         [data-testid="stCheckbox"] [role="switch"][aria-checked="true"],
         .stCheckbox [role="switch"][aria-checked="true"] {
             background: var(--hot) !important; border-color: var(--hot) !important;
-            box-shadow: 0 0 12px rgba(201, 163, 71,0.35) !important;
+            box-shadow: 0 0 12px rgba(103, 232, 249,0.35) !important;
         }
 
         /* ── Selectbox full labels ─────────────────────────────────── */
@@ -2071,8 +2077,8 @@ def inject_app_styles() -> None:
             box-shadow: 0 6px 24px rgba(0,0,0,0.30);
         }
         div[data-testid="stExpander"] details[open] {
-            border-color: rgba(232, 212, 168,0.22);
-            box-shadow: 0 8px 28px rgba(0,0,0,0.30), 0 0 20px rgba(232, 212, 168,0.06);
+            border-color: rgba(165, 243, 252,0.22);
+            box-shadow: 0 8px 28px rgba(0,0,0,0.30), 0 0 20px rgba(165, 243, 252,0.06);
         }
         div[data-testid="stExpander"] details > div {
             animation: pt-slide-up 300ms var(--e-smooth) !important;
@@ -2096,13 +2102,13 @@ def inject_app_styles() -> None:
         }
         button[data-baseweb="tab"]::before, button[data-baseweb="tab"]::after { display: none; }
         button[data-baseweb="tab"]:hover {
-            color: var(--text-0); border-color: rgba(201, 163, 71,0.30);
+            color: var(--text-0); border-color: rgba(103, 232, 249,0.30);
         }
         button[data-baseweb="tab"][aria-selected="true"] {
             background: transparent; color: var(--hot); font-weight: 600;
             border-bottom: 2px solid var(--hot);
-            box-shadow: 0 2px 10px rgba(201, 163, 71,0.25);
-            text-shadow: 0 0 10px rgba(201, 163, 71,0.18);
+            box-shadow: 0 2px 10px rgba(103, 232, 249,0.25);
+            text-shadow: 0 0 10px rgba(103, 232, 249,0.18);
         }
         div[data-baseweb="tab-highlight"], div[data-baseweb="tab-border"] { display: none !important; }
 
@@ -2126,8 +2132,8 @@ def inject_app_styles() -> None:
         hr {
             border: none; height: 1px;
             background: linear-gradient(90deg,
-                transparent 0%, rgba(201, 163, 71,0.15) 20%,
-                rgba(232, 212, 168,0.15) 80%, transparent 100%);
+                transparent 0%, rgba(103, 232, 249,0.15) 20%,
+                rgba(165, 243, 252,0.15) 80%, transparent 100%);
             margin: 14px 0;
         }
 
@@ -2152,10 +2158,10 @@ def inject_app_styles() -> None:
 
         [data-testid="stToast"] {
             background: var(--glass-tint) !important;
-            border: 1px solid rgba(232, 212, 168,0.18) !important;
+            border: 1px solid rgba(165, 243, 252,0.18) !important;
             border-radius: var(--r-md) !important;
             color: var(--text-0) !important;
-            box-shadow: 0 12px 40px rgba(0,0,0,0.50), 0 0 20px rgba(232, 212, 168,0.06) !important;
+            box-shadow: 0 12px 40px rgba(0,0,0,0.50), 0 0 20px rgba(165, 243, 252,0.06) !important;
             animation: pt-scale-in 300ms var(--e-spring) both;
         }
 
@@ -2171,7 +2177,7 @@ def inject_app_styles() -> None:
         ::-webkit-scrollbar-thumb:hover { filter: brightness(1.2); }
         * { scrollbar-width: thin; scrollbar-color: var(--hot) transparent; }
 
-        ::selection { background: rgba(201, 163, 71,0.30); color: var(--text-0); }
+        ::selection { background: rgba(103, 232, 249,0.30); color: var(--text-0); }
 
         /* ═══ 12 · app structure ════════════════════════════════════ */
 
@@ -2242,8 +2248,8 @@ def inject_app_styles() -> None:
             transition: opacity var(--d-med) ease;
         }
         .pt-mini-card:hover {
-            border-color: rgba(201, 163, 71,0.18);
-            box-shadow: 0 6px 24px rgba(0,0,0,0.30), 0 0 16px rgba(201, 163, 71,0.05);
+            border-color: rgba(103, 232, 249,0.18);
+            box-shadow: 0 6px 24px rgba(0,0,0,0.30), 0 0 16px rgba(103, 232, 249,0.05);
             transform: translateY(-2px);
         }
         .pt-mini-card:hover::before { opacity: 1; }
@@ -2278,8 +2284,8 @@ def inject_app_styles() -> None:
         .pt-rail-divider {
             border: none; height: 1px;
             background: linear-gradient(90deg,
-                transparent 0%, rgba(201, 163, 71,0.12) 30%,
-                rgba(232, 212, 168,0.12) 70%, transparent 100%);
+                transparent 0%, rgba(103, 232, 249,0.12) 30%,
+                rgba(165, 243, 252,0.12) 70%, transparent 100%);
             margin: 6px 0;
         }
 
@@ -2319,8 +2325,8 @@ def inject_app_styles() -> None:
             transition: all var(--d-med) var(--e-smooth);
         }
         [data-testid="stImage"] img:hover {
-            border-color: rgba(201, 163, 71,0.18);
-            box-shadow: 0 10px 36px rgba(0,0,0,0.45), 0 0 20px rgba(201, 163, 71,0.08);
+            border-color: rgba(103, 232, 249,0.18);
+            box-shadow: 0 10px 36px rgba(0,0,0,0.45), 0 0 20px rgba(103, 232, 249,0.08);
             transform: scale(1.005);
         }
         video {
@@ -2330,8 +2336,8 @@ def inject_app_styles() -> None:
             transition: all var(--d-med) var(--e-smooth) !important;
         }
         video:hover {
-            border-color: rgba(232, 212, 168,0.18) !important;
-            box-shadow: 0 14px 52px rgba(0,0,0,0.55), 0 0 24px rgba(232, 212, 168,0.08) !important;
+            border-color: rgba(165, 243, 252,0.18) !important;
+            box-shadow: 0 14px 52px rgba(0,0,0,0.55), 0 0 24px rgba(165, 243, 252,0.08) !important;
         }
         [data-testid="stAudio"] audio { border-radius: var(--r-md); filter: none; }
 
@@ -2353,7 +2359,7 @@ def inject_app_styles() -> None:
         div[data-testid="stSegmentedControl"] button[aria-checked="true"] {
             background: var(--hot-dim) !important;
             color: var(--hot) !important; font-weight: 600 !important;
-            border-color: rgba(201, 163, 71,0.22) !important;
+            border-color: rgba(103, 232, 249,0.22) !important;
         }
 
         [data-testid="stFileUploader"] { border-radius: var(--r-lg); }
@@ -2366,7 +2372,7 @@ def inject_app_styles() -> None:
         [data-testid="stFileUploader"] section:hover {
             border-color: var(--hot) !important;
             background: var(--hot-dim) !important;
-            box-shadow: 0 0 20px rgba(201, 163, 71,0.08);
+            box-shadow: 0 0 20px rgba(103, 232, 249,0.08);
         }
         [data-testid="stFileUploader"] section:focus-within {
             border-color: var(--cool) !important;
@@ -2546,7 +2552,7 @@ def inject_app_styles() -> None:
         }
         a:not(.pt-nav-btn):not(.pt-ws-btn):not(.pt-pt-btn):not(.pt-calm-pill):not(.pt-brand-pill):not(.pt-library-pill):not(.pt-stat-card-link):hover {
             color: var(--hot);
-            text-shadow: 0 0 12px rgba(201, 163, 71,0.30);
+            text-shadow: 0 0 12px rgba(103, 232, 249,0.30);
         }
 
         /* ═══ 16 · boot sequence ═══════════════════════════════════ */
@@ -2589,8 +2595,8 @@ def inject_app_styles() -> None:
             width: min(1080px, 86vw);
             aspect-ratio: 1000 / 360;
             height: auto;
-            filter: drop-shadow(0 0 32px rgba(201, 163, 71,0.28))
-                    drop-shadow(0 0 64px rgba(232, 212, 168,0.16));
+            filter: drop-shadow(0 0 32px rgba(103, 232, 249,0.28))
+                    drop-shadow(0 0 64px rgba(165, 243, 252,0.16));
         }
         /* ═══ Signature choreography — eye → beam reveal → wordmark ══
            Three simultaneous motions during the handoff: eye blooms and
@@ -2717,7 +2723,7 @@ def inject_app_styles() -> None:
         .pt-cmdk-box {
             width: min(560px, 90vw); border-radius: var(--r-xl);
             background: var(--glass-tint); border: 1px solid var(--glass-border);
-            box-shadow: 0 32px 80px rgba(0,0,0,0.70), 0 0 60px rgba(201, 163, 71,0.06);
+            box-shadow: 0 32px 80px rgba(0,0,0,0.70), 0 0 60px rgba(103, 232, 249,0.06);
             backdrop-filter: var(--blur-3); overflow: hidden;
             animation: pt-cmdk-in 250ms var(--e-spring) both;
             position: relative;
@@ -2769,20 +2775,20 @@ def inject_app_styles() -> None:
             width: 160px; height: 160px; border-radius: 50%;
             position: relative; margin: 40px auto;
             background: radial-gradient(circle at 35% 35%,
-                rgba(201, 163, 71,0.6) 0%, rgba(232, 212, 168,0.3) 60%, transparent 80%);
+                rgba(103, 232, 249,0.6) 0%, rgba(165, 243, 252,0.3) 60%, transparent 80%);
             filter: blur(0.5px);
             box-shadow: 0 0 60px var(--hot-glow), 0 0 120px var(--cool-glow);
             animation: pt-orb-breathe 4s ease-in-out infinite;
         }
         .pt-gen-orb::before {
             content: ""; position: absolute; inset: -15px;
-            border: 1px solid rgba(201, 163, 71,0.25);
+            border: 1px solid rgba(103, 232, 249,0.25);
             border-radius: 50%;
             animation: pt-ring1 20s linear infinite;
         }
         .pt-gen-orb::after {
             content: ""; position: absolute; inset: -30px;
-            border: 1px solid rgba(232, 212, 168,0.18);
+            border: 1px solid rgba(165, 243, 252,0.18);
             border-radius: 50%;
             animation: pt-ring2 13s linear infinite;
         }
@@ -2800,7 +2806,7 @@ def inject_app_styles() -> None:
             position: fixed; pointer-events: none; z-index: 9999;
             width: 32px; height: 32px; border-radius: 50%;
             background: radial-gradient(circle,
-                rgba(201, 163, 71,0.6) 0%, rgba(232, 212, 168,0.25) 50%, transparent 75%);
+                rgba(103, 232, 249,0.6) 0%, rgba(165, 243, 252,0.25) 50%, transparent 75%);
             mix-blend-mode: screen;
             transform: translate(-50%, -50%);
             transition: width 200ms var(--e-smooth), height 200ms var(--e-smooth),
@@ -2822,7 +2828,7 @@ def inject_app_styles() -> None:
         .pt-trail {
             position: fixed; pointer-events: none; z-index: 9998;
             width: 4px; height: 4px; border-radius: 50%;
-            background: rgba(201, 163, 71,0.5);
+            background: rgba(103, 232, 249,0.5);
             transform: translate(-50%, -50%);
             /* Perf: fading is driven imperatively via the pool
                recycler in the cursor script, so no CSS keyframes
@@ -3709,6 +3715,9 @@ def inject_app_styles() -> None:
             unsafe_allow_html=True,
         )
 
+    # ── JARVIS HUD override layer (always last so cascade order wins) ──
+    inject_jarvis_overrides()
+
 
 def render_section_heading(kicker: str, title: str, body: str) -> None:
     kicker_html = f'<div class="pt-section-kicker">{escape(kicker)}</div>' if kicker else ""
@@ -3793,11 +3802,27 @@ def render_app_header() -> None:
     pc_cls = "pt-pt-active" if current_pt == "Postcard" else ""
     st_cls = "pt-pt-active" if current_pt == "Sticker" else ""
     sp_cls = "pt-pt-active" if current_pt == "Screen print" else ""
+
+    # Preserve the current workspace when switching product type so a user
+    # who is on the AR setup page doesn't get bumped back to Front artwork
+    # the moment they click Sticker / Screen print / Postcard.
+    ws_to_param = {
+        AR_WORKSPACE: "ar",
+        POSTCARD_BACK_WORKSPACE: "postcard_back",
+        QR_INTEGRATION_WORKSPACE: "qr",
+        PNG_CONVERTER_WORKSPACE: "png",
+        FRONT_ARTWORK_WORKSPACE: "front",
+    }
+    ws_qs = ""
+    current_ws_param = ws_to_param.get(ws, "")
+    if current_ws_param:
+        ws_qs = f"&amp;ws={current_ws_param}"
+
     pt_bar = (
         '<div class="pt-product-type-bar">'
-        f'<a href="?mode={mode}&amp;pt=Postcard" target="_self" class="pt-pt-btn {pc_cls}">Postcard</a>'
-        f'<a href="?mode={mode}&amp;pt=Sticker" target="_self" class="pt-pt-btn {st_cls}">Sticker</a>'
-        f'<a href="?mode={mode}&amp;pt=Screen print" target="_self" class="pt-pt-btn {sp_cls}">Screen print</a>'
+        f'<a href="?mode={mode}{ws_qs}&amp;pt=Postcard" target="_self" class="pt-pt-btn {pc_cls}">Postcard</a>'
+        f'<a href="?mode={mode}{ws_qs}&amp;pt=Sticker" target="_self" class="pt-pt-btn {st_cls}">Sticker</a>'
+        f'<a href="?mode={mode}{ws_qs}&amp;pt=Screen print" target="_self" class="pt-pt-btn {sp_cls}">Screen print</a>'
         '</div>'
     )
 
@@ -3892,9 +3917,19 @@ def _run_library_remove(slug: str, title: str) -> None:
                 state="complete",
                 expanded=False,
             )
+        # Top-right toast so the user gets an unambiguous "done" signal
+        # even if Streamlit collapses the status card on the rerun.
+        try:
+            st.toast(f"🗑️ Removed '{title}'", icon="✅")
+        except Exception:
+            pass
         # Clear the confirm toggle so it doesn't stay armed on rerender.
         st.session_state.pop(f"library_remove_confirm_{slug}", None)
-        time.sleep(0.2)
+        # Bump the settle time so the status widget can render its
+        # "complete" state before the rerun blows away the dialog —
+        # otherwise the user only sees "Removing publish…" and never the
+        # ✅ confirmation.
+        time.sleep(0.8)
         st.rerun()
     except Exception as exc:
         try:
@@ -3997,7 +4032,7 @@ def _render_library_dialog() -> None:
                         f'style="display:inline-flex; align-items:center; gap:6px; '
                         f'padding:3px 10px; margin-top:2px; '
                         f'border-radius:999px; text-decoration:none !important; '
-                        f'border: 1px solid rgba(201,163,71,0.35); '
+                        f'border: 1px solid rgba(103,232,249,0.35); '
                         f'color: var(--hot) !important; '
                         f'font-family: SFMono-Regular, Menlo, monospace; '
                         f'font-size: 11.5px;">'
@@ -4008,27 +4043,21 @@ def _render_library_dialog() -> None:
                         unsafe_allow_html=True,
                     )
             with head[1]:
-                # Two-step remove: the user must arm the deletion by
-                # ticking the confirm toggle.  Prevents a stray click
-                # from nuking a postcard that's already printed and
-                # shipped.  Once confirmed, the button triggers a full
-                # "remove + redeploy to Cloudflare" cycle so the live
-                # site reflects the change immediately.
-                confirm_key = f"library_remove_confirm_{slug}"
-                confirmed = st.checkbox(
-                    "Confirm remove",
-                    key=confirm_key,
-                    help="Tick to enable the Remove button.",
-                )
+                # One-click remove.  No more "tick a confirm checkbox first
+                # then click the button" — the long redeploy step itself
+                # acts as the safeguard (the user will see the deploy
+                # running and can close the dialog to abort).  If a stray
+                # click is a real concern, Luke can dial in a JS confirm
+                # later via st.dialog, but the friction-free flow is the
+                # default now.
                 if st.button(
-                    "Remove",
+                    "🗑️ Remove",
                     key=f"library_remove_{slug}",
                     help=(
                         "Unregister this postcard, wipe its print-ready "
                         "files, and redeploy the gallery to Cloudflare."
                     ),
-                    type="primary" if confirmed else "secondary",
-                    disabled=not confirmed,
+                    type="primary",
                     width="stretch",
                 ):
                     _run_library_remove(slug, title)
@@ -5397,26 +5426,34 @@ def render_video_workspace(
             if st.session_state.show_video_gallery:
                 render_video_full_gallery(all_video_runs)
             else:
-                render_section_heading("Video", "AR animation generator", "")
-
-                if stage_preview:
-                    st.image(stage_preview, caption="AR stage preview with chroma-key sides", width="stretch")
-
-                _video_generation_monitor()
-
-                if st.session_state.latest_video_run:
-                    render_latest_video_run(st.session_state.latest_video_run)
-                elif not is_running(_get_session_id()):
-                    st.info("Generated animation previews and files will appear here.")
-
                 selected_video_run = get_selected_video_run(all_video_runs)
+
+                # Show the extend panel at the TOP of the middle column so it is
+                # immediately visible after clicking "Edit / extend" in the history —
+                # no scrolling required.  A "✕ Close" button lets the user dismiss it
+                # and return to the normal generation view.
                 if selected_video_run:
+                    if st.button("✕ Close extend panel", key="close_extend_panel", width="stretch"):
+                        st.session_state.video_selected_animation_metadata_path = ""
+                        st.rerun()
                     render_video_edit_extend_panel(
                         selected_video_run,
                         api_key=api_key,
                         gemini_api_key=gemini_api_key,
                         xai_api_key=xai_api_key,
                     )
+                else:
+                    render_section_heading("Video", "AR animation generator", "")
+
+                    if stage_preview:
+                        st.image(stage_preview, caption="AR stage preview with chroma-key sides", width="stretch")
+
+                    _video_generation_monitor()
+
+                    if st.session_state.latest_video_run:
+                        render_latest_video_run(st.session_state.latest_video_run)
+                    elif not is_running(_get_session_id()):
+                        st.info("Generated animation previews and files will appear here.")
 
     # ── RIGHT COLUMN: gallery / history ─────────────────────────────────────
     with video_layout[2]:
@@ -7504,6 +7541,7 @@ def render_recent_video_runs(
                 width="stretch",
             ):
                 st.session_state.video_selected_animation_metadata_path = run_meta_path
+                st.session_state.show_video_gallery = False
                 st.rerun()
             bm_label = "Unsave" if is_bookmarked else "Save"
             if btn_cols[1].button(
@@ -9769,6 +9807,102 @@ def build_final_front_export_items() -> list[dict[str, Any]]:
     return items
 
 
+def build_final_sticker_export_items() -> list[dict[str, Any]]:
+    """List previously-generated sticker artworks for the QR source picker.
+
+    Mirrors ``build_final_front_export_items`` but reads STICKER_OUTPUTS_DIR
+    and filters for ``product_type == 'Sticker'``.  Each returned item plugs
+    into the same downstream QR rendering / export pipeline that postcards
+    use — only the source-of-truth folder differs.
+    """
+    sticker_history = [
+        entry
+        for entry in load_recent_generation_history(STICKER_OUTPUTS_DIR, limit=None)
+        if entry.get("product_type") == "Sticker"
+        and entry.get("design_surface") in ("front_artwork", "sticker_redesign")
+    ]
+    items: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    image_exts = (".png", ".tif", ".tiff", ".jpg", ".jpeg")
+    for entry in sticker_history:
+        # Try the stored absolute paths first.  When metadata predates the
+        # workspace migration, those paths are stale, so fall back to the
+        # filenames + the (freshly-resolved) generation_folder_path that
+        # ``load_recent_generation_history`` overwrites for us.
+        sticker_path = ""
+        candidates: list[str] = []
+
+        # Always derive folder from the metadata file itself — the JSON-
+        # stored ``generation_folder_path`` is unreliable across moves
+        # (and ``load_recent_generation_history`` uses setdefault, so it
+        # won't overwrite a stale value).
+        meta_path_str = entry.get("metadata_path", "")
+        meta_folder = Path(meta_path_str).parent if meta_path_str else None
+
+        output_filenames = entry.get("output_filenames", [])
+        if isinstance(output_filenames, list) and meta_folder:
+            for fname in output_filenames:
+                if isinstance(fname, str):
+                    candidates.append(str(meta_folder / fname))
+        # Last resort: scan the folder for any non-QR/source/preview image.
+        if meta_folder and meta_folder.exists():
+            for child in meta_folder.iterdir():
+                if (
+                    child.is_file()
+                    and child.suffix.lower() in image_exts
+                    and "_qr_front" not in child.stem.lower()
+                    and "_source" not in child.stem.lower()
+                    and "preview" not in child.stem.lower()
+                ):
+                    candidates.append(str(child))
+        # Stored absolute paths only as a last fallback (may be stale).
+        output_paths = entry.get("output_paths", [])
+        if isinstance(output_paths, list):
+            candidates.extend([p for p in output_paths if isinstance(p, str)])
+
+        for cand in candidates:
+            p = Path(cand)
+            if "_qr_front" in p.stem.lower():
+                continue  # downstream QR artifact, skip
+            if p.exists() and p.suffix.lower() in image_exts:
+                sticker_path = str(p.resolve())
+                break
+        if not sticker_path or sticker_path in seen_paths:
+            continue
+        seen_paths.add(sticker_path)
+
+        title = summarize_text(
+            entry.get("original_user_prompt")
+            or entry.get("generation_request_text")
+            or entry.get("display_prompt_summary", ""),
+            max_length=45,
+        )
+        # Live folder name from disk, not stale JSON.
+        live_folder = Path(sticker_path).parent
+        folder_name = live_folder.name
+        shape = entry.get("sticker_shape", "")
+        label_parts = [part for part in [title, shape, folder_name] if part]
+        label = " · ".join(label_parts[:2]) or folder_name
+        items.append(
+            {
+                "id": f"sticker_export:{sticker_path}",
+                "kind": "sticker_export",
+                "label": label,
+                "source_path": sticker_path,
+                "folder_name": folder_name,
+                "folder_path": str(live_folder),
+                "metadata_path": entry.get("metadata_path", ""),
+                "postcard_code": "",   # not applicable for stickers
+                "serial_number": None,
+                "serial_code": "",
+                "title": title or folder_name,
+                "display_prompt_summary": title,
+                "sticker_shape": shape,
+            }
+        )
+    return items
+
+
 def load_uploaded_qr_image(uploaded_file: Any) -> Image.Image:
     with Image.open(BytesIO(uploaded_file.getvalue())) as image:
         return image.convert("RGB").copy()
@@ -9790,10 +9924,16 @@ QR_SOURCE_MODE_LABELS = {
 def _ar_gallery_qr_target_url() -> str | None:
     """Return the public URL the AR gallery QR should encode, or None.
 
-    Prefers the env var (in case the cached deploy state is stale — e.g. right
-    after attaching a custom domain) and otherwise falls back to whatever the
-    last successful ``deploy_gallery()`` call stored.
+    Line-aware: if the user has picked a publish line in the AR setup UI,
+    the QR encodes that line's subdomain (e.g. timberwolf.vizualizeronline.com).
+    Falls back to the legacy combined-gallery URL when no line is selected.
     """
+    chosen_line = str(st.session_state.get("ar_publish_line", "") or "")
+    if chosen_line and chosen_line in eightwall_publish.LINES:
+        try:
+            return eightwall_publish.public_url_for(chosen_line)
+        except Exception:
+            pass
     try:
         return eightwall_publish.gallery_public_url()
     except Exception:
@@ -9918,6 +10058,7 @@ def save_qr_integrated_front_export(
         position_offset_x_px=position_offset_x_px,
         position_offset_y_px=position_offset_y_px,
         bottom_text=bottom_text,
+        surface_label="STICKERS" if is_sticker_product(_pt) else None,
     )
     qr_source_path = path_bundle.generation_dir / f"{path_bundle.file_base}_qr_source.png"
 
@@ -10068,6 +10209,27 @@ def render_latest_qr_run(latest_qr_run: dict[str, Any]) -> None:
 
 
 def _qr_integration_source_options() -> tuple[list[str], list[dict[str, Any]], list[FinalPostcardDesign]]:
+    """Return the source-picker options for the QR workspace.
+
+    Product-aware: when the user is in Sticker mode, the picker shows
+    sticker exports (from Designs/Stickers/) instead of postcard sources.
+    Postcards remain the default for any non-sticker product type.
+
+    Returns ``(option_labels, items_for_first_kind, library_postcards)``.
+    ``items_for_first_kind`` is the list backing whichever export-kind is
+    listed first — sticker exports for Sticker mode, postcard front
+    exports otherwise — so the downstream selectbox can index into it.
+    """
+    if is_sticker_product(_session_product_type()):
+        sticker_items = build_final_sticker_export_items()
+        options: list[str] = []
+        if sticker_items:
+            options.append("Final sticker exports")
+        options.append("Upload from computer")
+        # Postcard library is irrelevant for sticker QR — return empty.
+        return options, sticker_items, []
+
+    # Default: postcard sources
     final_front_items = build_final_front_export_items()
     _, library_postcards = list_final_postcard_designs()
     source_options: list[str] = []
@@ -10080,33 +10242,62 @@ def _qr_integration_source_options() -> tuple[list[str], list[dict[str, Any]], l
 
 
 def render_qr_source_pick_controls() -> None:
-    """Left column only: widgets for choosing the front artwork source."""
-    source_options, final_front_items, library_postcards = _qr_integration_source_options()
+    """Left column only: widgets for choosing the front artwork source.
+
+    Product-aware: in Sticker mode, the picker offers sticker exports
+    and uploads.  In Postcard mode, it offers slogan exports, the
+    design library, and uploads (original behaviour).
+    """
+    source_options, primary_items, library_postcards = _qr_integration_source_options()
     if st.session_state.qr_source_type not in source_options:
         st.session_state.qr_source_type = source_options[0]
 
-    setup_columns = st.columns([1, 1], gap="large")
-    setup_columns[0].selectbox(
-        "Front artwork source",
-        options=source_options,
-        key="qr_source_type",
-        help="Final exports include the composed front from the slogan step. Library uses raw postcard designs. Upload picks any file from your computer.",
+    _is_sticker = is_sticker_product(_session_product_type())
+    source_label = "Sticker artwork source" if _is_sticker else "Front artwork source"
+    source_help = (
+        "Pick a previously-generated sticker design, or upload a custom one."
+        if _is_sticker
+        else "Final exports include the composed front from the slogan step. "
+             "Library uses raw postcard designs. Upload picks any file from your computer."
     )
 
-    if st.session_state.qr_source_type == "Final slogan exports":
-        final_lookup = {item["id"]: item for item in final_front_items}
+    setup_columns = st.columns([1, 1], gap="large")
+    setup_columns[0].selectbox(
+        source_label,
+        options=source_options,
+        key="qr_source_type",
+        help=source_help,
+    )
+
+    qtype = st.session_state.qr_source_type
+
+    if qtype == "Final sticker exports":
+        sticker_lookup = {item["id"]: item for item in primary_items}
+        if (
+            not st.session_state.get("qr_selected_sticker_id")
+            or st.session_state.qr_selected_sticker_id not in sticker_lookup
+        ):
+            st.session_state.qr_selected_sticker_id = primary_items[0]["id"]
+        setup_columns[1].selectbox(
+            "Sticker design",
+            options=list(sticker_lookup.keys()),
+            key="qr_selected_sticker_id",
+            format_func=lambda item_id: sticker_lookup[item_id]["label"],
+        )
+    elif qtype == "Final slogan exports":
+        final_lookup = {item["id"]: item for item in primary_items}
         if (
             not st.session_state.qr_selected_final_front_id
             or st.session_state.qr_selected_final_front_id not in final_lookup
         ):
-            st.session_state.qr_selected_final_front_id = final_front_items[0]["id"]
+            st.session_state.qr_selected_final_front_id = primary_items[0]["id"]
         setup_columns[1].selectbox(
             "Final front export",
             options=list(final_lookup.keys()),
             key="qr_selected_final_front_id",
             format_func=lambda item_id: final_lookup[item_id]["label"],
         )
-    elif st.session_state.qr_source_type == "Original design library":
+    elif qtype == "Original design library":
         postcard_lookup = {postcard.postcard_code: postcard for postcard in library_postcards}
         if (
             not st.session_state.qr_selected_postcard_code
@@ -10120,11 +10311,14 @@ def render_qr_source_pick_controls() -> None:
             key="qr_selected_postcard_code",
         )
     else:
+        # Upload from computer
+        uploader_label = "Upload sticker file" if _is_sticker else "Upload front file"
         uploaded_front = setup_columns[1].file_uploader(
-            "Upload front file",
+            uploader_label,
             type=None,
             key="qr_front_artwork_upload",
-            help="Any supported design file (PNG, TIFF, JPEG, AI, PDF, etc.).",
+            help="Any supported design file (PNG, TIFF, JPEG, AI, PDF, etc.). "
+                 "For stickers, transparent PNG preserves the die-cut shape.",
         )
         if uploaded_front is not None:
             dest = _persist_user_upload_file(uploaded_front, "qr_integration", "front")
@@ -10134,15 +10328,24 @@ def render_qr_source_pick_controls() -> None:
 
 def compute_qr_integration_source_item() -> dict[str, Any] | None:
     """Derive the current front source from session state (no widgets). Safe for the center column."""
-    source_options, final_front_items, library_postcards = _qr_integration_source_options()
+    source_options, primary_items, library_postcards = _qr_integration_source_options()
     qtype = st.session_state.get("qr_source_type", "")
     if qtype not in source_options:
         qtype = source_options[0] if source_options else ""
 
-    if qtype == "Final slogan exports":
-        if not final_front_items:
+    if qtype == "Final sticker exports":
+        if not primary_items:
             return None
-        final_lookup = {item["id"]: item for item in final_front_items}
+        sticker_lookup = {item["id"]: item for item in primary_items}
+        sid = st.session_state.get("qr_selected_sticker_id", "")
+        if sid not in sticker_lookup:
+            sid = primary_items[0]["id"]
+        return sticker_lookup[sid]
+
+    if qtype == "Final slogan exports":
+        if not primary_items:
+            return None
+        final_lookup = {item["id"]: item for item in primary_items}
         sid = st.session_state.get("qr_selected_final_front_id", "")
         if sid not in final_lookup:
             sid = final_front_items[0]["id"]
@@ -10268,6 +10471,11 @@ def render_qr_integration_center_preview() -> None:
             position_offset_x_px=int(st.session_state.qr_badge_offset_x_px),
             position_offset_y_px=int(st.session_state.qr_badge_offset_y_px),
             bottom_text=st.session_state.get("qr_bottom_text", ""),
+            surface_label=(
+                "STICKERS"
+                if is_sticker_product(_session_product_type())
+                else None
+            ),
         )
     except Exception as exc:
         st.error(f"Could not build QR preview: {exc}")
@@ -10773,6 +10981,57 @@ def _ar_upload_to_disk(
             except Exception:
                 pass
     return stable_path
+
+
+def _ar_apply_sticker_bg_removal(source_marker: Path) -> Path:
+    """Return a background-removed PNG path for the given sticker marker.
+
+    Uses the same ``remove_sticker_background`` (rembg) pipeline as the
+    sticker animation tab so the AR marker is always just the sticker
+    silhouette on transparent pixels — no rectangular backdrop is fed
+    into the 8th Wall image-target or the slogan / QR compositor.
+
+    Only the outermost white canvas background is stripped — the
+    sticker's own black outline and inner white border (which are
+    part of the artwork) are preserved exactly as the source has
+    them.  Users can manually adjust the outline thickness in
+    Illustrator after export.
+
+    The output is content-addressed (hash of input file bytes) and
+    cached in ``AR OUTPUTS/_staging/`` so flipping a placement slider
+    doesn't re-run rembg on every Streamlit rerun.  The ``bgrem3_``
+    prefix is a cache-bust over earlier outputs that incorrectly
+    stripped the sticker's built-in black border.
+    """
+    source_path = Path(source_marker)
+    if not source_path.exists():
+        return source_path
+
+    raw_bytes = source_path.read_bytes()
+    digest = hashlib.sha1(raw_bytes).hexdigest()[:12]
+
+    out_dir = eightwall_publish.AR_OUTPUTS_DIR / "_staging"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"bgrem3_{source_path.stem}__{digest}.png"
+    if out_path.exists():
+        return out_path
+
+    with cool_loading("Removing sticker background…", kind="render"):
+        with Image.open(source_path) as src_image:
+            rgba_source = src_image.convert("RGBA").copy()
+        cleaned = remove_sticker_background(rgba_source)
+
+    tmp_path = out_path.with_suffix(out_path.suffix + ".part")
+    cleaned.save(tmp_path, format="PNG", optimize=True)
+    try:
+        tmp_path.replace(out_path)
+    except Exception:
+        cleaned.save(out_path, format="PNG", optimize=True)
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return out_path
 
 
 @st.cache_data(ttl=120, show_spinner=False)
@@ -11284,6 +11543,11 @@ def _ar_render_finalized_pair(
                 position_offset_x_px=int(qr_nudge_x),
                 position_offset_y_px=int(qr_nudge_y),
                 bottom_text=qr_bottom_text,
+                surface_label=(
+                    "STICKERS"
+                    if is_sticker_product(_session_product_type())
+                    else None
+                ),
             )
 
         back_config = PostcardBackConfig(
@@ -13299,94 +13563,246 @@ def _ar_iphone_mockup_html(
     caption: str | None = None,
     frame_px: int = 360,
 ) -> str:
-    """Return HTML that renders ``composite`` inside a stylised iPhone
-    frame.  Used as the plane-editor preview so the user sees a proper
-    phone-shaped WYSIWYG view of the AR scene.
+    """Return HTML that renders ``composite`` inside a JARVIS-style
+    holographic iPhone frame.  Used as the plane-editor preview so the
+    user sees a proper phone-shaped WYSIWYG view of the AR scene.
 
     The frame itself is pure CSS — a rounded dark chassis, a Dynamic
-    Island-style pill cut-out, and a Home-indicator bar — so it's
-    razor-sharp at any DPI and renders instantly.  The composite image
-    is embedded as a base64 data-URI so session state doesn't have to
-    juggle temp files.
+    Island-style pill cut-out, and a Home-indicator bar — wrapped in a
+    JARVIS HUD halo (cyan glow, corner crosshairs, status pulse, and a
+    scanning sweep across the display).  Razor-sharp at any DPI; the
+    composite image is embedded as a base64 data-URI so session state
+    doesn't have to juggle temp files.
     """
     buf = BytesIO()
     composite.save(buf, format="PNG", optimize=False)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     data_url = f"data:image/png;base64,{b64}"
 
+    # Unique id so multiple mockups on one page don't collide.
+    uid = uuid.uuid4().hex[:8]
+
     cap_html = ""
     if caption:
         cap_html = (
-            "<div style=\"margin-top:14px;color:rgba(255,255,255,0.55);"
-            "font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display',"
-            "'Segoe UI',sans-serif;font-size:12px;text-align:center;"
-            "letter-spacing:0.02em;\">"
-            f"{escape(caption)}</div>"
+            f"<div style=\"margin-top:18px;color:#7B8AB0;"
+            f"font-family:'JetBrains Mono',ui-monospace,monospace;"
+            f"font-size:10px;text-align:center;text-transform:uppercase;"
+            f"letter-spacing:0.25em;font-weight:700;\">"
+            f"◇ {escape(caption)}</div>"
         )
 
+    halo_w = frame_px + 60
+
     return f"""
-    <div style="display:flex;flex-direction:column;align-items:center;
-                padding:8px 0 20px;">
-      <div style="
-        position:relative;
-        width:{frame_px}px;
+    <style>
+    @keyframes jvScanSweep_{uid} {{
+        0%   {{ transform: translateY(-110%); opacity: 0; }}
+        15%  {{ opacity: 0.9; }}
+        85%  {{ opacity: 0.9; }}
+        100% {{ transform: translateY(110%); opacity: 0; }}
+    }}
+    @keyframes jvHaloBreathe_{uid} {{
+        0%, 100% {{ opacity: 0.55; transform: scale(1); }}
+        50%      {{ opacity: 0.85; transform: scale(1.04); }}
+    }}
+    @keyframes jvPulseDot_{uid} {{
+        0%, 100% {{ opacity: 1; transform: scale(1); }}
+        50%      {{ opacity: 0.45; transform: scale(0.85); }}
+    }}
+    @keyframes jvOrbitRing_{uid} {{
+        from {{ transform: rotate(0deg); }}
+        to   {{ transform: rotate(360deg); }}
+    }}
+    .jv-phone-stage-{uid} {{
+        position: relative;
+        width: {halo_w}px;
+        display: flex; flex-direction: column;
+        align-items: center; justify-content: center;
+        padding: 36px 0 32px;
+        margin: 0 auto;
+    }}
+    .jv-phone-stage-{uid}::before {{
+        content: '';
+        position: absolute;
+        width: {halo_w + 80}px; height: {halo_w + 80}px;
+        border-radius: 50%;
+        background: radial-gradient(circle at center,
+            rgba(103, 232, 249, 0.18) 0%,
+            rgba(167, 139, 250, 0.10) 35%,
+            transparent 70%);
+        filter: blur(20px);
+        animation: jvHaloBreathe_{uid} 4.5s ease-in-out infinite;
+        pointer-events: none; z-index: 0;
+    }}
+    .jv-phone-stage-{uid}::after {{
+        content: '';
+        position: absolute;
+        width: {halo_w + 40}px; height: {halo_w + 40}px;
+        border-radius: 50%;
+        border: 1px dashed rgba(103, 232, 249, 0.25);
+        animation: jvOrbitRing_{uid} 60s linear infinite;
+        pointer-events: none; z-index: 0;
+    }}
+    .jv-phone-status-{uid} {{
+        position: relative; z-index: 2;
+        display: flex; align-items: center; gap: 10px;
+        margin-bottom: 18px;
+        font-family: 'JetBrains Mono', ui-monospace, monospace;
+        font-size: 10px;
+        letter-spacing: 0.3em;
+        text-transform: uppercase;
+        font-weight: 700;
+        color: #67E8F9;
+    }}
+    .jv-phone-status-{uid} .dot {{
+        width: 7px; height: 7px; border-radius: 50%;
+        background: #34D399;
+        box-shadow: 0 0 10px #34D399, 0 0 22px rgba(52, 211, 153, 0.5);
+        animation: jvPulseDot_{uid} 1.6s ease-in-out infinite;
+    }}
+    .jv-phone-status-{uid} .tail {{
+        width: 60px; height: 1px;
+        background: linear-gradient(to right, rgba(103, 232, 249, 0.5), transparent);
+    }}
+    .jv-phone-corner-{uid} {{
+        position: absolute;
+        width: 16px; height: 16px;
+        border: 1px solid rgba(103, 232, 249, 0.55);
+        pointer-events: none; z-index: 3;
+    }}
+    .jv-phone-corner-{uid}.tl {{ top: 14px;    left: 8px;   border-right: none; border-bottom: none; }}
+    .jv-phone-corner-{uid}.tr {{ top: 14px;    right: 8px;  border-left: none;  border-bottom: none; }}
+    .jv-phone-corner-{uid}.bl {{ bottom: 30px; left: 8px;   border-right: none; border-top: none; }}
+    .jv-phone-corner-{uid}.br {{ bottom: 30px; right: 8px;  border-left: none;  border-top: none; }}
+    .jv-phone-chassis-{uid} {{
+        position: relative;
+        width: {frame_px}px;
         aspect-ratio: 9/19.5;
-        background:linear-gradient(145deg,#1e1e20 0%,#0b0b0c 100%);
-        border-radius:48px;
-        padding:16px 12px;
+        background: linear-gradient(145deg, #1e2336 0%, #0a0e1a 100%);
+        border-radius: 48px;
+        padding: 16px 12px;
         box-shadow:
-          0 28px 60px rgba(0,0,0,0.55),
-          0 2px 0 rgba(255,255,255,0.04) inset,
-          0 0 0 1.5px #2a2a2e inset;
-        transform:perspective(1400px) rotateX(1.5deg);
-      ">
-        <div style="
-          position:absolute;inset:5px;
-          border-radius:44px;
-          background:linear-gradient(145deg,#3a3a3e,#111);
-          z-index:0;
-        "></div>
-        <div style="
-          position:relative;
-          width:100%;
-          height:100%;
-          border-radius:36px;
-          overflow:hidden;
-          background:#000;
-          z-index:1;
-          box-shadow:0 0 0 2px #000 inset;
-        ">
-          <div style="
-            position:absolute;top:10px;left:50%;
-            transform:translateX(-50%);
-            width:110px;height:28px;
-            background:#000;
-            border-radius:14px;
-            z-index:3;
-            box-shadow:0 0 0 1px #1a1a1a;
-          "></div>
-          <div style="
-            position:absolute;bottom:6px;left:50%;
-            transform:translateX(-50%);
-            width:120px;height:4px;
-            background:rgba(255,255,255,0.85);
-            border-radius:3px;
-            z-index:3;
-          "></div>
-          <div style="
-            position:absolute;inset:0;
-            background:#0a0a0a;
-            display:flex;align-items:center;justify-content:center;
-            z-index:1;
-          ">
-            <img src="{data_url}"
-                 alt="AR scene preview"
-                 style="max-width:100%;max-height:100%;
-                        object-fit:contain;
-                        display:block;" />
+            0 30px 70px rgba(0,0,0,0.65),
+            0 0 0 1px rgba(103, 232, 249, 0.35) inset,
+            0 0 40px rgba(103, 232, 249, 0.20),
+            0 0 90px rgba(103, 232, 249, 0.12),
+            0 2px 0 rgba(255,255,255,0.05) inset;
+        transform: perspective(1400px) rotateX(2deg);
+        z-index: 1;
+    }}
+    .jv-phone-bezel-{uid} {{
+        position: absolute; inset: 5px;
+        border-radius: 44px;
+        background: linear-gradient(145deg, #2a3149 0%, #0a0e1a 100%);
+        box-shadow: 0 0 0 0.5px rgba(103, 232, 249, 0.2) inset;
+        z-index: 0;
+    }}
+    .jv-phone-display-{uid} {{
+        position: relative;
+        width: 100%; height: 100%;
+        border-radius: 36px;
+        overflow: hidden;
+        background: #000;
+        z-index: 1;
+        box-shadow: 0 0 0 2px #000 inset, 0 0 18px rgba(103, 232, 249, 0.15) inset;
+    }}
+    .jv-phone-island-{uid} {{
+        position: absolute; top: 10px; left: 50%;
+        transform: translateX(-50%);
+        width: 110px; height: 28px;
+        background: #000;
+        border-radius: 14px;
+        z-index: 3;
+        box-shadow: 0 0 0 1px #1a1a1a, 0 0 8px rgba(103, 232, 249, 0.25);
+    }}
+    .jv-phone-home-{uid} {{
+        position: absolute; bottom: 6px; left: 50%;
+        transform: translateX(-50%);
+        width: 120px; height: 4px;
+        background: rgba(255,255,255,0.85);
+        border-radius: 3px;
+        z-index: 3;
+        box-shadow: 0 0 6px rgba(255,255,255,0.4);
+    }}
+    .jv-phone-screen-{uid} {{
+        position: absolute; inset: 0;
+        background: #050810;
+        display: flex; align-items: center; justify-content: center;
+        z-index: 1;
+        overflow: hidden;
+    }}
+    .jv-phone-screen-{uid} img {{
+        max-width: 100%; max-height: 100%;
+        object-fit: contain; display: block;
+        position: relative; z-index: 1;
+    }}
+    .jv-phone-scan-{uid} {{
+        position: absolute; left: 0; right: 0; height: 80px;
+        background: linear-gradient(to bottom,
+            transparent 0%,
+            rgba(103, 232, 249, 0.18) 45%,
+            rgba(103, 232, 249, 0.32) 50%,
+            rgba(103, 232, 249, 0.18) 55%,
+            transparent 100%);
+        z-index: 2;
+        animation: jvScanSweep_{uid} 4s cubic-bezier(0.6, 0, 0.4, 1) infinite;
+        mix-blend-mode: screen;
+        pointer-events: none;
+    }}
+    .jv-phone-grid-{uid} {{
+        position: absolute; inset: 0;
+        background-image:
+            linear-gradient(rgba(103, 232, 249, 0.05) 1px, transparent 1px),
+            linear-gradient(90deg, rgba(103, 232, 249, 0.05) 1px, transparent 1px);
+        background-size: 20px 20px;
+        pointer-events: none; z-index: 2;
+        mix-blend-mode: screen;
+    }}
+    .jv-phone-meta-{uid} {{
+        position: relative; z-index: 2;
+        display: flex; gap: 16px;
+        margin-top: 14px;
+        font-family: 'JetBrains Mono', ui-monospace, monospace;
+        font-size: 9px;
+        letter-spacing: 0.25em;
+        text-transform: uppercase;
+        color: #7B8AB0;
+    }}
+    .jv-phone-meta-{uid} .v {{ color: #67E8F9; }}
+    </style>
+    <div class="jv-phone-stage-{uid}">
+      <span class="jv-phone-corner-{uid} tl"></span>
+      <span class="jv-phone-corner-{uid} tr"></span>
+      <span class="jv-phone-corner-{uid} bl"></span>
+      <span class="jv-phone-corner-{uid} br"></span>
+
+      <div class="jv-phone-status-{uid}">
+        <span class="dot"></span>
+        <span>AR PREVIEW</span>
+        <span class="tail"></span>
+        <span style="color:#7B8AB0;">LIVE</span>
+      </div>
+
+      <div class="jv-phone-chassis-{uid}">
+        <div class="jv-phone-bezel-{uid}"></div>
+        <div class="jv-phone-display-{uid}">
+          <div class="jv-phone-island-{uid}"></div>
+          <div class="jv-phone-home-{uid}"></div>
+          <div class="jv-phone-screen-{uid}">
+            <img src="{data_url}" alt="AR scene preview"/>
+            <div class="jv-phone-grid-{uid}"></div>
+            <div class="jv-phone-scan-{uid}"></div>
           </div>
         </div>
       </div>
+
+      <div class="jv-phone-meta-{uid}">
+        <span>FPS · <span class="v">60</span></span>
+        <span>RES · <span class="v">{composite.width}×{composite.height}</span></span>
+        <span>SYNC · <span class="v">●</span></span>
+      </div>
+
       {cap_html}
     </div>
     """
@@ -13576,6 +13992,16 @@ def _ar_setup_get_heavy_cached(
         st.session_state.get("ar_finalize_slogan_letter_spacing", "Regular")
         or "Regular"
     ).strip() or "Regular"
+    color_override_1 = str(st.session_state.get("ar_slogan_color_1") or "").strip()
+    color_override_2 = str(st.session_state.get("ar_slogan_color_2") or "").strip()
+    color_override_3 = str(st.session_state.get("ar_slogan_color_3") or "").strip()
+    # Front-base / final TIFF dimensions follow the active product type.
+    # Postcard = 1410×1875 (4.7×6.25"), Sticker = 1200×1500 (4×5"),
+    # Screen print = 4200×4500 (14×15").  Including this in the cache key
+    # ensures swapping product types reprocesses the base preview at the
+    # correct aspect instead of serving a stale postcard-shaped one.
+    current_pt_for_heavy = _session_product_type()
+    front_target_size = artwork_target_pixels(current_pt_for_heavy)
     cache_key = (
         str(marker_path),
         marker_mtime_ns,
@@ -13583,6 +14009,10 @@ def _ar_setup_get_heavy_cached(
         slogan_layout,
         slogan_spacing,
         invalidation_token,
+        color_override_1,
+        color_override_2,
+        color_override_3,
+        front_target_size,
     )
     stash = st.session_state.get("_ar_setup_heavy_cache")
     if stash and stash.get("key") == cache_key:
@@ -13593,11 +14023,31 @@ def _ar_setup_get_heavy_cached(
     except Exception:
         palette = ("#1F3A5F", "#E8C547", "#F6F3EC")
 
+    # Apply user color overrides from the pickers if set.
+    palette = (
+        color_override_1 or palette[0],
+        color_override_2 or palette[1],
+        color_override_3 or palette[2],
+    )
+
     try:
-        front_base = load_processed_front_base_preview(marker_path)
+        if is_sticker_product(current_pt_for_heavy):
+            # Stickers: fit the source into the 4×5" transparent artboard
+            # instead of cropping.  Result is RGBA — the slogan / QR
+            # compositors and the print TIFF saver below all preserve
+            # alpha so the final sticker has no rectangular backdrop.
+            front_base = fit_image_into_transparent_artboard(
+                marker_path,
+                target_size=front_target_size,
+            )
+        else:
+            front_base = load_processed_front_base_preview(
+                marker_path,
+                target_size=front_target_size,
+            )
     except Exception:
         with Image.open(marker_path) as im:
-            front_base = im.convert("RGB").copy()
+            front_base = im.convert("RGBA" if is_sticker_product(current_pt_for_heavy) else "RGB").copy()
 
     slogan_text_clean = (slogan_text or "").strip()
     slogan_art: Image.Image | None = None
@@ -13700,6 +14150,7 @@ def _ar_setup_get_heavy_cached(
         "slogan_art_preview": slogan_art_preview,
         "edit_plan_preview": edit_plan_preview,
         "preview_scale": preview_scale,
+        "front_target_size_px": front_target_size,
     }
     st.session_state["_ar_setup_heavy_cache"] = {"key": cache_key, "value": value}
 
@@ -13749,6 +14200,7 @@ def _ar_setup_compute_previews(
     front_placement: SloganPlacementSettings,
     back_placement: SloganPlacementSettings,
     api_key: str = "",
+    skip_back: bool = False,
 ) -> dict[str, Any]:
     """Build all four preview images the AR setup page needs.
 
@@ -13809,6 +14261,13 @@ def _ar_setup_compute_previews(
                 front_with_slogan = front_base
         memo["front_with_slogan"] = (front_sig, front_with_slogan)
 
+    # Including the product type in the cache signature lets the user
+    # switch between Postcard / Sticker without us serving a stale badge
+    # tagline ("POSTCARDS COME TO LIFE" vs "STICKERS COME TO LIFE").
+    try:
+        _qr_surface_key = _session_product_type()
+    except Exception:
+        _qr_surface_key = ""
     qr_sig = (
         id(front_with_slogan),
         bool(include_qr),
@@ -13819,6 +14278,7 @@ def _ar_setup_compute_previews(
         int(qr_nudge_x),
         int(qr_nudge_y),
         qr_bottom_text,
+        _qr_surface_key,
     )
     cached_qr = memo.get("front_with_qr")
     if cached_qr is not None and cached_qr[0] == qr_sig:
@@ -13826,6 +14286,16 @@ def _ar_setup_compute_previews(
     else:
         front_with_qr = front_with_slogan
         if include_qr and qr_image is not None:
+            # Swap the badge's curved tagline from "POSTCARDS COME TO LIFE"
+            # to "STICKERS COME TO LIFE" when the active product is a
+            # sticker so the printed QR badge matches what the user is
+            # actually shipping.
+            try:
+                _surface_label_for_badge: str | None = (
+                    "STICKERS" if is_sticker_product(_session_product_type()) else None
+                )
+            except Exception:
+                _surface_label_for_badge = None
             try:
                 front_with_qr, _placement = render_qr_integrated_front(
                     front_with_slogan,
@@ -13837,49 +14307,55 @@ def _ar_setup_compute_previews(
                     position_offset_x_px=int(qr_nudge_x),
                     position_offset_y_px=int(qr_nudge_y),
                     bottom_text=qr_bottom_text,
+                    surface_label=_surface_label_for_badge,
                 )
             except Exception:
                 front_with_qr = front_with_slogan
         memo["front_with_qr"] = (qr_sig, front_with_qr)
 
-    back_sig = (
-        id(slogan_art),
-        location_name.strip(),
-        int(max(1, serial_number)),
-        tuple(str(c) for c in palette),
-        slogan_text_clean,
-        (
-            back_placement.scale_pct,
-            back_placement.offset_x_pct,
-            back_placement.offset_y_pct,
-            back_placement.rotation_deg,
-            back_placement.warp_style,
-            back_placement.warp_amount,
-            back_placement.text_spacing_pct,
-            back_placement.line_spacing_pct,
-        ),
-    )
-    cached_back = memo.get("back_with_slogan")
-    if cached_back is not None and cached_back[0] == back_sig:
-        back_with_slogan = cached_back[1]
-    else:
-        try:
-            back_config = PostcardBackConfig(
-                location_name=location_name.strip(),
-                slogan_text=slogan_text_clean,
-                serial_number=int(max(1, serial_number)),
-                border_colors=palette,
-            )
-            back_with_slogan = render_postcard_back_with_slogan_art(
-                back_config,
-                slogan_art=slogan_art if slogan_text_clean else None,
-                slogan_placement=back_placement if slogan_text_clean else None,
-            )
-        except Exception:
-            back_with_slogan = Image.new(
-                "RGB", (BACK_TARGET_WIDTH_PX, BACK_TARGET_HEIGHT_PX), "#f6f3ec"
-            )
-        memo["back_with_slogan"] = (back_sig, back_with_slogan)
+    # Stickers have no back side — skip the back composition entirely so
+    # the panel stays clean and the publish step doesn't write a
+    # spurious finalized_back.tiff for a single-side product.
+    back_with_slogan: Image.Image | None = None
+    if not skip_back:
+        back_sig = (
+            id(slogan_art),
+            location_name.strip(),
+            int(max(1, serial_number)),
+            tuple(str(c) for c in palette),
+            slogan_text_clean,
+            (
+                back_placement.scale_pct,
+                back_placement.offset_x_pct,
+                back_placement.offset_y_pct,
+                back_placement.rotation_deg,
+                back_placement.warp_style,
+                back_placement.warp_amount,
+                back_placement.text_spacing_pct,
+                back_placement.line_spacing_pct,
+            ),
+        )
+        cached_back = memo.get("back_with_slogan")
+        if cached_back is not None and cached_back[0] == back_sig:
+            back_with_slogan = cached_back[1]
+        else:
+            try:
+                back_config = PostcardBackConfig(
+                    location_name=location_name.strip(),
+                    slogan_text=slogan_text_clean,
+                    serial_number=int(max(1, serial_number)),
+                    border_colors=palette,
+                )
+                back_with_slogan = render_postcard_back_with_slogan_art(
+                    back_config,
+                    slogan_art=slogan_art if slogan_text_clean else None,
+                    slogan_placement=back_placement if slogan_text_clean else None,
+                )
+            except Exception:
+                back_with_slogan = Image.new(
+                    "RGB", (BACK_TARGET_WIDTH_PX, BACK_TARGET_HEIGHT_PX), "#f6f3ec"
+                )
+            memo["back_with_slogan"] = (back_sig, back_with_slogan)
 
     return {
         "palette": palette,
@@ -13888,6 +14364,7 @@ def _ar_setup_compute_previews(
         "front_with_slogan": front_with_slogan,
         "front_with_qr": front_with_qr,
         "back_with_slogan": back_with_slogan,
+        "front_target_size_px": heavy.get("front_target_size_px"),
     }
 
 
@@ -13935,15 +14412,24 @@ def _ar_setup_marker_picker(current_product_type: str) -> tuple[Path | None, str
             else:
                 st.error("The selected design file no longer exists on disk.")
     else:
+        if is_sticker_product(current_product_type):
+            upload_help = (
+                "The physical sticker the user will point their phone camera at. "
+                "TIFF / PNG / JPG accepted — upload your final 4 x 5 in "
+                "(1200 x 1500 px @ 300 DPI) print-ready file for the cleanest "
+                "finalized output."
+            )
+        else:
+            upload_help = (
+                "The physical postcard the user will point their phone camera at. "
+                "TIFFs are accepted — upload your final 4.7 x 6.25 in (1410 x 1875 px) "
+                "print-ready TIFF for the cleanest finalized output."
+            )
         upload = st.file_uploader(
             "Marker image (TIFF, PNG, or JPG)",
             type=["tif", "tiff", "png", "jpg", "jpeg", "webp"],
             key="ar_marker_upload",
-            help=(
-                "The physical postcard the user will point their phone camera at. "
-                "TIFFs are accepted — upload your final 4.7 x 6.25 in (1410 x 1875 px) "
-                "print-ready TIFF for the cleanest finalized output."
-            ),
+            help=upload_help,
         )
         if upload is not None:
             tmp_dir = eightwall_publish.AR_OUTPUTS_DIR / "_staging"
@@ -13975,10 +14461,10 @@ def _ar_step_placeholder(message: str) -> None:
     st.markdown(
         f"""
         <div role="note" aria-label="Setup hint" style="
-            border: 1px dashed rgba(232,212,168,0.26);
+            border: 1px dashed rgba(165,243,252,0.26);
             background: linear-gradient(180deg,
-                rgba(232,212,168,0.045) 0%,
-                rgba(232,212,168,0.015) 100%);
+                rgba(165,243,252,0.045) 0%,
+                rgba(165,243,252,0.015) 100%);
             border-radius: 14px;
             padding: 40px 22px;
             text-align: center;
@@ -14016,10 +14502,10 @@ def _reset_slogan_offsets(prefix: str) -> None:
 def _ar_status_chip(level: str, text: str) -> None:
     """Single-line status chip.  `level` ∈ {ok, warn, muted}."""
     border = {
-        "ok":    "rgba(201,163,71,0.42)",
-        "warn":  "rgba(232,212,168,0.55)",
-        "muted": "rgba(245,239,228,0.16)",
-    }.get(level, "rgba(245,239,228,0.16)")
+        "ok":    "rgba(103,232,249,0.42)",
+        "warn":  "rgba(165,243,252,0.55)",
+        "muted": "rgba(248,250,252,0.16)",
+    }.get(level, "rgba(248,250,252,0.16)")
     fg = {
         "ok":    "var(--hot)",
         "warn":  "var(--cool)",
@@ -14029,7 +14515,7 @@ def _ar_status_chip(level: str, text: str) -> None:
         f'<div role="status" style="display:inline-flex; align-items:center; gap:6px; '
         f'padding:4px 10px; border-radius: 999px; '
         f'border: 1px solid {border}; color: {fg}; '
-        f'background: rgba(16,13,9,0.45); '
+        f'background: rgba(11,16,32,0.45); '
         f'font-family: SFMono-Regular, Menlo, monospace; '
         f'font-size: 11.5px; letter-spacing: 0.01em; margin: 4px 0 10px 0;">'
         f'<span aria-hidden="true" style="width:6px; height:6px; border-radius:50%; '
@@ -14049,7 +14535,7 @@ def _ar_ships_card(rows: list[tuple[str, str]]) -> None:
     body_parts: list[str] = []
     for i, (key, value) in enumerate(rows):
         border_top = (
-            "border-top: 1px solid rgba(245,239,228,0.07);" if i > 0 else ""
+            "border-top: 1px solid rgba(248,250,252,0.07);" if i > 0 else ""
         )
         body_parts.append(
             '<div style="display:flex; justify-content:space-between; '
@@ -14063,9 +14549,9 @@ def _ar_ships_card(rows: list[tuple[str, str]]) -> None:
             '</div>'
         )
     st.markdown(
-        '<div aria-label="What ships on publish" style="border: 1px solid rgba(201,163,71,0.24); '
-        'background: linear-gradient(180deg, rgba(201,163,71,0.06) 0%, '
-        'rgba(16,13,9,0.55) 100%); '
+        '<div aria-label="What ships on publish" style="border: 1px solid rgba(103,232,249,0.24); '
+        'background: linear-gradient(180deg, rgba(103,232,249,0.06) 0%, '
+        'rgba(11,16,32,0.55) 100%); '
         'border-radius: 12px; padding: 8px 14px 6px; '
         'margin: 2px 0 12px 0;">'
         + "".join(body_parts)
@@ -14077,15 +14563,27 @@ def _ar_ships_card(rows: list[tuple[str, str]]) -> None:
 def render_ar_setup_page(api_key: str) -> None:
     """Two-step AR setup page.
 
-    Step 1 — Finalize design: slogan + QR + postcard back all in one block,
-    with the finalized front and back previewed in the middle column.
+    Step 1 — Finalize design: slogan + QR + (for postcards) postcard back
+    all in one block, with the finalized front (and back, for postcards)
+    previewed in the middle column.
 
     Step 2 — AR setup: 3D plane editor + chroma + publish flow.
+
+    Works for **postcards and stickers**.  Stickers reuse the exact same
+    slogan colour pickers, QR-code-on-front workflow, 3D plane editor,
+    chroma key, and Cloudflare publish path — the only differences are
+    cosmetic copy and the postcard back (which stickers skip entirely
+    since stickers are one-sided).
     """
+    current_product_type = _session_product_type()
+    is_sticker = is_sticker_product(current_product_type)
+    surface_label = "sticker" if is_sticker else "postcard"
+    SurfaceLabel = "Sticker" if is_sticker else "Postcard"
+
     render_section_heading(
         "Workspace",
         "AR setup",
-        "Finalize your postcard, then place the AR animation — two steps.",
+        f"Finalize your {surface_label}, then place the AR animation — two steps.",
     )
     render_status_message()
 
@@ -14095,7 +14593,6 @@ def render_ar_setup_page(api_key: str) -> None:
     # click would only show up after the next interaction.
     apply_pending_field_update("ar_finalize_slogan")
 
-    current_product_type = _session_product_type()
     last_pt = st.session_state.get("_ar_last_product_type")
     if last_pt is not None and last_pt != current_product_type:
         st.session_state.pop("ar_marker_pick", None)
@@ -14110,10 +14607,19 @@ def render_ar_setup_page(api_key: str) -> None:
     # Every widget below reuses the existing `ar_finalize_*` session state so
     # swapping layouts doesn't reset the user's tuning.
     with st.container(border=True):
+        step1_body = (
+            f"Pick the {surface_label}, type the slogan, decide on the QR — "
+            "front & back update live."
+            if not is_sticker
+            else (
+                f"Pick the {surface_label}, optionally type a slogan, decide on "
+                "the QR — the finalized design updates live."
+            )
+        )
         _ar_step_header(
             "01",
             "Finalize design",
-            "Pick the postcard, type the slogan, decide on the QR — front & back update live.",
+            step1_body,
         )
 
         step1_cols = st.columns([1, 2, 1], gap="large")
@@ -14123,12 +14629,45 @@ def render_ar_setup_page(api_key: str) -> None:
             _ar_subsection_label("Design", first=True)
             marker_path, marker_label = _ar_setup_marker_picker(current_product_type)
 
+            # Sticker-only background removal toggle.  Mirrors the same
+            # ``remove_sticker_background`` (rembg) pipeline used by the
+            # sticker animation tab so the AR marker is always just the
+            # sticker silhouette — no rectangular postcard-style backdrop.
+            # Cached by content hash so flipping a slider doesn't re-run
+            # rembg on every rerun.
+            if is_sticker and marker_path is not None:
+                st.toggle(
+                    "Remove background",
+                    key="ar_sticker_remove_bg",
+                    value=bool(st.session_state.get("ar_sticker_remove_bg", True)),
+                    help=(
+                        "Strip any white / solid background so only the sticker "
+                        "shape is used as the AR marker and baked into the print "
+                        "exports. Recommended for stickers with non-transparent "
+                        "source files."
+                    ),
+                )
+                if st.session_state.get("ar_sticker_remove_bg", True):
+                    try:
+                        marker_path = _ar_apply_sticker_bg_removal(marker_path)
+                    except Exception as bg_exc:
+                        st.warning(
+                            "Background removal failed for this sticker — "
+                            f"using the original image. Details: {bg_exc}"
+                        )
+
         if marker_path is None:
             with step1_cols[1]:
-                _ar_step_placeholder(
-                    "Pick a postcard on the left — the finalized front and back will "
-                    "render here side-by-side as a matched pair."
+                middle_placeholder_copy = (
+                    f"Pick a {surface_label} on the left — the finalized front "
+                    "and back will render here side-by-side as a matched pair."
+                    if not is_sticker
+                    else (
+                        f"Pick a {surface_label} on the left — the finalized "
+                        "design will render here."
+                    )
                 )
+                _ar_step_placeholder(middle_placeholder_copy)
             with step1_cols[2]:
                 _ar_step_placeholder(
                     "Slogan and QR placement sliders unlock once a design is selected."
@@ -14137,12 +14676,24 @@ def render_ar_setup_page(api_key: str) -> None:
 
         with step1_cols[0]:
             _ar_subsection_label("Slogan")
+            slogan_help_text = (
+                "Baked onto both the finalized front and the finalized back."
+                if not is_sticker
+                else (
+                    "Optional. Baked onto the sticker — leave blank to publish "
+                    "the sticker without a slogan."
+                )
+            )
             st.text_area(
                 "Slogan text",
                 key="ar_finalize_slogan",
                 height=90,
-                placeholder="e.g. Save the Turtles",
-                help="Baked onto both the finalized front and the finalized back.",
+                placeholder=(
+                    "e.g. Save the Turtles"
+                    if not is_sticker
+                    else "Optional — e.g. Save the Turtles"
+                ),
+                help=slogan_help_text,
             )
 
             # AI Slogan Idea Generator — looks at the picked postcard and
@@ -14188,26 +14739,102 @@ def render_ar_setup_page(api_key: str) -> None:
                 options=SLOGAN_LETTER_SPACING_OPTIONS,
                 key="ar_finalize_slogan_letter_spacing",
             )
-            st.text_input(
-                "Location (name drop)",
-                key="ar_finalize_location",
-                placeholder="City, state, or country",
-                help="Shown as the postmark on the back.",
+
+            # Slogan color pickers — auto-seeded from the design palette on
+            # first load or when the design changes. Works the same way for
+            # postcards and stickers; user can override any of the 3 colors.
+            _ar_palette_src = str(marker_path) if marker_path else ""
+            if st.session_state.get("_ar_slogan_color_palette_source") != _ar_palette_src and _ar_palette_src:
+                try:
+                    _ar_auto_colors = extract_primary_colors_from_design(marker_path)
+                except Exception:
+                    _ar_auto_colors = ("#1F3A5F", "#E8C547", "#F6F3EC")
+                st.session_state["_ar_slogan_color_palette_source"] = _ar_palette_src
+                st.session_state["ar_slogan_color_1"] = _ar_auto_colors[0]
+                st.session_state["ar_slogan_color_2"] = _ar_auto_colors[1]
+                st.session_state["ar_slogan_color_3"] = _ar_auto_colors[2]
+            st.caption(
+                f"Slogan colors — auto-matched from the {surface_label}. "
+                "Change any picker then regenerate."
             )
-            st.number_input(
-                "Postcard serial #",
-                min_value=1,
-                step=1,
-                value=int(st.session_state.get("ar_finalize_serial", 1) or 1),
-                key="ar_finalize_serial",
-                help="Shown on the postcard back (e.g. PC024).",
+            _ar_cpick_cols = st.columns([1, 1, 1, 0.65], gap="small")
+            _ar_cpick_cols[0].color_picker("Color 1", key="ar_slogan_color_1")
+            _ar_cpick_cols[1].color_picker("Color 2", key="ar_slogan_color_2")
+            _ar_cpick_cols[2].color_picker("Color 3", key="ar_slogan_color_3")
+            if _ar_cpick_cols[3].button(
+                "Reset",
+                key="ar_reset_slogan_colors",
+                help=f"Reset to auto-detected {surface_label} colors",
+                use_container_width=True,
+            ):
+                try:
+                    _ar_auto_colors = extract_primary_colors_from_design(marker_path)
+                except Exception:
+                    _ar_auto_colors = ("#1F3A5F", "#E8C547", "#F6F3EC")
+                st.session_state["ar_slogan_color_1"] = _ar_auto_colors[0]
+                st.session_state["ar_slogan_color_2"] = _ar_auto_colors[1]
+                st.session_state["ar_slogan_color_3"] = _ar_auto_colors[2]
+                st.rerun()
+
+            # Postcards have a back-of-card postmark + serial number;
+            # stickers don't.  Skip those inputs entirely for stickers so
+            # the panel stays clean.
+            if not is_sticker:
+                st.text_input(
+                    "Location (name drop)",
+                    key="ar_finalize_location",
+                    placeholder="City, state, or country",
+                    help="Shown as the postmark on the back.",
+                )
+                st.number_input(
+                    "Postcard serial #",
+                    min_value=1,
+                    step=1,
+                    value=int(st.session_state.get("ar_finalize_serial", 1) or 1),
+                    key="ar_finalize_serial",
+                    help="Shown on the postcard back (e.g. PC024).",
+                )
+
+            # ── Line picker — which Cloudflare project + subdomain this
+            #    publish lands in.  Each line is an isolated AR gallery.
+            _ar_subsection_label("Line")
+            _line_options = list(eightwall_publish.LINES.keys())
+            _line_labels = {
+                k: f"{cfg['label']}  ·  {cfg['subdomain']}"
+                for k, cfg in eightwall_publish.LINES.items()
+            }
+            _current_product = st.session_state.get("product_type", "Postcard")
+            _default_line = eightwall_publish.default_line_for_product(_current_product)
+            # Initialise once if missing or if product type changed away from current line's products
+            if "ar_publish_line" not in st.session_state:
+                st.session_state["ar_publish_line"] = _default_line
+            st.selectbox(
+                "Publish to",
+                options=_line_options,
+                format_func=lambda k: _line_labels.get(k, k),
+                key="ar_publish_line",
+                help=(
+                    "Each line is an isolated Cloudflare Pages project + its own "
+                    "subdomain.  Postcards → postcards.vizualizeronline.com.  "
+                    "Sea Life / Mountain Life stickers → their own subdomains.  "
+                    "Timberwolf (Alaska custom client work) → timberwolf.vizualizeronline.com."
+                ),
             )
 
             _ar_subsection_label("QR code")
+            qr_toggle_label = (
+                "Bake shared AR QR on the front"
+                if not is_sticker
+                else "Bake shared AR QR on the sticker"
+            )
             st.toggle(
-                "Bake shared AR QR on the front",
+                qr_toggle_label,
                 key="ar_finalize_include_qr",
                 value=bool(st.session_state.get("ar_finalize_include_qr", True)),
+                help=(
+                    "Same QR code used for postcards — scans to the same gallery "
+                    "URL so one phone shot pulls up the right AR experience."
+                ),
             )
             if st.session_state.get("ar_finalize_include_qr", True):
                 st.selectbox(
@@ -14246,6 +14873,7 @@ def render_ar_setup_page(api_key: str) -> None:
             serial_number=int(st.session_state.get("ar_finalize_serial", 1) or 1),
             include_qr=include_qr and qr_image_cached is not None,
             qr_image=qr_image_cached,
+            skip_back=is_sticker,
             qr_placement_mode=str(
                 st.session_state.get("ar_finalize_qr_placement", QR_PLACEMENT_AUTO)
             ),
@@ -14287,7 +14915,10 @@ def render_ar_setup_page(api_key: str) -> None:
         slogan_err = heavy_snapshot.get("slogan_error")
 
         with step1_cols[1]:
-            _ar_subsection_label("Postcard pair", first=True)
+            pair_section_label = (
+                f"{SurfaceLabel} pair" if not is_sticker else f"{SurfaceLabel} design"
+            )
+            _ar_subsection_label(pair_section_label, first=True)
 
             front_image = (
                 previews.get("front_with_qr")
@@ -14297,21 +14928,30 @@ def render_ar_setup_page(api_key: str) -> None:
             front_note = (
                 "slogan + QR baked"
                 if include_qr and previews.get("front_with_qr") is not None
-                else "slogan baked"
+                else ("slogan baked" if slogan_text_for_ai else "design ready")
             )
 
-            # Shared caption bar tying the two previews together as one pair.
+            # Shared caption bar tying the two previews together as one pair
+            # (or one card for stickers).  Drops the back-side reference when
+            # the surface has no back.
             pair_summary_parts = [
                 f"<span style=\"color:var(--text-0);\">{escape(marker_label or Path(str(marker_path)).stem)}</span>",
-                f"<span style=\"color:var(--text-2);\">· front {escape(front_note)}</span>",
-                "<span style=\"color:var(--text-2);\">· back slogan baked</span>",
+                f"<span style=\"color:var(--text-2);\">· {escape(SurfaceLabel.lower())} {escape(front_note)}</span>",
             ]
+            if not is_sticker:
+                pair_summary_parts.append(
+                    "<span style=\"color:var(--text-2);\">· back slogan baked</span>"
+                )
+            pair_caption_aria = (
+                f"{SurfaceLabel} pair caption" if not is_sticker
+                else f"{SurfaceLabel} caption"
+            )
             st.markdown(
-                '<div aria-label="Postcard pair caption" style="'
+                f'<div aria-label="{pair_caption_aria}" style="'
                 'display:flex; justify-content:space-between; align-items:center; '
                 'gap:12px; padding:6px 12px; margin-bottom:8px; '
-                'border: 1px solid rgba(201,163,71,0.20); '
-                'background: linear-gradient(180deg, rgba(201,163,71,0.05), rgba(16,13,9,0.40)); '
+                'border: 1px solid rgba(103,232,249,0.20); '
+                'background: linear-gradient(180deg, rgba(103,232,249,0.05), rgba(11,16,32,0.40)); '
                 'border-radius: 10px; '
                 'font-family: SFMono-Regular, Menlo, monospace; font-size:11.5px; '
                 'letter-spacing:0.01em; color: var(--text-1);">'
@@ -14338,31 +14978,51 @@ def render_ar_setup_page(api_key: str) -> None:
                 else:
                     _ar_status_chip("warn", "Slogan art regenerates on next refresh")
             elif not slogan_text_for_ai:
-                _ar_status_chip("muted", "Type a slogan to bake it onto the pair")
+                empty_slogan_msg = (
+                    "Type a slogan to bake it onto the pair"
+                    if not is_sticker
+                    else (
+                        "Type a slogan to bake it onto the sticker, or leave "
+                        "blank to publish without one"
+                    )
+                )
+                _ar_status_chip("muted", empty_slogan_msg)
 
-            pair_cols = st.columns(2, gap="small")
-            if front_image is not None:
-                pair_cols[0].image(
-                    front_image,
-                    caption=f"Front · {front_note}",
-                    width="stretch",
-                )
+            if is_sticker:
+                # Single-side surface: show the finalized front centred and
+                # full-width — no second column needed.
+                if front_image is not None:
+                    st.image(
+                        front_image,
+                        caption=f"{SurfaceLabel} · {front_note}",
+                        width="stretch",
+                    )
+                else:
+                    _ar_step_placeholder(f"{SurfaceLabel} preview unavailable.")
             else:
-                with pair_cols[0]:
-                    _ar_step_placeholder("Front preview unavailable.")
-            if previews.get("back_with_slogan") is not None:
-                pair_cols[1].image(
-                    previews["back_with_slogan"],
-                    caption="Back · slogan baked",
-                    width="stretch",
-                )
-            else:
-                with pair_cols[1]:
-                    _ar_step_placeholder("Back preview unavailable.")
+                pair_cols = st.columns(2, gap="small")
+                if front_image is not None:
+                    pair_cols[0].image(
+                        front_image,
+                        caption=f"Front · {front_note}",
+                        width="stretch",
+                    )
+                else:
+                    with pair_cols[0]:
+                        _ar_step_placeholder("Front preview unavailable.")
+                if previews.get("back_with_slogan") is not None:
+                    pair_cols[1].image(
+                        previews["back_with_slogan"],
+                        caption="Back · slogan baked",
+                        width="stretch",
+                    )
+                else:
+                    with pair_cols[1]:
+                        _ar_step_placeholder("Back preview unavailable.")
 
             st.markdown(
                 '<div style="height:1px; background: linear-gradient(90deg, '
-                'transparent 0%, rgba(201,163,71,0.25) 50%, transparent 100%); '
+                'transparent 0%, rgba(103,232,249,0.25) 50%, transparent 100%); '
                 'margin: 10px 0 10px 0;"></div>',
                 unsafe_allow_html=True,
             )
@@ -14461,47 +15121,50 @@ def render_ar_setup_page(api_key: str) -> None:
                 key="ar_finalize_front_slogan_rot",
             )
 
-            _ar_subsection_label("Back slogan")
-            st.slider(
-                "Back scale %",
-                min_value=1,
-                max_value=400,
-                step=1,
-                value=int(st.session_state.get("ar_finalize_back_slogan_scale", 78)),
-                key="ar_finalize_back_slogan_scale",
-            )
-            st.slider(
-                "Back offset X %",
-                min_value=-300,
-                max_value=300,
-                step=1,
-                value=int(st.session_state.get("ar_finalize_back_slogan_offset_x", 0)),
-                key="ar_finalize_back_slogan_offset_x",
-            )
-            st.slider(
-                "Back offset Y %",
-                min_value=-300,
-                max_value=300,
-                step=1,
-                value=int(st.session_state.get("ar_finalize_back_slogan_offset_y", 0)),
-                key="ar_finalize_back_slogan_offset_y",
-            )
-            st.button(
-                "🎯 Center slogan",
-                key="ar_finalize_back_slogan_center_btn",
-                on_click=_reset_slogan_offsets,
-                args=("back",),
-                help="Snap the back slogan back to its default geometric center (X = 0, Y = 0). Scale and rotation are unchanged.",
-                width="stretch",
-            )
-            st.slider(
-                "Back rotation °",
-                min_value=-180.0,
-                max_value=180.0,
-                step=0.5,
-                value=float(st.session_state.get("ar_finalize_back_slogan_rot", 0.0)),
-                key="ar_finalize_back_slogan_rot",
-            )
+            # Stickers don't have a back side, so the back-slogan placement
+            # sliders are hidden for the sticker workspace.
+            if not is_sticker:
+                _ar_subsection_label("Back slogan")
+                st.slider(
+                    "Back scale %",
+                    min_value=1,
+                    max_value=400,
+                    step=1,
+                    value=int(st.session_state.get("ar_finalize_back_slogan_scale", 78)),
+                    key="ar_finalize_back_slogan_scale",
+                )
+                st.slider(
+                    "Back offset X %",
+                    min_value=-300,
+                    max_value=300,
+                    step=1,
+                    value=int(st.session_state.get("ar_finalize_back_slogan_offset_x", 0)),
+                    key="ar_finalize_back_slogan_offset_x",
+                )
+                st.slider(
+                    "Back offset Y %",
+                    min_value=-300,
+                    max_value=300,
+                    step=1,
+                    value=int(st.session_state.get("ar_finalize_back_slogan_offset_y", 0)),
+                    key="ar_finalize_back_slogan_offset_y",
+                )
+                st.button(
+                    "🎯 Center slogan",
+                    key="ar_finalize_back_slogan_center_btn",
+                    on_click=_reset_slogan_offsets,
+                    args=("back",),
+                    help="Snap the back slogan back to its default geometric center (X = 0, Y = 0). Scale and rotation are unchanged.",
+                    width="stretch",
+                )
+                st.slider(
+                    "Back rotation °",
+                    min_value=-180.0,
+                    max_value=180.0,
+                    step=0.5,
+                    value=float(st.session_state.get("ar_finalize_back_slogan_rot", 0.0)),
+                    key="ar_finalize_back_slogan_rot",
+                )
 
             if include_qr:
                 _ar_subsection_label("QR position")
@@ -14542,11 +15205,12 @@ def render_ar_setup_page(api_key: str) -> None:
                     key="ar_finalize_qr_nudge_y",
                 )
 
-            st.caption(
-                f"Back export: {BACK_TARGET_WIDTH_PX}×{BACK_TARGET_HEIGHT_PX} px · "
-                f"{BACK_TARGET_WIDTH_INCHES:.2f}×{BACK_TARGET_HEIGHT_INCHES:.2f} in · "
-                f"{BACK_TARGET_DPI} DPI"
-            )
+            if not is_sticker:
+                st.caption(
+                    f"Back export: {BACK_TARGET_WIDTH_PX}×{BACK_TARGET_HEIGHT_PX} px · "
+                    f"{BACK_TARGET_WIDTH_INCHES:.2f}×{BACK_TARGET_HEIGHT_INCHES:.2f} in · "
+                    f"{BACK_TARGET_DPI} DPI"
+                )
 
     # ══════════════════════════ STEP 2 · AR SETUP ═════════════════════════════
     #
@@ -14816,7 +15480,7 @@ def render_ar_setup_page(api_key: str) -> None:
 
             if postcard_for_preview is None:
                 _ar_step_placeholder(
-                    "Pick a postcard design in Step 1 to see the 3D editor."
+                    f"Pick a {surface_label} design in Step 1 to see the 3D editor."
                 )
             elif overlay_path_source is None:
                 _ar_step_placeholder(
@@ -15002,7 +15666,7 @@ def render_ar_setup_page(api_key: str) -> None:
             if publish_disabled:
                 missing: list[str] = []
                 if marker_path is None:
-                    missing.append("postcard design")
+                    missing.append(f"{surface_label} design")
                 if overlay_path_source is None:
                     missing.append("overlay video")
                 if not title_val:
@@ -15013,10 +15677,15 @@ def render_ar_setup_page(api_key: str) -> None:
                 ship_rows: list[tuple[str, str]] = [
                     ("Title", f"<code>{escape(title_val)}</code>"),
                     ("Slug", f"<code>{escape(slug_preview)}</code>"),
-                    (
-                        "Serial",
-                        f"<code>#{int(st.session_state.get('ar_finalize_serial', 1) or 1)}</code>",
-                    ),
+                ]
+                if not is_sticker:
+                    ship_rows.append(
+                        (
+                            "Serial",
+                            f"<code>#{int(st.session_state.get('ar_finalize_serial', 1) or 1)}</code>",
+                        )
+                    )
+                ship_rows.extend([
                     ("Chroma", f"<code>{escape(chroma_display)}</code>"),
                     (
                         "Scale",
@@ -15033,7 +15702,7 @@ def render_ar_setup_page(api_key: str) -> None:
                         "Rotation",
                         f"<code>{plane_transform['rotation_z']:+.1f}°</code>",
                     ),
-                ]
+                ])
                 _ar_ships_card(ship_rows)
 
         with step2_bot_cols[1]:
@@ -15112,6 +15781,7 @@ def render_ar_setup_page(api_key: str) -> None:
                                 chroma_smoothness=chroma_params["smoothness"],
                                 chroma_spill=chroma_params["spill"],
                                 overlay_transform=_ar_overlay_transform_from_state(),
+                                line=str(st.session_state.get("ar_publish_line", "")) or None,
                             )
                             st.write(f"✅ Registered **{entry['title']}**.")
                             st.session_state["ar_last_gallery_entry"] = entry
@@ -15122,15 +15792,24 @@ def render_ar_setup_page(api_key: str) -> None:
                             )
                             st.write("🖨️ Writing print-ready front + back TIFFs…")
                             try:
+                                # Stickers are one-sided — pass `None` for the
+                                # back so save_finalized_pair skips the back
+                                # TIFF entirely instead of writing a blank one.
+                                back_for_publish = (
+                                    previews.get("back_with_slogan")
+                                    if not is_sticker
+                                    else None
+                                )
                                 finalized_info = eightwall_publish.save_finalized_pair(
                                     slug=title_val,
                                     front_image=previews["front_with_qr"],
-                                    back_image=previews["back_with_slogan"],
+                                    back_image=back_for_publish,
                                     base_front_image=previews.get("front_base"),
-                                    base_back_image=previews.get("back_with_slogan"),
+                                    base_back_image=back_for_publish,
                                     slogan_image=previews.get("slogan_art"),
                                     qr_image=qr_image_cached if include_qr else None,
                                     metadata={
+                                        "product_type": current_product_type,
                                         "slogan_text": str(
                                             st.session_state.get("ar_finalize_slogan", "")
                                         ).strip(),
@@ -15152,11 +15831,17 @@ def render_ar_setup_page(api_key: str) -> None:
                                         ),
                                     },
                                 )
-                                st.write(
-                                    "✅ Finalized pair saved: "
-                                    f"`{Path(finalized_info['front_path']).name}` + "
-                                    f"`{Path(finalized_info['back_path']).name}`"
-                                )
+                                if is_sticker or "back_path" not in finalized_info:
+                                    st.write(
+                                        "✅ Finalized sticker saved: "
+                                        f"`{Path(finalized_info['front_path']).name}`"
+                                    )
+                                else:
+                                    st.write(
+                                        "✅ Finalized pair saved: "
+                                        f"`{Path(finalized_info['front_path']).name}` + "
+                                        f"`{Path(finalized_info['back_path']).name}`"
+                                    )
                                 st.session_state[
                                     "ar_last_finalized_pair"
                                 ] = finalized_info
@@ -15178,7 +15863,9 @@ def render_ar_setup_page(api_key: str) -> None:
                                     "☁️ Building and uploading the gallery "
                                     "to Cloudflare (this takes ~20–60 seconds)…"
                                 )
-                                public_url = eightwall_publish.deploy_gallery()
+                                public_url = eightwall_publish.deploy_gallery(
+                                    line=str(st.session_state.get("ar_publish_line", "")) or None,
+                                )
                                 st.write(f"✅ Live at {public_url}")
 
                                 # Step 5 — gallery QR regen
@@ -15232,13 +15919,28 @@ def render_ar_setup_page(api_key: str) -> None:
                     # widget so it survives the collapsed status card.
                     if deploy_enabled and public_url:
                         st.success(
-                            f"Live at: {public_url} — every registered postcard "
-                            "scans to this URL."
+                            f"🚀 Published! Live at: {public_url} — "
+                            "every registered postcard scans to this URL."
                         )
+                        # Unambiguous "done" signal — Streamlit toasts surface
+                        # in the top-right and don't get swallowed by reruns,
+                        # so the user always knows the deploy finished.
+                        st.toast(
+                            f"🚀 Published to {public_url}",
+                            icon="✅",
+                        )
+                        try:
+                            st.balloons()
+                        except Exception:
+                            pass
                     elif entry is not None:
                         st.success(
-                            f"Registered **{entry['title']}** in the gallery. "
+                            f"✅ Registered **{entry['title']}** in the gallery. "
                             "Turn on Cloudflare deploy above to push it live."
+                        )
+                        st.toast(
+                            f"Registered: {entry['title']}",
+                            icon="📇",
                         )
                 except eightwall_publish.ARPublishError as exc:
                     st.error(str(exc))
@@ -16262,24 +16964,85 @@ def load_preview_image(image_path: str | Path) -> Image.Image:
 def load_processed_front_base_preview_bytes(
     source_path: str,
     source_mtime_ns: int,
+    target_width_px: int = TARGET_WIDTH_PX,
+    target_height_px: int = TARGET_HEIGHT_PX,
 ) -> bytes:
     _ = source_mtime_ns
     with tempfile.TemporaryDirectory() as temp_dir:
         temp_output_path = Path(temp_dir) / "front_base_preview.tiff"
         with prepare_reference_image_file(source_path) as prepared_source_path:
-            process_postcard_image(prepared_source_path, temp_output_path)
+            process_postcard_image(
+                prepared_source_path,
+                temp_output_path,
+                target_width_px=target_width_px,
+                target_height_px=target_height_px,
+            )
         with Image.open(temp_output_path) as image:
             buffer = BytesIO()
             image.convert("RGB").save(buffer, format="PNG")
             return buffer.getvalue()
 
 
-def load_processed_front_base_preview(source_path: str | Path) -> Image.Image:
+def load_processed_front_base_preview(
+    source_path: str | Path,
+    target_size: tuple[int, int] | None = None,
+) -> Image.Image:
     source_path = str(source_path)
     source_stat = Path(source_path).stat()
-    image_bytes = load_processed_front_base_preview_bytes(source_path, source_stat.st_mtime_ns)
+    tw, th = target_size if target_size else (TARGET_WIDTH_PX, TARGET_HEIGHT_PX)
+    image_bytes = load_processed_front_base_preview_bytes(
+        source_path,
+        source_stat.st_mtime_ns,
+        target_width_px=int(tw),
+        target_height_px=int(th),
+    )
     with Image.open(BytesIO(image_bytes)) as image:
         return image.convert("RGB").copy()
+
+
+def fit_image_into_transparent_artboard(
+    source_path: str | Path,
+    target_size: tuple[int, int],
+    padding_pct: float = 0.04,
+) -> Image.Image:
+    """Letterbox/pillarbox an image into a fixed-size **transparent** canvas.
+
+    Unlike ``process_postcard_image`` which center-crops the source to fill
+    the target (chopping off whatever doesn't fit), this preserves the
+    full image — fitting it inside the target rectangle with proportional
+    scaling and padding the empty sides with transparent pixels.  Used
+    for stickers so the entire sticker silhouette is preserved regardless
+    of the source file's aspect ratio.
+
+    ``padding_pct`` reserves a small inset on every edge so the sticker
+    doesn't touch the artboard border.  Defaults to 4 % of the smaller
+    axis, which matches the visual breathing room used in Adobe
+    Illustrator sticker artboards.
+    """
+    target_w, target_h = int(target_size[0]), int(target_size[1])
+    if target_w <= 0 or target_h <= 0:
+        raise ValueError("target_size dimensions must be positive")
+
+    with Image.open(source_path) as raw_image:
+        rgba_image = raw_image.convert("RGBA").copy()
+
+    src_w, src_h = rgba_image.size
+    if src_w == 0 or src_h == 0:
+        return Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+
+    pad = max(0, int(round(min(target_w, target_h) * max(0.0, padding_pct))))
+    inner_w = max(1, target_w - pad * 2)
+    inner_h = max(1, target_h - pad * 2)
+
+    scale = min(inner_w / src_w, inner_h / src_h)
+    new_w = max(1, int(round(src_w * scale)))
+    new_h = max(1, int(round(src_h * scale)))
+    resized = rgba_image.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+    canvas = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+    offset = ((target_w - new_w) // 2, (target_h - new_h) // 2)
+    canvas.paste(resized, offset, resized)
+    return canvas
 
 
 def build_slogan_graphic_signature(
@@ -18842,7 +19605,7 @@ def render_locked_color_swatches(colors: tuple[str, str, str]) -> None:
         column.markdown(
             f"""
             <div style="
-                border: 1px solid rgba(201, 163, 71, 0.16);
+                border: 1px solid rgba(103, 232, 249, 0.16);
                 border-radius: 14px;
                 background: linear-gradient(180deg, rgba(26, 23, 18, 0.96), rgba(15, 13, 8, 0.98));
                 padding: 0.55rem;
@@ -18851,11 +19614,11 @@ def render_locked_color_swatches(colors: tuple[str, str, str]) -> None:
                     height: 40px;
                     border-radius: 10px;
                     background: {color};
-                    border: 1px solid rgba(245, 239, 228, 0.10);
+                    border: 1px solid rgba(248, 250, 252, 0.10);
                     margin-bottom: 0.4rem;
                 "></div>
-                <div style="font-size: 0.72rem; color: #7a7265;">Color {index}</div>
-                <div style="font-size: 0.9rem; font-weight: 700; color: #f5efe4;">{color.upper()}</div>
+                <div style="font-size: 0.72rem; color: #7B8AB0;">Color {index}</div>
+                <div style="font-size: 0.9rem; font-weight: 700; color: #F8FAFC;">{color.upper()}</div>
             </div>
             """,
             unsafe_allow_html=True,
