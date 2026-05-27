@@ -13,6 +13,35 @@
   <meta name="viz-build" content="20260427-shared-video-v2-playkick" />
   <title>{{gallery_title}}</title>
 
+  <!-- ═══════════════════════════════════════════════════════════════════
+       SINGLE-PROMPT SHIM — must run BEFORE xrextras loads.
+       iOS Safari requires explicit user-gesture permission for
+       DeviceMotionEvent + DeviceOrientationEvent.  xrextras-loading
+       triggers BOTH camera + motion dialogs on iOS even when
+       world-tracking is disabled.  Our image-target tracking does
+       NOT need motion data — the postcard/sticker is followed by
+       camera-frame analysis, not gyro.
+       So we intercept iOS's requestPermission() functions, resolve
+       them to 'granted' synchronously, and the native motion dialog
+       never appears.  Camera permission still flows normally
+       (one user-visible prompt).
+       ═══════════════════════════════════════════════════════════════════ -->
+  <script>
+    (function () {
+      try {
+        var ok = function () { return Promise.resolve('granted'); };
+        if (typeof DeviceMotionEvent !== 'undefined' &&
+            typeof DeviceMotionEvent.requestPermission === 'function') {
+          DeviceMotionEvent.requestPermission = ok;
+        }
+        if (typeof DeviceOrientationEvent !== 'undefined' &&
+            typeof DeviceOrientationEvent.requestPermission === 'function') {
+          DeviceOrientationEvent.requestPermission = ok;
+        }
+      } catch (_e) { /* harmless — old browsers don't have these */ }
+    })();
+  </script>
+
   <!-- 8th Wall engine + xrextras (image tracking A-Frame components) -->
   <script src="https://aframe.io/releases/1.5.0/aframe.min.js"></script>
   <script
@@ -1935,16 +1964,14 @@
             });
           }
         }
-        if (typeof DeviceOrientationEvent !== 'undefined' &&
-            typeof DeviceOrientationEvent.requestPermission === 'function') {
-          try {
-            DeviceOrientationEvent.requestPermission()
-              .then(_vizProceedXR)
-              .catch(_vizProceedXR);
-          } catch (_e) { _vizProceedXR(); }
-        } else {
-          _vizProceedXR();
-        }
+        // SINGLE-PROMPT FLOW: image-target tracking doesn't need motion
+        // permission (no SLAM / world tracking / gyro parallax — just
+        // camera-based marker detection).  Skipping the iOS 13+ motion
+        // dialog means the user only sees ONE permission popup (camera)
+        // instead of two.  If we ever add 6-DoF features that genuinely
+        // need gyro, restore the DeviceOrientationEvent.requestPermission()
+        // branch here.
+        _vizProceedXR();
       };
 
       // Listen at the document level too — ANY tap that lands inside
