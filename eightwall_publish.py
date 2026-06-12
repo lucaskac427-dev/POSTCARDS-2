@@ -60,8 +60,24 @@ LIVE_PRODUCTS_ROOT = PROJECT_ROOT / "Live Products"
 LIVE_POSTCARD_SEA_LIFE_ROOT = LIVE_PRODUCTS_ROOT / "Postcard Sea Life Line"
 NODE_WRAPPER_PATH = PROJECT_ROOT / "tools" / "ar" / "generate_image_target.mjs"
 TEMPLATE_PATH = PROJECT_ROOT / "templates" / "ar" / "image_target_page.html"
+TEMPLATE_3D_PATH = PROJECT_ROOT / "templates" / "ar" / "world_tracking_3d.html"
+
+# 8thwall's 8frame distribution lives in studio/vendor_assets/.  We
+# need to check it in (rather than pull each deploy) because it ships
+# from 8thwall's repos via Git-LFS and isn't on npm.  See
+# ``_copy_3d_vendor_assets`` for the source-of-truth instructions.
+STUDIO_VENDOR_ASSETS_DIR = PROJECT_ROOT / "vendor_assets"
 GALLERY_TEMPLATE_PATH = PROJECT_ROOT / "templates" / "ar" / "gallery_page.html"
 NODE_MODULES_DIR = PROJECT_ROOT / "node_modules"
+
+# Filename for the .glb shipped inside a 3D-toy experience bundle.  Lives
+# alongside index.html / image-targets/ — see ``stage_ar_experience_3d``.
+MODEL_GLB_FILENAME = "model.glb"
+
+# Filename for the optional voice line.  Plays on first tap when the toy
+# is placed.  Amplitude drives a Y-axis scale pulse on the toy so it
+# reads as "talking" — see world_tracking_3d.html viz-tap-place.
+VOICE_AUDIO_FILENAME = "voice.mp3"
 
 IMAGE_TARGETS_SUBDIR = "image-targets"
 # ``overlay.mp4`` is the primary overlay file in the new shader-keying
@@ -185,6 +201,17 @@ LINES: dict[str, dict[str, Any]] = {
         "product_types": ("Sticker",),
         "title": "Timberwolf AR",
     },
+    # 3D-printed toys ship as live GLB models rendered in WebAR via the
+    # parallel pipeline below (``stage_ar_experience_3d``) — completely
+    # separate publish path from postcards / stickers / video-overlay.
+    "3d-toys": {
+        "label": "3D Toys",
+        "cf_project": "vizualizer-3d-toys",
+        "subdomain": "toys.vizualizeronline.com",
+        "gallery_dirname": "vizualizer-3d-toys",
+        "product_types": ("3D",),
+        "title": "Vizualizer · 3D Toys",
+    },
 }
 
 # When nothing is specified, fall through to the legacy combined gallery so
@@ -235,6 +262,8 @@ def default_line_for_product(product_type: str | None) -> str:
         # Timberwolf since that's the active sticker line.  User can change in
         # the UI before publishing.
         return "timberwolf"
+    if pt == "3D":
+        return "3d-toys"
     return "postcards"
 
 
@@ -466,6 +495,59 @@ def build_ar_page(
         "chroma_similarity_json": json.dumps(float(chroma_similarity)),
         "chroma_smoothness_json": json.dumps(float(chroma_smoothness)),
         "chroma_spill_json": json.dumps(float(chroma_spill)),
+    }
+    return _render_template(template, replacements)
+
+
+def _load_template_3d() -> str:
+    if not TEMPLATE_3D_PATH.exists():
+        raise ARPublishError(
+            f"Missing 3D AR page template at {TEMPLATE_3D_PATH.relative_to(PROJECT_ROOT)}"
+        )
+    return TEMPLATE_3D_PATH.read_text(encoding="utf-8")
+
+
+def build_ar_page_3d(
+    slug: str,
+    title: str,
+    *,
+    model_relpath: str = MODEL_GLB_FILENAME,
+    scale: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    y_offset: float = 0.0,
+    audio_relpath: str | None = None,
+    animation_aframe: str | None = None,
+    animation_extra: str | None = None,
+    body_wave: dict[str, Any] | bool | None = None,
+) -> str:
+    """Render the WebAR HTML page for a 3D-toy AR experience.
+
+    Uses the 8thwall SLAM ``xrweb`` engine for fully markerless world
+    tracking — user taps the floor in the camera view to spawn the
+    animated GLB at that real 3D world location.  No image target, no
+    Node toolchain step.  Animations come from channels baked into the
+    GLB (Mesh2Motion / Mixamo / UniRig output), played by
+    ``animation-mixer="clip: *; loop: repeat"`` on the model entity.
+
+    ``scale`` lets a publisher pre-size the toy (the GLB pipeline
+    normalises every model to max-extent = 1, so a per-toy scale tweak
+    is sometimes needed to make a tiny mesh feel toy-sized).
+    ``y_offset`` lifts the model off the world floor so it sits on its
+    feet instead of being half-buried.
+    """
+    template = _load_template_3d()
+    scl_attr = " ".join(f"{float(v):.4f}" for v in scale)
+    replacements = {
+        "title": title or "3D Toy AR",
+        "model_src_relpath": model_relpath,
+        "model_src_attr": model_relpath,
+        "model_src_json": json.dumps(model_relpath),
+        "model_scale_attr": scl_attr,
+        "model_scale_json": json.dumps(list(map(float, scale))),
+        "model_y_offset_json": json.dumps(float(y_offset)),
+        "audio_src_json": json.dumps(audio_relpath) if audio_relpath else "null",
+        "animation_aframe_json": json.dumps(animation_aframe) if animation_aframe else "null",
+        "animation_extra_json": json.dumps(animation_extra) if animation_extra else "null",
+        "body_wave_json": json.dumps(body_wave) if body_wave else "null",
     }
     return _render_template(template, replacements)
 
@@ -913,6 +995,74 @@ def _overlay_aspect_from_webm(overlay_webm: Path) -> tuple[float, float]:
     return probe_video_aspect(overlay_webm)
 
 
+def _normalize_image_target_to_tiff(
+    marker_dir: Path,
+    target_json_path: Path,
+    slug: str,
+    target_data: dict[str, Any],
+) -> None:
+    """Re-encode the 4 sticker image-target PNGs as TIFFs and update refs.
+
+    Background — when the 8thwall image-target CLI runs against a PNG source
+    (which is what every sticker is, because stickers are die-cut transparent
+    artwork), the CLI emits its ``_original / _cropped / _thumbnail /
+    _luminance`` outputs as PNG.  The xrextras WebAR tracker fails to lock
+    onto these PNG variants on iOS Safari — same artwork shipped as TIFF
+    tracks instantly.  We hit this with bigfoot first, then sea-life-collage.
+
+    This helper makes the fix automatic in the pipeline.  For each of the
+    four output stems it checks for a ``<stem>.png`` next to the target
+    JSON, re-encodes it as TIFF using PIL's LZW-compressed mode, removes
+    the PNG, and rewrites the JSON's ``imagePath`` + ``resources`` so they
+    reference the new TIFFs.  Idempotent — if the source was already a
+    TIFF (postcards), there's no PNG to convert and the function returns
+    a no-op.
+    """
+    from PIL import Image as _PILImage
+
+    stems = (
+        f"{slug}_original",
+        f"{slug}_cropped",
+        f"{slug}_thumbnail",
+        f"{slug}_luminance",
+    )
+    converted_any = False
+    for stem in stems:
+        png_path = marker_dir / f"{stem}.png"
+        tiff_path = marker_dir / f"{stem}.tiff"
+        if not png_path.exists():
+            continue
+        try:
+            with _PILImage.open(png_path) as im:
+                im.save(tiff_path, format="TIFF", compression="tiff_lzw")
+            # Only delete the PNG if the TIFF wrote successfully.
+            png_path.unlink(missing_ok=True)
+            converted_any = True
+        except Exception as exc:
+            print(
+                f"[normalize-image-target] WARN: could not convert "
+                f"{png_path.name} → TIFF: {exc}",
+                flush=True,
+            )
+
+    if not converted_any:
+        return
+
+    # Rewrite the JSON refs.  ``imagePath`` is prefixed with
+    # ``image-targets/`` (relative to the experience dir), the
+    # ``resources`` entries are bare filenames.
+    new_image_path = f"{IMAGE_TARGETS_SUBDIR}/{slug}_luminance.tiff"
+    new_resources = {
+        "originalImage":  f"{slug}_original.tiff",
+        "croppedImage":   f"{slug}_cropped.tiff",
+        "thumbnailImage": f"{slug}_thumbnail.tiff",
+        "luminanceImage": f"{slug}_luminance.tiff",
+    }
+    target_data["imagePath"] = new_image_path
+    target_data["resources"] = new_resources
+    target_json_path.write_text(json.dumps(target_data, indent=2), encoding="utf-8")
+
+
 def stage_ar_experience(
     source_image: str | Path,
     overlay_webm: str | Path,
@@ -950,6 +1100,20 @@ def stage_ar_experience(
     )
 
     target_json_path = Path(target_info["targetJsonPath"])
+    target_data = json.loads(target_json_path.read_text(encoding="utf-8"))
+
+    # ── PNG → TIFF normalization for the WebAR image-target ─────────────
+    # The 8thwall CLI emits image-target files in the SOURCE format —
+    # postcards (.tiff source) ship as TIFF, stickers (.png source) ship
+    # as PNG.  In practice the xrextras tracker fails to lock onto the
+    # PNG variants on iOS Safari (silent miss; the postcards come to
+    # life, the stickers don't).  Bigfoot + sea-life-collage both hit
+    # this exact bug.  Fix-in-place: re-encode the four
+    # ``_{original,cropped,thumbnail,luminance}.png`` outputs as TIFF and
+    # rewrite the JSON references so every future sticker goes out
+    # already-converted.  Idempotent — runs the lib once even on TIFF
+    # sources because the for-loop short-circuits on missing PNGs.
+    _normalize_image_target_to_tiff(marker_dir, target_json_path, clean_slug, target_data)
     target_data = json.loads(target_json_path.read_text(encoding="utf-8"))
 
     overlay_dest = experience_dir / OVERLAY_FILENAME
@@ -999,6 +1163,91 @@ def stage_ar_experience(
         overlay_path=overlay_dest,
         marker_dir=marker_dir,
         target_json_path=target_json_path,
+        metadata=metadata,
+    )
+
+
+def stage_ar_experience_3d(
+    model_glb: str | Path,
+    slug: str,
+    title: str,
+    *,
+    scale: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    y_offset: float = 0.0,
+    extra_metadata: dict[str, Any] | None = None,
+) -> ARExperience:
+    """Build a complete static 3D-toy AR experience under
+    ``AR OUTPUTS/<slug>``.
+
+    Uses 8thwall SLAM world tracking — markerless.  No image target
+    pipeline, no Node toolchain step.  Bundle contains just:
+
+    * ``model.glb`` — the rigged + animated GLB
+    * ``index.html`` — rendered from ``world_tracking_3d.html``
+    * ``ar_metadata.json`` — manifest
+
+    User experience: open URL → camera permission → point at floor →
+    tap to spawn the animated toy in 3D space → walk around it.
+    """
+    if not TEMPLATE_3D_PATH.exists():
+        raise ARPublishError(
+            f"Missing 3D AR page template at {TEMPLATE_3D_PATH.relative_to(PROJECT_ROOT)}"
+        )
+
+    AR_OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+
+    model_path_src = Path(model_glb).resolve()
+    if not model_path_src.exists():
+        raise ARPublishError(f"Model GLB not found: {model_path_src}")
+    if model_path_src.suffix.lower() != ".glb":
+        raise ARPublishError(
+            "3D AR experiences require a .glb file. Got: "
+            f"{model_path_src.suffix} ({model_path_src.name})"
+        )
+
+    clean_slug = slugify(slug)
+    experience_dir = experience_dir_for(clean_slug)
+    experience_dir.mkdir(parents=True, exist_ok=True)
+
+    # Copy the GLB into the bundle as model.glb so the rendered HTML can
+    # reference it with a stable relative path regardless of where the
+    # source file lived on disk.
+    model_dest = experience_dir / MODEL_GLB_FILENAME
+    shutil.copy2(model_path_src, model_dest)
+
+    html = build_ar_page_3d(
+        slug=clean_slug,
+        title=title,
+        model_relpath=MODEL_GLB_FILENAME,
+        scale=scale,
+        y_offset=y_offset,
+    )
+    index_html_path = experience_dir / INDEX_FILENAME
+    index_html_path.write_text(html, encoding="utf-8")
+
+    metadata: dict[str, Any] = {
+        "slug": clean_slug,
+        "title": title,
+        "experience_type": "3d_model_world_tracking",
+        "model_glb": str(model_path_src),
+        "model_relpath": MODEL_GLB_FILENAME,
+        "model_scale": list(map(float, scale)),
+        "y_offset": float(y_offset),
+        "public_url": None,
+    }
+    if extra_metadata:
+        metadata.update(extra_metadata)
+    metadata_path = experience_dir / METADATA_FILENAME
+    metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+
+    return ARExperience(
+        slug=clean_slug,
+        title=title,
+        experience_dir=experience_dir,
+        index_html_path=index_html_path,
+        overlay_path=model_dest,
+        marker_dir=experience_dir,  # legacy field; no marker dir for world tracking
+        target_json_path=index_html_path,  # legacy field; no target json
         metadata=metadata,
     )
 
@@ -2064,6 +2313,218 @@ def add_experience_to_gallery(
     rebuild_gallery_index(line=line)
 
     return entry
+
+
+def add_3d_experience_to_gallery(
+    model_glb: str | Path,
+    slug: str,
+    title: str,
+    *,
+    scale: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    y_offset: float = 0.0,
+    voice_mp3: str | Path | None = None,
+    animation_aframe: str | None = None,
+    animation_extra: str | None = None,
+    body_wave: dict[str, Any] | bool | None = None,
+    extra_metadata: dict[str, Any] | None = None,
+    line: str | None = "3d-toys",
+) -> dict[str, Any]:
+    """Register a 3D toy in the 3D-toys gallery for world-tracking WebAR.
+
+    Markerless — bundles ONLY the GLB and the rendered HTML.  No image
+    target, no Node toolchain.  Writes to
+    ``AR OUTPUTS/vizualizer-3d-toys/experiences/<slug>/`` so
+    :func:`deploy_gallery` with ``line='3d-toys'`` pushes the new toy to
+    ``toys.vizualizeronline.com``.
+
+    Optionally bundles a ``voice_mp3`` that plays on first tap, with the
+    audio's amplitude driving a subtle Y-scale pulse on the toy so it
+    reads as "talking."  Generated via ElevenLabs in the Studio 3D tab.
+    """
+    if not TEMPLATE_3D_PATH.exists():
+        raise ARPublishError(
+            f"Missing 3D AR page template at {TEMPLATE_3D_PATH.relative_to(PROJECT_ROOT)}"
+        )
+
+    _line_gallery_dir = gallery_root_for(line)
+    _line_gallery_dir.mkdir(parents=True, exist_ok=True)
+    _line_experiences_dir = _line_gallery_dir / GALLERY_EXPERIENCES_SUBDIR
+    _line_experiences_dir.mkdir(parents=True, exist_ok=True)
+
+    model_path_src = Path(model_glb).resolve()
+    if not model_path_src.exists():
+        raise ARPublishError(f"Model GLB not found: {model_path_src}")
+    if model_path_src.suffix.lower() != ".glb":
+        raise ARPublishError(
+            f"3D experiences need a .glb file. Got: {model_path_src.suffix}"
+        )
+
+    clean_slug = slugify(slug)
+    if not clean_slug:
+        raise ARPublishError("3D experience slug cannot be empty after slugify.")
+
+    exp_dir = _line_experiences_dir / clean_slug
+    exp_dir.mkdir(parents=True, exist_ok=True)
+
+    # Copy the GLB into the experience bundle.
+    model_dest = exp_dir / MODEL_GLB_FILENAME
+    shutil.copy2(model_path_src, model_dest)
+
+    # Optionally copy the voice MP3 into the bundle.
+    voice_relpath: str | None = None
+    if voice_mp3 is not None:
+        voice_src = Path(voice_mp3).resolve()
+        if not voice_src.exists():
+            raise ARPublishError(f"Voice MP3 not found: {voice_src}")
+        voice_dest = exp_dir / VOICE_AUDIO_FILENAME
+        shutil.copy2(voice_src, voice_dest)
+        voice_relpath = VOICE_AUDIO_FILENAME
+
+    # Render the per-experience AR page directly into the gallery.
+    html = build_ar_page_3d(
+        slug=clean_slug,
+        title=title or clean_slug,
+        model_relpath=MODEL_GLB_FILENAME,
+        scale=scale,
+        y_offset=y_offset,
+        audio_relpath=voice_relpath,
+        animation_aframe=animation_aframe,
+        animation_extra=animation_extra,
+        body_wave=body_wave,
+    )
+    (exp_dir / INDEX_FILENAME).write_text(html, encoding="utf-8")
+
+    entry: dict[str, Any] = {
+        "slug": clean_slug,
+        "title": title or clean_slug,
+        "experience_type": "3d_model_world_tracking",
+        "model_relpath": f"{GALLERY_EXPERIENCES_SUBDIR}/{clean_slug}/{MODEL_GLB_FILENAME}",
+        "model_scale": list(map(float, scale)),
+        "y_offset": float(y_offset),
+        "voice_relpath": (
+            f"{GALLERY_EXPERIENCES_SUBDIR}/{clean_slug}/{VOICE_AUDIO_FILENAME}"
+            if voice_relpath else None
+        ),
+    }
+    if extra_metadata:
+        entry["extra"] = extra_metadata
+
+    manifest = load_gallery_manifest(line=line)
+    found = False
+    for idx, existing in enumerate(manifest):
+        if existing.get("slug") == clean_slug:
+            manifest[idx] = entry
+            found = True
+            break
+    if not found:
+        manifest.append(entry)
+    save_gallery_manifest(manifest, line=line)
+
+    # Self-host every vendor JS the WebAR scene needs.  Idempotent — safe
+    # to call on every publish; it just refreshes node_modules → vendor/.
+    _copy_3d_vendor_assets(_line_gallery_dir)
+
+    # Minimal root index.html so the bare domain doesn't 404.
+    _write_3d_gallery_root_index(_line_gallery_dir, manifest)
+
+    return entry
+
+
+def _copy_3d_vendor_assets(gallery_dir: Path) -> Path:
+    """Mirror the 8thwall + 8frame vendor scripts into the gallery folder.
+
+    Self-hosted to remove the CDN dependency — the deployed
+    ``toys.vizualizeronline.com`` serves every JS/worker/model file from
+    ``/vendor/...`` instead of jsDelivr.  Means no 8thwall free-tier limits,
+    no third-party rate caps, no surprise CDN outage breaking the AR.
+
+    Reads from ``node_modules/`` (npm-installed packages) and from
+    ``studio/vendor_assets/`` (for ``8frame.min.js``, 8thwall's required
+    A-Frame fork — vanilla A-Frame's ``xrweb`` integration silently
+    fails on real devices).  The whole ``dist/`` trees get copied
+    verbatim so the engine binary's internal relative resource
+    references (workers, tflite models, lazy chunks) still resolve.
+    """
+    vendor_root = gallery_dir / "vendor"
+    vendor_root.mkdir(parents=True, exist_ok=True)
+
+    # The 4 vendor packages we ship.  Layout under ``vendor/``:
+    #   8frame.min.js               ← 8thwall's A-Frame fork (required for xrweb)
+    #   xrextras/dist/...
+    #   landing-page/dist/...
+    #   engine-binary/dist/...      ← the SLAM engine
+    #
+    # 8frame is shipped via Git-LFS in 8thwall's example repos so we
+    # check it into studio/vendor_assets/.  It's THE A-Frame fork
+    # required to make xrweb world tracking actually initialise on
+    # mobile — vanilla aframe-master loads but xrweb stays inert.
+    eightframe_src = STUDIO_VENDOR_ASSETS_DIR / "8frame-1.5.0.min.js"
+    if not eightframe_src.exists():
+        raise ARPublishError(
+            "Missing studio/vendor_assets/8frame-1.5.0.min.js.  "
+            "Pull it from 8thwall's example repo via git-lfs:\n"
+            "  git lfs install\n"
+            "  git clone https://github.com/8thwall/aframe-world-effects-example /tmp/8wall\n"
+            "  cd /tmp/8wall && git lfs pull\n"
+            "  cp external/scripts/8frame-1.5.0.min.js <studio>/vendor_assets/"
+        )
+    shutil.copy2(eightframe_src, vendor_root / "8frame.min.js")
+
+    for pkg in ("xrextras", "landing-page", "engine-binary"):
+        src_dist = NODE_MODULES_DIR / "@8thwall" / pkg / "dist"
+        if not src_dist.is_dir():
+            raise ARPublishError(
+                f"Missing node_modules/@8thwall/{pkg}/dist — run `npm install` "
+                "in the studio project root."
+            )
+        dest_dist = vendor_root / pkg
+        if dest_dist.exists():
+            shutil.rmtree(dest_dist)
+        shutil.copytree(src_dist, dest_dist)
+
+    return vendor_root
+
+
+def _write_3d_gallery_root_index(
+    gallery_dir: Path,
+    manifest: list[dict[str, Any]],
+) -> None:
+    """Write a tiny landing page for the 3D-toys gallery root.
+
+    Not the final gallery UI — just enough so users visiting the bare
+    ``toys.vizualizeronline.com`` see something instead of a 404.  Each
+    entry links into its own ``experiences/<slug>/`` AR page.
+    """
+    rows: list[str] = []
+    for e in manifest:
+        slug = e.get("slug", "")
+        title = e.get("title", slug)
+        if not slug:
+            continue
+        rows.append(
+            f'<li><a href="{GALLERY_EXPERIENCES_SUBDIR}/{slug}/">{title}</a></li>'
+        )
+    body = "\n".join(rows) if rows else "<li><em>No 3D toys published yet.</em></li>"
+    html = (
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        "<title>Vizualizer · 3D Toys</title>"
+        "<style>"
+        "body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"
+        "background:#0b0f14;color:#f6f6f7;margin:0;padding:48px 24px;}"
+        "main{max-width:560px;margin:0 auto;}"
+        "h1{font-size:28px;font-weight:600;margin:0 0 8px;}"
+        "p{opacity:.78;line-height:1.55;}"
+        "ul{padding:0;list-style:none;margin-top:24px;}"
+        "li{margin:8px 0;padding:14px 18px;background:#141a22;border-radius:12px;"
+        "border:1px solid rgba(255,255,255,.08);}"
+        "a{color:#9ad0ff;text-decoration:none;font-weight:500;}"
+        "</style></head><body><main>"
+        "<h1>Vizualizer · 3D Toys</h1>"
+        "<p>Scan a printed marker with your phone to bring the toy to life.</p>"
+        f"<ul>{body}</ul></main></body></html>"
+    )
+    (gallery_dir / INDEX_FILENAME).write_text(html, encoding="utf-8")
 
 
 def remove_experience_from_gallery(

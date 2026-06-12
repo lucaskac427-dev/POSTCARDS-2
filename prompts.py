@@ -2016,3 +2016,35 @@ def _build_base_context_lines(base_entry: dict[str, Any]) -> list[str]:
         context_lines.append(f"Original design template: {original_template}")
 
     return context_lines
+
+
+# ── 3D toy animation ─────────────────────────────────────────────
+# Guidance prepended to the user's animation prompt when the source is a
+# rendered 3D model rather than a postcard scene.  Steers the video model
+# toward character-style motion (breathing, head turns, arm gestures,
+# mouth movement) instead of postcard scenery motion.
+TOY_ANIMATION_GUIDANCE = (
+    "Source subject: a single 3D printed toy / figurine rendered on a flat "
+    "chroma stage.  Animate the toy as a character coming to life — gentle "
+    "idle breathing rhythm, subtle weight shift, head turn or nod, arm or "
+    "limb gesture, mouth open / close if the figure has a face, eye blink "
+    "if eyes are visible.  Preserve the toy's silhouette, proportions, and "
+    "surface colors frame-to-frame so it stays recognisably the same "
+    "physical object.  Motion must be loopable, contained within the frame, "
+    "and never travel off the chroma stage.  Do not regenerate the figure, "
+    "change its identity, add scenery, or replace the chroma background — "
+    "only the toy moves; the stage behind it stays flat and clean."
+)
+
+
+def build_3d_toy_animation_prompt(user_text: str) -> str:
+    """Compose the toy-flavored animation prompt fed into the video pipeline.
+
+    The toy workspace calls this to augment the raw textarea content with
+    character-animation guidance before passing the result to the existing
+    ``build_ar_video_prompt`` flow.
+    """
+    cleaned = (user_text or "").strip()
+    if not cleaned:
+        cleaned = "Idle character animation — the toy comes gently to life."
+    return f"{TOY_ANIMATION_GUIDANCE}\n\nDirection: {cleaned}"

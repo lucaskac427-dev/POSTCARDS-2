@@ -41,6 +41,17 @@ STICKER_MIN_HEIGHT_INCHES = 4.5
 STICKER_OUTPUTS_DIR = ROOT_DIR / "Designs" / "Stickers"
 OUTPUTS_VIDEO_STICKER_DIR = ROOT_DIR / "Animations" / "Stickers"
 
+# ── 3D model / toy ────────────────────────────────────────────
+# The third product slot.  Source is a 3D mesh (.stl / .3mf / .obj) that
+# gets rendered to a flat image and then run through the same animation
+# pipeline as postcards and stickers.  Rendered canvas matches the postcard
+# target so ``stage_reference`` consumers do not need to special-case it.
+THREE_D_WIDTH_PX = TARGET_WIDTH_PX
+THREE_D_HEIGHT_PX = TARGET_HEIGHT_PX
+
+THREE_D_OUTPUTS_DIR = ROOT_DIR / "Designs" / "3D Models"
+OUTPUTS_VIDEO_THREE_D_DIR = ROOT_DIR / "Animations" / "3D Models"
+
 
 def is_screen_print_product(product_type: str | None) -> bool:
     return (product_type or "").strip() == "Screen print"
@@ -50,7 +61,13 @@ def is_sticker_product(product_type: str | None) -> bool:
     return (product_type or "").strip() == "Sticker"
 
 
+def is_3d_product(product_type: str | None) -> bool:
+    return (product_type or "").strip() == "3D"
+
+
 def artwork_target_pixels(product_type: str | None) -> tuple[int, int]:
+    if is_3d_product(product_type):
+        return (THREE_D_WIDTH_PX, THREE_D_HEIGHT_PX)
     if is_screen_print_product(product_type):
         return (SCREEN_PRINT_WIDTH_PX, SCREEN_PRINT_HEIGHT_PX)
     if is_sticker_product(product_type):
@@ -59,6 +76,8 @@ def artwork_target_pixels(product_type: str | None) -> tuple[int, int]:
 
 
 def primary_image_output_dir(product_type: str | None) -> Path:
+    if is_3d_product(product_type):
+        return THREE_D_OUTPUTS_DIR
     if is_screen_print_product(product_type):
         return SCREEN_PRINT_OUTPUTS_DIR
     if is_sticker_product(product_type):
@@ -69,6 +88,8 @@ def primary_image_output_dir(product_type: str | None) -> Path:
 
 
 def video_output_dir_for_product(product_type: str | None) -> Path:
+    if is_3d_product(product_type):
+        return OUTPUTS_VIDEO_THREE_D_DIR
     if is_screen_print_product(product_type):
         return OUTPUTS_VIDEO_SCREEN_PRINT_DIR
     if is_sticker_product(product_type):
@@ -80,6 +101,8 @@ def video_output_dir_for_product(product_type: str | None) -> Path:
 
 def video_asset_label_for_product(product_type: str | None) -> str:
     pt = (product_type or "").strip()
+    if pt == "3D":
+        return "3D"
     if pt == "Screen print":
         return "Screen print"
     if pt == "Sticker":

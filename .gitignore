@@ -1,13 +1,16 @@
 # macOS
 .DS_Store
 
-# Environment and local secrets
+# Environment and local secrets — `.env*` catches every variant including
+# the trailing-unicode `.env<U+2028>` typo file that lives next to `.env`.
 .env
 .env.*
+.env*
 !.env.example
 
 # Virtual environments
 .venv/
+.venv-libressl-backup/
 venv/
 
 # Python cache and tooling
@@ -17,8 +20,20 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 
-# Streamlit local state
+# IDE / agent / local state
 .streamlit/
+.claude/
+.cursor/
+
+# Local backup / scratch copies
+*-backup
+*.bak
+
+# Heavy generated artifact folders not covered by the rules further down
+ALL CHOSEN DESIGNS/
+ALL TIFFS/
+MP4s/
+_external/
 
 # Generated artwork exports
 Updated Outputs/**

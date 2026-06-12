@@ -17,3 +17,9 @@ rembg>=2.0.50
 streamlit-image-coordinates>=0.2.2
 faster-whisper>=1.1.0
 blake3>=1.0
+trimesh>=4.0.0
+replicate>=1.0.0
+gradio_client>=1.0.0
+# anything-world SDK pins aiohttp==3.8.4 which fails to build on
+# Python 3.12 / modern macOS.  We use their REST API directly via
+# `requests` instead — see anything_world_client.py.

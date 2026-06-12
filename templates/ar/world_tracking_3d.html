@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no"
+  />
+  <meta name="theme-color" content="#0b0f14" />
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
+  <meta name="viz-build" content="20260528-3d-toy-world-tracking" />
+  <title>{{title}}</title>
+
+  <!-- All vendor scripts SELF-HOSTED under the gallery root /vendor/.
+       Mirrored from node_modules/ on each publish by
+       eightwall_publish._copy_3d_vendor_assets — zero CDN dependency,
+       zero 8thwall free-tier exposure.  Engine binary's internal
+       relative references to xr-slam.js and resources/ resolve from its
+       own dist/ layout because we copy the full tree verbatim. -->
+  <!-- ``8frame`` is 8thwall's A-Frame fork — vanilla A-Frame loads but
+       silently fails to initialise ``xrweb`` on real devices.  This is
+       the same script their official world-effects-aframe example uses. -->
+  <script src="/vendor/8frame.min.js"></script>
+  <script src="/vendor/xrextras/xrextras.js"></script>
+  <script src="/vendor/landing-page/landing-page.js"></script>
+  <script
+    src="/vendor/engine-binary/xr.js"
+    async
+    data-preload-chunks="slam"
+  ></script>
+
+  <link rel="preload" href="{{model_src_relpath}}" as="fetch" crossorigin="anonymous">
+
+  <script>
+    window.VIZUALIZER_TOY = {
+      src: {{model_src_json}},
+      scale: {{model_scale_json}},
+      yOffset: {{model_y_offset_json}},
+      audioSrc: {{audio_src_json}},
+      animation: {{animation_aframe_json}},
+      animationExtra: {{animation_extra_json}},
+      bodyWave: {{body_wave_json}}
+    };
+  </script>
+
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden;
+                 font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+                 -webkit-tap-highlight-color: transparent; color: #f6f6f7; }
+    a-scene { width: 100%; height: 100%; }
+    #viz-prompt {
+      position: fixed; inset: auto 0 28px 0; z-index: 3;
+      display: flex; justify-content: center; pointer-events: none;
+    }
+    #viz-prompt span {
+      display: inline-flex; align-items: center; gap: 10px;
+      padding: 12px 22px; background: rgba(10, 12, 18, 0.62);
+      border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 999px;
+      font-size: 15px; letter-spacing: 0.3px;
+      backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    }
+    #viz-prompt.hidden { opacity: 0; transition: opacity 0.5s ease; pointer-events: none; }
+    #viz-reset {
+      position: fixed; top: 16px; right: 16px; z-index: 3;
+      appearance: none; border: 0; padding: 10px 16px; border-radius: 999px;
+      background: rgba(10, 12, 18, 0.58); color: #f6f6f7; font-size: 13px; font-weight: 500;
+      border: 1px solid rgba(255, 255, 255, 0.14); display: none;
+      backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    }
+    #viz-reset.visible { display: inline-block; }
+  </style>
+</head>
+<body>
+  <div id="viz-prompt"><span>Point at the floor, then tap to place the toy</span></div>
+  <button id="viz-reset" aria-label="Move toy">↻ Place again</button>
+
+  <a-scene
+    viz-tap-place
+    landing-page
+    xrextras-loading
+    xrextras-runtime-error
+    renderer="colorManagement: true; physicallyCorrectLights: true; antialias: true"
+    xrweb="
+      allowedDevices: any;
+      disableWorldTracking: false;
+    ">
+    <a-assets>
+      <a-asset-item id="vizToyModel" src="{{model_src_attr}}"></a-asset-item>
+    </a-assets>
+
+    <a-camera
+      id="viz-camera"
+      position="0 4 0"
+      raycaster="objects: .vizcantap"
+      cursor="fuse: false; rayOrigin: mouse;">
+    </a-camera>
+
+    <!-- Lighting — ambient + directional with shadows so the placed GLB
+         has presence on the world floor. -->
+    <a-entity light="type: ambient; color: #ffffff; intensity: 0.55"></a-entity>
+    <a-entity
+      id="viz-key-light"
+      light="type: directional; color: #ffffff; intensity: 0.85;
+             castShadow: true; shadowMapHeight: 2048; shadowMapWidth: 2048;
+             shadowCameraTop: 8; shadowCameraBottom: -8;
+             shadowCameraLeft: -8; shadowCameraRight: 8;
+             target: #viz-camera"
+      xrextras-attach="target: camera; offset: 4 8 2"
+      position="2 4 2"
+      shadow></a-entity>
+
+    <!-- Invisible "ground" the raycaster hits for tap-to-place.  Massive
+         scale so even far floor surfaces register a tap.  Material is a
+         pure shadow shader so the only thing you see is the toy's
+         shadow falling onto the real floor. -->
+    <a-box
+      id="viz-ground"
+      class="vizcantap"
+      scale="1000 0.02 1000"
+      position="0 -0.01 0"
+      material="shader: shadow; transparent: true; opacity: 0.30"
+      shadow></a-box>
+  </a-scene>
+
+  <script>
+    // ── Tap-to-place component ─────────────────────────────────────────
+    // Raycaster lives on the camera and only hits ".vizcantap" elements
+    // (just the invisible ground).  First tap spawns the toy, subsequent
+    // taps move it.  Toy plays whatever animation channels are baked into
+    // the GLB via A-Frame's animation-mixer.
+    AFRAME.registerComponent('viz-tap-place', {
+      init() {
+        const ground = document.getElementById('viz-ground')
+        const prompt = document.getElementById('viz-prompt')
+        const resetBtn = document.getElementById('viz-reset')
+        const cfg = window.VIZUALIZER_TOY || {}
+        const targetScale = (cfg.scale && cfg.scale.length === 3) ? cfg.scale : [1, 1, 1]
+        const yOffset = (typeof cfg.yOffset === 'number') ? cfg.yOffset : 0
+        const audioSrc = cfg.audioSrc || null
+
+        // Two-layer entity: wrapper carries the WORLD placement,
+        // toyEl carries the GLB + procedural animation (which runs in
+        // local space relative to the wrapper).  Without this split,
+        // the bounce animation's ``from: 0 0 0`` would yank the toy
+        // back to the AR scene origin every loop.
+        let toyWrapper = null
+        let toyEl = null
+        // ── Voice + amplitude-driven mouth wobble ──────────────────────
+        // When a voice MP3 is bundled with the experience, we play it on
+        // first tap (browser audio context must be created inside a user
+        // gesture).  An AnalyserNode reads the audio's loudness every
+        // frame and we apply that as a subtle Y-axis scale pulse to the
+        // toy — reads as "the toy is talking" without needing a real
+        // mouth bone or face blendshapes.
+        let audioEl = null
+        let audioCtx = null
+        let analyser = null
+        let analyserData = null
+        let amplitudeRaf = 0
+        const BASE_Y_SCALE = targetScale[1]
+        const TALK_PULSE_DEPTH = 0.06   // ±6% scale pulse — readable from arm's length
+
+        function setupAudio() {
+          if (!audioSrc || audioEl) return
+          try {
+            audioEl = new Audio()
+            audioEl.src = audioSrc
+            audioEl.crossOrigin = 'anonymous'
+            audioEl.preload = 'auto'
+            audioEl.loop = false
+            audioEl.playsInline = true
+            // The AudioContext must be created inside a user gesture for
+            // iOS Safari to grant autoplay rights.  ``placeAt`` runs from
+            // the tap handler, so we call this from there too.
+            const AC = window.AudioContext || window.webkitAudioContext
+            audioCtx = new AC()
+            const sourceNode = audioCtx.createMediaElementSource(audioEl)
+            analyser = audioCtx.createAnalyser()
+            analyser.fftSize = 256
+            analyserData = new Uint8Array(analyser.frequencyBinCount)
+            sourceNode.connect(analyser)
+            analyser.connect(audioCtx.destination)
+          } catch (e) {
+            console.warn('[viz] audio init failed:', e)
+            audioEl = null
+          }
+        }
+
+        function startAmplitudeLoop() {
+          if (!analyser || !toyEl) return
+          if (amplitudeRaf) cancelAnimationFrame(amplitudeRaf)
+          const tick = () => {
+            if (!analyser || !toyEl || !audioEl) return
+            analyser.getByteFrequencyData(analyserData)
+            // Mean amplitude across all bins → 0..1
+            let sum = 0
+            for (let i = 0; i < analyserData.length; i++) sum += analyserData[i]
+            const amp = (sum / analyserData.length) / 255
+            // Apply pulse only while audio is actually playing.  When the
+            // line ends, we settle back to BASE_Y_SCALE.
+            const playing = !audioEl.paused && !audioEl.ended
+            const pulse = playing ? (1.0 + TALK_PULSE_DEPTH * amp) : 1.0
+            toyEl.object3D.scale.y = BASE_Y_SCALE * pulse
+            amplitudeRaf = requestAnimationFrame(tick)
+          }
+          amplitudeRaf = requestAnimationFrame(tick)
+        }
+
+        function playVoice() {
+          if (!audioEl || !audioCtx) return
+          try {
+            if (audioCtx.state === 'suspended') audioCtx.resume()
+            audioEl.currentTime = 0
+            const p = audioEl.play()
+            if (p && p.catch) p.catch(() => {})
+          } catch (e) { /* swallow */ }
+        }
+
+        function placeAt(point) {
+          if (!toyWrapper) {
+            // Outer wrapper — gets positioned in WORLD space at the tap.
+            // No animation on the wrapper, so the placement sticks.
+            toyWrapper = document.createElement('a-entity')
+
+            // Inner element — carries the GLB + procedural animation.
+            // Animations target the LOCAL transform of this entity, so
+            // ``from: 0 0 0`` here means "0 0 0 relative to the wrapper"
+            // — i.e., it bounces in place at the wrapper's position.
+            toyEl = document.createElement('a-entity')
+            toyEl.setAttribute('gltf-model', '#vizToyModel')
+            toyEl.setAttribute('animation-mixer', 'clip: *; loop: repeat; clampWhenFinished: false')
+            // Apply procedural animations from A-Frame's animation
+            // component (relative to wrapper).  Either / both may be
+            // unset when the GLB carries embedded animation channels.
+            if (cfg.animation) {
+              toyEl.setAttribute('animation', cfg.animation)
+            }
+            if (cfg.animationExtra) {
+              toyEl.setAttribute('animation__extra', cfg.animationExtra)
+            }
+            toyEl.setAttribute('shadow', 'receive: false; cast: true')
+            toyEl.setAttribute('visible', 'false')
+            // Start scale tiny on the WRAPPER so the popin elastic
+            // animation acts on world-space size.  Inner stays at 1 1 1
+            // so the bounce animation's local-space deltas work.
+            toyWrapper.setAttribute('scale', '0.0001 0.0001 0.0001')
+            toyEl.addEventListener('model-loaded', () => {
+              toyEl.setAttribute('visible', 'true')
+              // Elastic scale-up on the wrapper.  ``animation__popin``
+              // slot keeps it independent of the inner's bounce.
+              toyWrapper.setAttribute('animation__popin', {
+                property: 'scale',
+                to: `${targetScale[0]} ${targetScale[1]} ${targetScale[2]}`,
+                easing: 'easeOutElastic',
+                dur: 700
+              })
+              setTimeout(() => {
+                playVoice()
+                startAmplitudeLoop()
+              }, 750)
+              // ── Optional vertex-shader body undulation ──────────
+              // For fish/snake-shaped toys: actually bend the mesh in
+              // a head-to-tail wave so it looks like swimming, not
+              // just translating.  Procedural transforms can't do
+              // this — we hook three.js's onBeforeCompile to inject
+              // GLSL into the material's vertex shader.
+              if (cfg.bodyWave) installBodyWave(toyEl, cfg.bodyWave)
+            })
+            toyWrapper.appendChild(toyEl)
+            this.el.sceneEl.appendChild(toyWrapper)
+          } else {
+            // Repositioning an existing toy — replay the voice line.
+            playVoice()
+          }
+          toyWrapper.setAttribute('position', `${point.x} ${point.y + yOffset} ${point.z}`)
+          prompt.classList.add('hidden')
+          resetBtn.classList.add('visible')
+        }
+
+        // ── Body-wave shader injection ───────────────────────────────
+        // Walks all meshes inside the loaded GLB and rewrites their
+        // material's vertex shader to add a sinusoidal lateral wave
+        // along the model's longest axis.  Amplitude scales head→tail
+        // so the tail wags most, head stays still — same effect a
+        // proper bone rig would produce, but with zero rigging.
+        const bodyWaveUniforms = []   // pushed onto by installBodyWave
+        function installBodyWave(rootEl, cfg) {
+          const root = rootEl.object3D
+          if (!root) return
+          // ``cfg`` may be true (use defaults) or an object with knobs.
+          const opts = (typeof cfg === 'object' && cfg) ? cfg : {}
+          const amplitude = opts.amplitude != null ? Number(opts.amplitude) : 0.18
+          const frequency = opts.frequency != null ? Number(opts.frequency) : 2.0  // Hz
+          const wavelength = opts.wavelength != null ? Number(opts.wavelength) : 1.6
+          const axis = (opts.axis || 'auto').toLowerCase()  // 'x' | 'y' | 'z' | 'auto'
+
+          root.traverse((node) => {
+            if (!node.isMesh) return
+            // Compute the mesh's local bounding box so we know head vs tail.
+            node.geometry.computeBoundingBox()
+            const bb = node.geometry.boundingBox
+            if (!bb) return
+            const size = bb.getSize(new THREE.Vector3())
+
+            // Pick the long axis.  Default to whatever's longest.
+            let bodyAxis = axis
+            if (bodyAxis === 'auto' || !['x','y','z'].includes(bodyAxis)) {
+              const arr = ['x','y','z']
+              bodyAxis = arr.reduce((a,b)=> size[a] >= size[b] ? a : b)
+            }
+            // Wag-axis is the SHORTER of the two non-body axes — keeps
+            // the wag in the natural left/right of the silhouette.
+            const others = ['x','y','z'].filter(a => a !== bodyAxis)
+            const wagAxis = size[others[0]] <= size[others[1]] ? others[0] : others[1]
+
+            const axisIndex = {x:0, y:1, z:2}
+            const bodyIdx = axisIndex[bodyAxis]
+            const wagIdx = axisIndex[wagAxis]
+            const minB = bb.min.getComponent(bodyIdx)
+            const lenB = Math.max(size[bodyAxis], 1e-6)
+
+            const uTime = { value: 0 }
+            const uAmp = { value: amplitude }
+            const uFreq = { value: frequency }
+            const uWav = { value: wavelength }
+            bodyWaveUniforms.push(uTime)
+
+            const mats = Array.isArray(node.material) ? node.material : [node.material]
+            mats.forEach((mat) => {
+              if (!mat) return
+              const prevCompile = mat.onBeforeCompile
+              mat.onBeforeCompile = (shader) => {
+                if (typeof prevCompile === 'function') prevCompile(shader)
+                shader.uniforms.vizTime = uTime
+                shader.uniforms.vizAmp = uAmp
+                shader.uniforms.vizFreq = uFreq
+                shader.uniforms.vizWavelen = uWav
+                // GLSL injection: append a sin-wave lateral offset
+                // proportional to position-along-body, applied to the
+                // wag axis BEFORE the rest of the vertex pipeline runs.
+                shader.vertexShader = (
+                  'uniform float vizTime;\n' +
+                  'uniform float vizAmp;\n' +
+                  'uniform float vizFreq;\n' +
+                  'uniform float vizWavelen;\n' +
+                  shader.vertexShader.replace(
+                    '#include <begin_vertex>',
+                    [
+                      '#include <begin_vertex>',
+                      '{',
+                      '  // Normalised position along the body axis (0=head, 1=tail).',
+                      '  float bodyT = clamp((position[' + bodyIdx + '] - (' + minB.toFixed(6) + ')) / ' + lenB.toFixed(6) + ', 0.0, 1.0);',
+                      '  // Wave phase = time + position-along-body * wavelength.',
+                      '  float phase = vizTime * vizFreq * 6.2831853 + bodyT * vizWavelen * 6.2831853;',
+                      '  // Amplitude ramps quadratically tail-ward — head stays still.',
+                      '  float amp = vizAmp * bodyT * bodyT * ' + lenB.toFixed(6) + ';',
+                      '  transformed[' + wagIdx + '] += sin(phase) * amp;',
+                      '}'
+                    ].join('\n')
+                  )
+                )
+              }
+              mat.needsUpdate = true
+            })
+          })
+        }
+
+        // Per-frame: drive the body-wave time uniform.  One global
+        // RAF, started lazily the first time the shader is installed.
+        let bodyWaveRaf = 0
+        let bodyWaveStart = 0
+        function startBodyWaveLoop() {
+          if (bodyWaveRaf) return
+          bodyWaveStart = performance.now()
+          const tick = () => {
+            const t = (performance.now() - bodyWaveStart) / 1000.0
+            for (let i = 0; i < bodyWaveUniforms.length; i++) {
+              bodyWaveUniforms[i].value = t
+            }
+            bodyWaveRaf = requestAnimationFrame(tick)
+          }
+          bodyWaveRaf = requestAnimationFrame(tick)
+        }
+        // Defer until after model-loaded, but the polling here is
+        // cheap — we start ticking as soon as ANY uniform appears.
+        setInterval(() => {
+          if (bodyWaveUniforms.length > 0 && !bodyWaveRaf) startBodyWaveLoop()
+        }, 200)
+
+        ground.addEventListener('click', (event) => {
+          // Initialize the audio context inside this user-gesture handler
+          // so iOS Safari grants autoplay privilege.
+          setupAudio()
+          const point = event.detail && event.detail.intersection && event.detail.intersection.point
+          if (point) placeAt.call(this, point)
+        })
+
+        resetBtn.addEventListener('click', () => {
+          if (audioEl) {
+            try { audioEl.pause(); audioEl.currentTime = 0 } catch (_e) {}
+          }
+          if (amplitudeRaf) { cancelAnimationFrame(amplitudeRaf); amplitudeRaf = 0 }
+          if (toyWrapper && toyWrapper.parentNode) {
+            toyWrapper.parentNode.removeChild(toyWrapper)
+          }
+          toyWrapper = null
+          toyEl = null
+          prompt.classList.remove('hidden')
+          resetBtn.classList.remove('visible')
+        })
+      }
+    })
+  </script>
+</body>
+</html>

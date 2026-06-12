@@ -75,6 +75,7 @@ from prompts import (
     PROMPT_PRESETS,
     STICKER_SHAPE_OPTIONS,
     VARIATION_STRENGTH_LABELS,
+    build_3d_toy_animation_prompt,
     build_edit_prompt,
     build_generation_prompt,
     build_screen_print_conversion_prompt,
@@ -94,6 +95,12 @@ from qr_integration import (
     render_qr_integrated_front,
 )
 import eightwall_publish
+from mesh_pipeline import (
+    SUPPORTED_MESH_EXTENSIONS,
+    WEBAR_ANIMATION_PRESETS,
+    export_mesh_as_glb,
+    render_mesh_to_pil,
+)
 from slogan_art import (
     FrontSloganEditPlan,
     SloganPlacementSettings,
@@ -108,6 +115,7 @@ from slogan_art import (
 )
 from utils import (
     ANIMATIONS_POSTCARDS_DIR,
+    ANIMATIONS_THREE_D_DIR,
     ANIMATIONS_SCREEN_PRINTS_DIR,
     ANIMATIONS_STICKERS_DIR,
     AUDIO_DIR,
@@ -143,6 +151,7 @@ from utils import (
 ALL_CHOSEN_DESIGNS_DIR = ROOT_DIR / "ALL CHOSEN DESIGNS"
 from audio_pipeline import (
     AUDIO_OUTPUTS_DIR,
+    DEFAULT_VOICE_ID,
     ELEVENLABS_SFX_MODELS,
     ELEVENLABS_TTS_MODELS,
     VOICE_PRESETS,
@@ -199,9 +208,12 @@ from video_pipeline import (
 from product_specs import (
     OUTPUTS_VIDEO_SCREEN_PRINT_DIR,
     OUTPUTS_VIDEO_STICKER_DIR,
+    OUTPUTS_VIDEO_THREE_D_DIR,
     SCREEN_PRINT_OUTPUTS_DIR,
     STICKER_OUTPUTS_DIR,
+    THREE_D_OUTPUTS_DIR,
     artwork_target_pixels,
+    is_3d_product,
     is_screen_print_product,
     is_sticker_product,
     primary_image_output_dir,
@@ -3763,10 +3775,12 @@ def render_app_header() -> None:
         st.session_state.show_design_gallery = False
 
     pt_param = params.get("pt")
-    if pt_param in ("Postcard", "Sticker", "Screen print"):
+    if pt_param in ("Postcard", "Sticker", "Screen print", "3D"):
         st.session_state.product_type = pt_param
 
-    if is_screen_print_product(st.session_state.get("product_type")):
+    if is_screen_print_product(st.session_state.get("product_type")) or is_3d_product(
+        st.session_state.get("product_type")
+    ):
         if st.session_state.workspace_page in (
             POSTCARD_BACK_WORKSPACE,
             PNG_CONVERTER_WORKSPACE,
@@ -3801,11 +3815,11 @@ def render_app_header() -> None:
     current_pt = st.session_state.get("product_type", "Postcard")
     pc_cls = "pt-pt-active" if current_pt == "Postcard" else ""
     st_cls = "pt-pt-active" if current_pt == "Sticker" else ""
-    sp_cls = "pt-pt-active" if current_pt == "Screen print" else ""
+    td_cls = "pt-pt-active" if current_pt == "3D" else ""
 
     # Preserve the current workspace when switching product type so a user
     # who is on the AR setup page doesn't get bumped back to Front artwork
-    # the moment they click Sticker / Screen print / Postcard.
+    # the moment they click Sticker / 3D / Postcard.
     ws_to_param = {
         AR_WORKSPACE: "ar",
         POSTCARD_BACK_WORKSPACE: "postcard_back",
@@ -3822,7 +3836,7 @@ def render_app_header() -> None:
         '<div class="pt-product-type-bar">'
         f'<a href="?mode={mode}{ws_qs}&amp;pt=Postcard" target="_self" class="pt-pt-btn {pc_cls}">Postcard</a>'
         f'<a href="?mode={mode}{ws_qs}&amp;pt=Sticker" target="_self" class="pt-pt-btn {st_cls}">Sticker</a>'
-        f'<a href="?mode={mode}{ws_qs}&amp;pt=Screen print" target="_self" class="pt-pt-btn {sp_cls}">Screen print</a>'
+        f'<a href="?mode={mode}{ws_qs}&amp;pt=3D" target="_self" class="pt-pt-btn {td_cls}">3D</a>'
         '</div>'
     )
 
@@ -3945,15 +3959,43 @@ def _run_library_remove(slug: str, title: str) -> None:
 
 @st.dialog("Library · Published postcards", width="large")
 def _render_library_dialog() -> None:
-    """Modal dialog listing every postcard published to the AR gallery.
+    """Modal dialog listing every published experience, filterable by product line.
 
-    Reads the shared ``gallery.json`` manifest plus each slug's finalized
-    print-pair directory so users can preview the baked front/back TIFFs
-    and jump to the live gallery URL.  Triggered by the footer Library
-    pill (``?library=1``) and closed when the user clicks outside.
+    Reads the per-line ``gallery.json`` manifest for the selected line plus each
+    slug's finalized print-pair directory so users can preview the baked
+    front/back TIFFs/PNGs and jump to the live gallery URL.  Triggered by the
+    footer Library pill (``?library=1``).
     """
-    manifest = eightwall_publish.load_gallery_manifest()
-    public_url = eightwall_publish.gallery_public_url()
+    # Build line options from LINES config, plus a "Legacy AR" entry for the
+    # original combined gallery (line=None).
+    line_options: list[tuple[str, str | None]] = [
+        (cfg.get("label", key), key) for key, cfg in eightwall_publish.LINES.items()
+    ]
+    line_options.append(("Legacy AR (combined)", None))
+
+    # Persist the chosen line between reruns
+    default_label = st.session_state.get("library_line_label", line_options[0][0])
+    if default_label not in [lbl for lbl, _ in line_options]:
+        default_label = line_options[0][0]
+
+    selected_label = st.radio(
+        "Filter by product line",
+        options=[lbl for lbl, _ in line_options],
+        index=[lbl for lbl, _ in line_options].index(default_label),
+        horizontal=True,
+        key="library_line_selector",
+        label_visibility="visible",
+    )
+    st.session_state["library_line_label"] = selected_label
+    selected_line = next((ln for lbl, ln in line_options if lbl == selected_label), None)
+
+    manifest = eightwall_publish.load_gallery_manifest(line=selected_line)
+    public_url = (
+        eightwall_publish.public_url_for(selected_line)
+        if selected_line is not None
+        else eightwall_publish.gallery_public_url()
+    )
+    st.markdown("")  # small spacer
 
     header_cols = st.columns([2, 1], gap="medium")
     with header_cols[0]:
@@ -4062,26 +4104,108 @@ def _render_library_dialog() -> None:
                 ):
                     _run_library_remove(slug, title)
 
+            # Postcards write their print-ready front + back into
+            # ``Live Products/Postcard Sea Life Line/<slug>/`` via
+            # ``save_finalized_pair``.  Stickers (Sea Life / Mountain
+            # Life / Timberwolf) skip that step entirely because they
+            # have no back side — instead the printable sticker lives
+            # at ``AR OUTPUTS/<line>/experiences/<slug>/image-targets/
+            # <slug>_original.{tiff,png}`` alongside the AR overlay.
+            # The library has to check BOTH spots or the entry shows
+            # up with title + Open-Live link but no preview / download,
+            # which is exactly what was happening for Timberwolf.
             finalized_dir = eightwall_publish.finalized_pair_dir_for(slug)
             front_tiff = finalized_dir / eightwall_publish.FINALIZED_FRONT_FILENAME
             back_tiff = finalized_dir / eightwall_publish.FINALIZED_BACK_FILENAME
+
+            # Per-line sticker fallback.  Try TIFF first (preferred —
+            # postcards / fixed-image-target stickers ship as TIFF);
+            # fall back to PNG.  ``_cropped`` and ``_original`` are
+            # both common — pick whichever exists.
+            if not front_tiff.exists():
+                _line_root = eightwall_publish.gallery_root_for(selected_line)
+                _exp_targets = (
+                    _line_root
+                    / eightwall_publish.GALLERY_EXPERIENCES_SUBDIR
+                    / slug
+                    / eightwall_publish.IMAGE_TARGETS_SUBDIR
+                )
+                for _stem in (f"{slug}_original", f"{slug}_cropped"):
+                    for _ext in (".tiff", ".png"):
+                        _cand = _exp_targets / f"{_stem}{_ext}"
+                        if _cand.exists():
+                            front_tiff = _cand
+                            break
+                    if front_tiff.exists():
+                        break
+
+            def _tiff_to_png_bytes(tiff_path):
+                """Convert TIFF on-disk to PNG bytes on the fly for the PNG
+                download button.  Cached implicitly via Streamlit's rerun
+                loop — small overhead, big convenience."""
+                try:
+                    from io import BytesIO
+                    from PIL import Image
+                    img = Image.open(tiff_path)
+                    if img.mode not in ("RGB", "RGBA"):
+                        img = img.convert("RGBA")
+                    buf = BytesIO()
+                    img.save(buf, format="PNG", optimize=True)
+                    return buf.getvalue()
+                except Exception as e:
+                    print(f"[library] TIFF→PNG failed for {tiff_path}: {e}")
+                    return None
+
             if front_tiff.exists() or back_tiff.exists():
                 pair_cols = st.columns(2, gap="medium")
                 with pair_cols[0]:
                     if front_tiff.exists():
+                        # Real extension drives the download label + MIME so
+                        # a sticker fallback (often PNG) doesn't get served
+                        # with a fake "image/tiff" MIME or a misleading "TIFF"
+                        # label.  Postcards still resolve to .tiff here, which
+                        # keeps the original behaviour intact.
+                        _front_ext = front_tiff.suffix.lower().lstrip(".")
+                        _front_label = _front_ext.upper() if _front_ext in {"tiff", "png"} else "FILE"
+                        _front_mime = (
+                            "image/tiff" if _front_ext == "tiff"
+                            else "image/png" if _front_ext == "png"
+                            else "application/octet-stream"
+                        )
+                        _front_filename = (
+                            f"{slug}_{eightwall_publish.FINALIZED_FRONT_FILENAME}"
+                            if _front_ext == "tiff" and front_tiff.name == eightwall_publish.FINALIZED_FRONT_FILENAME
+                            else f"{slug}_front{front_tiff.suffix.lower()}"
+                        )
+                        # Stickers show as "Sticker front"; postcards keep the
+                        # original "Finalized front" caption.
+                        _is_finalized_pair = front_tiff.name == eightwall_publish.FINALIZED_FRONT_FILENAME
                         st.image(
                             load_preview_image(front_tiff),
-                            caption="Finalized front",
+                            caption=("Finalized front" if _is_finalized_pair else "Sticker front"),
                             width="stretch",
                         )
-                        st.download_button(
-                            "Front TIFF",
-                            data=front_tiff.read_bytes(),
-                            file_name=f"{slug}_{eightwall_publish.FINALIZED_FRONT_FILENAME}",
-                            mime="image/tiff",
-                            key=f"library_dl_front_{slug}",
-                            width="stretch",
-                        )
+                        dl_cols_f = st.columns(2, gap="small")
+                        with dl_cols_f[0]:
+                            st.download_button(
+                                _front_label,
+                                data=front_tiff.read_bytes(),
+                                file_name=_front_filename,
+                                mime=_front_mime,
+                                key=f"library_dl_front_tiff_{slug}",
+                                width="stretch",
+                            )
+                        with dl_cols_f[1]:
+                            front_png = _tiff_to_png_bytes(front_tiff)
+                            if front_png:
+                                st.download_button(
+                                    "PNG",
+                                    data=front_png,
+                                    file_name=f"{slug}_front.png",
+                                    mime="image/png",
+                                    key=f"library_dl_front_png_{slug}",
+                                    width="stretch",
+                                )
                 with pair_cols[1]:
                     if back_tiff.exists():
                         st.image(
@@ -4089,14 +4213,27 @@ def _render_library_dialog() -> None:
                             caption="Finalized back",
                             width="stretch",
                         )
-                        st.download_button(
-                            "Back TIFF",
-                            data=back_tiff.read_bytes(),
-                            file_name=f"{slug}_{eightwall_publish.FINALIZED_BACK_FILENAME}",
-                            mime="image/tiff",
-                            key=f"library_dl_back_{slug}",
-                            width="stretch",
-                        )
+                        dl_cols_b = st.columns(2, gap="small")
+                        with dl_cols_b[0]:
+                            st.download_button(
+                                "TIFF",
+                                data=back_tiff.read_bytes(),
+                                file_name=f"{slug}_{eightwall_publish.FINALIZED_BACK_FILENAME}",
+                                mime="image/tiff",
+                                key=f"library_dl_back_tiff_{slug}",
+                                width="stretch",
+                            )
+                        with dl_cols_b[1]:
+                            back_png = _tiff_to_png_bytes(back_tiff)
+                            if back_png:
+                                st.download_button(
+                                    "PNG",
+                                    data=back_png,
+                                    file_name=f"{slug}_back.png",
+                                    mime="image/png",
+                                    key=f"library_dl_back_png_{slug}",
+                                    width="stretch",
+                                )
 
 
 def render_app_footer() -> None:
@@ -5006,6 +5143,7 @@ def render_video_workspace(
     kling_access_key: str = "",
     kling_secret_key: str = "",
     fal_key: str = "",
+    elevenlabs_api_key: str = "",
 ) -> None:
     video_sources = build_video_source_items()
     all_video_runs = load_all_video_runs()
@@ -5016,11 +5154,13 @@ def render_video_workspace(
         st.session_state.video_asset_type = "Postcard"
     elif _product_type == "Sticker":
         st.session_state.video_asset_type = "Sticker"
+    elif is_3d_product(_product_type):
+        st.session_state.video_asset_type = "3D"
     elif is_screen_print_product(_product_type):
         st.session_state.video_asset_type = "Screen print"
     else:
         st.session_state.video_asset_type = "Postcard"
-    if st.session_state.get("video_asset_type") not in {"Postcard", "Sticker", "Screen print"}:
+    if st.session_state.get("video_asset_type") not in {"Postcard", "Sticker", "Screen print", "3D"}:
         st.session_state.video_asset_type = "Postcard"
     model_details = get_video_model_by_label(st.session_state.video_model_label)
     video_size_options = get_video_size_options_for_model(model_details)
@@ -5127,7 +5267,840 @@ def render_video_workspace(
                 st.warning("FAL_KEY is required for Seedance 2.0.")
 
         with st.container(border=True):
-            if st.session_state.video_asset_type == "Sticker":
+            if st.session_state.video_asset_type == "3D":
+                # ═══════════════════════════════════════════════════════════
+                # STEP 1 — Animate (embedded Mesh2Motion)
+                # ═══════════════════════════════════════════════════════════
+                #
+                # Drop a 3D file (STL/3MF/OBJ/GLB/FBX) directly into the
+                # embedded Mesh2Motion editor and rig + animate it without
+                # leaving Studio.  The editor is your own self-hosted
+                # animate.vizualizeronline.com — open source, free,
+                # branded, zero CDN dependency.
+                st.markdown(
+                    '<div class="pt-rail-title">Step 1 · Import & animate</div>',
+                    unsafe_allow_html=True,
+                )
+                st.caption(
+                    "Drop your 3D file into the editor below to rig + animate.  "
+                    "Export from Mesh2Motion → it lands in `Animations/3D Models/` → "
+                    "appears in the Recent picker just below.  No upload-download dance."
+                )
+                try:
+                    import mesh2motion_deploy as _m2m_studio
+                    import streamlit.components.v1 as _components_m2m
+                    # Prefer the LOCAL JARVIS mount (/animate/) because it's
+                    # same-origin with the JARVIS /api/3d/import-glb endpoint —
+                    # this enables the patched "Send to Studio" button to POST
+                    # the GLB straight back without CORS.  If the local build
+                    # doesn't exist yet (user never clicked Deploy Mesh2Motion),
+                    # fall back to the deployed Cloudflare URL.
+                    _m2m_local_dist = _m2m_studio.MESH2MOTION_BUILD_DIR
+                    if _m2m_local_dist.exists():
+                        _m2m_url = "http://localhost:8765/animate/"
+                        _m2m_label = "local (Send to Studio enabled)"
+                    else:
+                        _m2m_url = f"https://{_m2m_studio.MESH2MOTION_SUBDOMAIN}"
+                        _m2m_label = "deployed (download-then-upload only)"
+                    _components_m2m.iframe(_m2m_url, height=720, scrolling=True)
+                    st.caption(
+                        f"Editor: [{_m2m_url}]({_m2m_url}) — {_m2m_label}.  "
+                        "If the iframe is empty, click **Deploy Mesh2Motion** in the "
+                        "expander below to build it (one-time, ~2 min).  After build, "
+                        "the editor shows up here and its 'Send to Studio' button "
+                        "drops exports straight into `Animations/3D Models/`."
+                    )
+                except Exception as _m2m_iframe_exc:
+                    st.caption(f"(Embedded editor unavailable: {_m2m_iframe_exc})")
+
+                st.markdown('<hr class="pt-rail-divider">', unsafe_allow_html=True)
+
+                # ═══════════════════════════════════════════════════════════
+                # STEP 2 — Active animated GLB (set via upload OR recent picker)
+                # ═══════════════════════════════════════════════════════════
+                # HEADLINE PATH — Upload an animated GLB
+                # ═══════════════════════════════════════════════════════════
+                #
+                # The animated .glb carries its own rigged skeleton +
+                # animation channels (typically from Mesh2Motion, Mixamo, or
+                # the UniRig auto-rig + animation pipeline).  The WebAR
+                # scene plays those channels via A-Frame's animation-mixer
+                # — real character motion, not procedural attribute hacks.
+                st.markdown(
+                    '<div class="pt-rail-title">Step 2 · Active animated GLB</div>',
+                    unsafe_allow_html=True,
+                )
+                st.caption(
+                    "Pick an animated `.glb` from the recent exports list below, "
+                    "or drop one in manually."
+                )
+
+                # ── Recent exports picker ──────────────────────────────
+                # Scans Animations/3D Models/ for .glb files, shows the 5
+                # most recent.  Click one → sets it as the active toy
+                # without needing a fresh file upload.  Catches anything
+                # exported by Mesh2Motion (download), UniRig (via API),
+                # the procedural-fallback export, or anything else.
+                try:
+                    if ANIMATIONS_THREE_D_DIR.exists():
+                        _recent_glbs = sorted(
+                            (p for p in ANIMATIONS_THREE_D_DIR.glob("*.glb") if p.is_file()),
+                            key=lambda p: p.stat().st_mtime,
+                            reverse=True,
+                        )[:5]
+                    else:
+                        _recent_glbs = []
+                except Exception:
+                    _recent_glbs = []
+
+                if _recent_glbs:
+                    st.caption("**Recent exports** — click to select:")
+                    _active_glb_now = st.session_state.get("video_3d_last_glb", "")
+                    for _idx, _glb in enumerate(_recent_glbs):
+                        _is_active = str(_glb.resolve()) == _active_glb_now
+                        _label = (
+                            f"{'✓ ' if _is_active else ''}{_glb.name} "
+                            f"({_glb.stat().st_size // 1024} KB)"
+                        )
+                        if st.button(
+                            _label,
+                            key=f"video_3d_recent_glb_{_idx}",
+                            use_container_width=True,
+                            type=("primary" if _is_active else "secondary"),
+                            disabled=_is_active,
+                        ):
+                            st.session_state["video_3d_last_glb"] = str(_glb.resolve())
+                            _maybe_meta = _glb.with_suffix(".json")
+                            if _maybe_meta.exists():
+                                st.session_state["video_3d_last_meta"] = str(_maybe_meta.resolve())
+                            else:
+                                st.session_state.pop("video_3d_last_meta", None)
+                            # Best-effort source inference from filename suffix
+                            _name_lower = _glb.name.lower()
+                            if "_animated_" in _name_lower or "_rigged_" in _name_lower:
+                                st.session_state["video_3d_last_source"] = "uploaded_animated"
+                            elif "_unirig_" in _name_lower or "_rigged_" in _name_lower:
+                                st.session_state["video_3d_last_source"] = "unirig_replicate"
+                            else:
+                                st.session_state["video_3d_last_source"] = "procedural"
+                            st.rerun()
+                else:
+                    st.caption(
+                        "_No GLBs in `Animations/3D Models/` yet — animate one in "
+                        "the editor above, or drop a file below._"
+                    )
+
+                uploaded_animated_glb = st.file_uploader(
+                    "Animated GLB",
+                    type=["glb"],
+                    key="video_3d_animated_glb_upload",
+                    help=(
+                        "A .glb with embedded animation channels.  Export one from "
+                        "Mesh2Motion (humanoid + four-legged + birds, free, open source) "
+                        "or Mixamo (humanoid, Adobe, free) — links below."
+                    ),
+                    label_visibility="collapsed",
+                )
+
+                if uploaded_animated_glb is not None:
+                    try:
+                        from datetime import datetime as _dt
+                        if hasattr(uploaded_animated_glb, "seek"):
+                            try:
+                                uploaded_animated_glb.seek(0)
+                            except Exception:
+                                pass
+                        ANIMATIONS_THREE_D_DIR.mkdir(parents=True, exist_ok=True)
+                        _glb_stem = sanitize_filename_base(
+                            Path(uploaded_animated_glb.name).stem
+                        )
+                        _ts = _dt.now().strftime("%Y%m%d-%H%M%S")
+                        _glb_dest = ANIMATIONS_THREE_D_DIR / f"{_glb_stem}_animated_{_ts}.glb"
+                        _glb_dest.write_bytes(uploaded_animated_glb.getbuffer())
+                        _meta = {
+                            "source_filename": uploaded_animated_glb.name,
+                            "source": "uploaded_animated",
+                            "animation_embedded": True,
+                            "animation_aframe": None,
+                            "animation_extra": None,
+                            "timestamp": _ts,
+                            "glb_path": str(_glb_dest.resolve()),
+                        }
+                        _meta_dest = _glb_dest.with_suffix(".json")
+                        _meta_dest.write_text(
+                            json.dumps(_meta, indent=2), encoding="utf-8"
+                        )
+                        st.session_state["video_3d_last_glb"] = str(_glb_dest.resolve())
+                        st.session_state["video_3d_last_meta"] = str(_meta_dest.resolve())
+                        st.session_state["video_3d_last_source"] = "uploaded_animated"
+                        st.success(
+                            f"Saved `{_glb_dest.name}` — open AR setup to publish to "
+                            "toys.vizualizeronline.com."
+                        )
+                    except Exception as exc:
+                        st.error(f"Could not save animated GLB: {exc}")
+
+                # ── Live preview of the last saved GLB ──────────────────
+                # When source = uploaded_animated, the GLB's own animation
+                # channels drive motion (animation-mixer).  When source =
+                # procedural, we apply A-Frame attribute animations.
+                _last_glb = st.session_state.get("video_3d_last_glb")
+                _last_source = st.session_state.get("video_3d_last_source", "")
+                if _last_glb and Path(_last_glb).exists():
+                    try:
+                        import base64 as _b64
+                        import streamlit.components.v1 as _components
+                        _glb_bytes = Path(_last_glb).read_bytes()
+                        if len(_glb_bytes) > 12 * 1024 * 1024:
+                            st.caption(
+                                "GLB is over 12 MB — live preview skipped to keep "
+                                "the browser snappy.  Deploy + scan to verify."
+                            )
+                        else:
+                            _glb_b64 = _b64.b64encode(_glb_bytes).decode("ascii")
+                            _preview_label = "uploaded animated GLB"
+                            _wrapper_anim_attrs = ""
+                            if _last_source == "procedural":
+                                _ppath = st.session_state.get("video_3d_last_meta")
+                                if _ppath and Path(_ppath).exists():
+                                    try:
+                                        _pm = json.loads(Path(_ppath).read_text())
+                                        _aa = _pm.get("animation_aframe") or ""
+                                        _ae = _pm.get("animation_extra") or ""
+                                        _preview_label = f"procedural — {_pm.get('preset_label', '?')}"
+                                        _wrapper_anim_attrs = f'animation="{_aa}"'
+                                        if _ae:
+                                            _wrapper_anim_attrs += f' animation__extra="{_ae}"'
+                                    except Exception:
+                                        pass
+                            _preview_html = (
+                                "<script src=\"https://aframe.io/releases/1.5.0/aframe.min.js\"></script>"
+                                "<a-scene embedded vr-mode-ui=\"enabled: false\" "
+                                "renderer=\"colorManagement: true; physicallyCorrectLights: true; antialias: true\" "
+                                "style=\"height: 380px; width: 100%; background: #0f1216;\">"
+                                "<a-entity light=\"type: ambient; color: #ffffff; intensity: 0.7\"></a-entity>"
+                                "<a-entity light=\"type: directional; color: #ffffff; intensity: 0.9\" position=\"1 1.5 1\"></a-entity>"
+                                f"<a-entity position=\"0 -0.5 -2.2\" {_wrapper_anim_attrs}>"
+                                f"<a-entity gltf-model=\"url(data:model/gltf-binary;base64,{_glb_b64})\" "
+                                "animation-mixer=\"clip: *; loop: repeat; clampWhenFinished: false\"></a-entity>"
+                                "</a-entity>"
+                                "<a-camera position=\"0 0 0\" look-controls=\"enabled: false\" wasd-controls=\"enabled: false\"></a-camera>"
+                                "</a-scene>"
+                            )
+                            st.markdown(
+                                f"**Live preview — {_preview_label}**",
+                                help="This is exactly what will render in AR on phones.",
+                            )
+                            _components.html(_preview_html, height=400)
+                    except Exception as exc:
+                        st.caption(f"(Live preview unavailable: {exc})")
+
+                # ── Where to get animated GLBs ──────────────────────────
+                with st.expander("Where do I get an animated GLB?", expanded=False):
+                    # Self-hosted Mesh2Motion deploy status + button.
+                    try:
+                        import mesh2motion_deploy as _m2m
+                        _m2m_rev = _m2m.cloned_revision()
+                        _m2m_subdomain_url = f"https://{_m2m.MESH2MOTION_SUBDOMAIN}"
+                        if _m2m_rev is None:
+                            _m2m_state = "Not yet deployed — click below to clone, build, and ship to your own subdomain."
+                        else:
+                            _m2m_state = (
+                                f"Local checkout at revision `{_m2m_rev}`.  "
+                                "Click below to refresh, rebuild, and re-deploy."
+                            )
+                        st.markdown(
+                            f"**Self-hosted: [{_m2m.MESH2MOTION_SUBDOMAIN}]({_m2m_subdomain_url})** — "
+                            f"your own branded copy of Mesh2Motion, no CDN, no rate limits."
+                        )
+                        st.caption(_m2m_state)
+                        if st.button(
+                            "Deploy / redeploy Mesh2Motion to animate.vizualizeronline.com",
+                            key="video_3d_deploy_m2m_btn",
+                            use_container_width=True,
+                        ):
+                            try:
+                                with st.status(
+                                    "Deploying Mesh2Motion (clone → npm install → vite build → wrangler deploy)…",
+                                    expanded=True,
+                                ) as _m2m_status:
+                                    st.write("🌐 Cloning / refreshing upstream repo…")
+                                    _m2m._ensure_clone()
+                                    st.write(f"📥 Installing npm deps (one-time; takes 1-3 min)…")
+                                    _m2m._ensure_npm_install()
+                                    st.write("🔨 Running `vite build`…")
+                                    _m2m._build()
+                                    st.write("☁️ Uploading dist/ to Cloudflare Pages via wrangler…")
+                                    _result_url = _m2m.deploy_mesh2motion()
+                                    _m2m_status.update(
+                                        label="✅ Deploy complete!",
+                                        state="complete",
+                                        expanded=False,
+                                    )
+                                    st.success(f"Live at: {_result_url}")
+                                    st.toast("Mesh2Motion deployed", icon="🚀")
+                            except Exception as _m2m_exc:
+                                st.error(f"Mesh2Motion deploy failed: {_m2m_exc}")
+                        st.caption(
+                            "First deploy needs you to attach the custom domain "
+                            f"`{_m2m.MESH2MOTION_SUBDOMAIN}` to the Cloudflare Pages project "
+                            f"`{_m2m.MESH2MOTION_CF_PROJECT}` in your Cloudflare dashboard "
+                            "(one-time setup).  Until then the deploy URL will be the "
+                            "`.pages.dev` fallback printed in the status panel above."
+                        )
+                    except Exception as _m2m_import_exc:
+                        st.caption(f"Self-host module unavailable: {_m2m_import_exc}")
+
+                    st.markdown(
+                        """
+**Or use public hosted tools:**
+
+- **[Mesh2Motion](https://mesh2motion.org/)** — open source, in-browser. Humanoid, four-legged, birds.  Upload your STL → pick skeleton → pick animation → export GLB.
+- **[Mixamo](https://www.mixamo.com/)** (Adobe, free) — humanoid only.  Upload mesh → auto-rig → pick animation → download as GLB.
+                        """
+                    )
+
+                    # ── UniRig auto-rig (Replicate API) ─────────────────
+                    # Handles non-humanoid shapes that Mesh2Motion / Mixamo
+                    # can't auto-rig — open-source model (SIGGRAPH 2025)
+                    # hosted by a community member on Replicate.  ~$0.07/run.
+                    try:
+                        import unirig_replicate as _ur
+                        st.markdown("---")
+                        st.markdown(
+                            "**UniRig auto-rig** *(handles non-humanoid shapes — animals, vehicles, abstract)*"
+                        )
+                        st.caption(
+                            f"Open-source model on Replicate (`{_ur.UNIRIG_MODEL}`).  "
+                            "~$0.07 per call.  Outputs a rigged `.glb` you can then animate "
+                            "via Mesh2Motion or any other tool."
+                        )
+                        _ur_token_present = _ur.has_api_token()
+                        if not _ur_token_present:
+                            st.caption(
+                                "⚠️ `REPLICATE_API_TOKEN` not in environment.  "
+                                "Add it to `studio/.env` to enable this."
+                            )
+                        _ur_upload = st.file_uploader(
+                            "Mesh to auto-rig",
+                            type=[ext.lstrip(".") for ext in _ur.SUPPORTED_INPUT_EXTENSIONS],
+                            key="video_3d_unirig_upload",
+                            help="Any 3D mesh — UniRig auto-detects skeleton topology.",
+                        )
+                        if st.button(
+                            "Auto-rig with UniRig",
+                            key="video_3d_unirig_btn",
+                            disabled=(not _ur_upload) or (not _ur_token_present),
+                            use_container_width=True,
+                        ):
+                            try:
+                                from datetime import datetime as _dt
+                                if hasattr(_ur_upload, "seek"):
+                                    try:
+                                        _ur_upload.seek(0)
+                                    except Exception:
+                                        pass
+                                ANIMATIONS_THREE_D_DIR.mkdir(parents=True, exist_ok=True)
+                                _ur_stem = sanitize_filename_base(Path(_ur_upload.name).stem)
+                                _ur_ts = _dt.now().strftime("%Y%m%d-%H%M%S")
+                                _ur_in = ANIMATIONS_THREE_D_DIR / f"{_ur_stem}_unirig_input_{_ur_ts}{Path(_ur_upload.name).suffix.lower()}"
+                                _ur_out = ANIMATIONS_THREE_D_DIR / f"{_ur_stem}_rigged_{_ur_ts}.glb"
+                                _ur_in.write_bytes(_ur_upload.getbuffer())
+                                with st.status(
+                                    "Auto-rigging via UniRig (~30-60s on Replicate)…",
+                                    expanded=True,
+                                ) as _ur_status:
+                                    st.write(f"📤 Uploading `{_ur_in.name}` to Replicate…")
+                                    _result = _ur.auto_rig(_ur_in, _ur_out)
+                                    _ur_status.update(
+                                        label=f"✅ Rigged: {_result.name}",
+                                        state="complete",
+                                        expanded=False,
+                                    )
+                                st.success(
+                                    f"Rigged GLB saved to `{_result.name}`.  "
+                                    "Now drop it into the **Animated GLB** section "
+                                    "above, or take it to Mesh2Motion to add animations."
+                                )
+                                # Pre-load it into the headline upload state
+                                # so Luke sees the result immediately on rerun.
+                                st.session_state["video_3d_last_glb"] = str(_result.resolve())
+                                _meta = {
+                                    "source_filename": _ur_upload.name,
+                                    "source": "unirig_replicate",
+                                    "animation_embedded": False,  # rigged but not animated
+                                    "model": _ur.UNIRIG_MODEL,
+                                    "timestamp": _ur_ts,
+                                    "glb_path": str(_result.resolve()),
+                                }
+                                _meta_path = _result.with_suffix(".json")
+                                _meta_path.write_text(json.dumps(_meta, indent=2), encoding="utf-8")
+                                st.session_state["video_3d_last_meta"] = str(_meta_path.resolve())
+                                st.session_state["video_3d_last_source"] = "unirig_replicate"
+                            except _ur.UniRigError as _ur_exc:
+                                st.error(f"UniRig failed: {_ur_exc}")
+                            except Exception as _ur_exc:
+                                st.exception(_ur_exc)
+                    except ImportError as _ur_imp:
+                        st.caption(f"UniRig module unavailable: {_ur_imp}")
+
+                    # ── HY-Motion text-to-motion (Tencent's public Space) ─
+                    # Generate a 3D motion sequence from a text prompt by
+                    # calling Tencent's own free Gradio Space.  Returns an
+                    # FBX file which Mesh2Motion can consume to retarget
+                    # the motion onto the user's specific mesh.
+                    try:
+                        import hymotion_client as _hm
+                        st.markdown("---")
+                        st.markdown(
+                            "**HY-Motion text-to-motion** *(generate animation from a text prompt)*"
+                        )
+                        st.caption(
+                            "Tencent's open-source [HY-Motion 1.0](https://github.com/Tencent-Hunyuan/HY-Motion-1.0) "
+                            "via their public Hugging Face Space — free, no setup, no GPU on your end.  "
+                            "Returns an `.fbx` motion file you can drop into Mesh2Motion to retarget onto your mesh."
+                        )
+                        _hm_prompt = st.text_area(
+                            "Describe the motion (English, under ~60 words)",
+                            key="video_3d_hymotion_prompt",
+                            height=72,
+                            placeholder="e.g., \"a dragon stomps angrily then roars at the sky\"",
+                        )
+                        _hm_col_a, _hm_col_b = st.columns([1, 1])
+                        with _hm_col_a:
+                            _hm_duration = st.slider(
+                                "Duration (seconds)",
+                                min_value=1.0, max_value=5.0,
+                                value=float(st.session_state.get("video_3d_hymotion_duration", 3.0)),
+                                step=0.5,
+                                key="video_3d_hymotion_duration",
+                                help="Keep under 5s per upstream guidance — longer outputs may time out.",
+                            )
+                        with _hm_col_b:
+                            _hm_cfg = st.slider(
+                                "Prompt strength",
+                                min_value=3.0, max_value=12.0,
+                                value=float(st.session_state.get("video_3d_hymotion_cfg", 7.5)),
+                                step=0.5,
+                                key="video_3d_hymotion_cfg",
+                                help="Higher = sticks closer to the prompt; lower = more variety.",
+                            )
+                        if st.button(
+                            "Generate motion with HY-Motion",
+                            key="video_3d_hymotion_btn",
+                            disabled=(not _hm_prompt.strip()),
+                            use_container_width=True,
+                        ):
+                            try:
+                                from datetime import datetime as _dt
+                                ANIMATIONS_THREE_D_DIR.mkdir(parents=True, exist_ok=True)
+                                _hm_ts = _dt.now().strftime("%Y%m%d-%H%M%S")
+                                _hm_subdir = ANIMATIONS_THREE_D_DIR / f"hymotion_{_hm_ts}"
+                                with st.status(
+                                    "Generating motion via HY-Motion (free, queue may take 30s-3min)…",
+                                    expanded=True,
+                                ) as _hm_status:
+                                    st.write(
+                                        f"🧠 Sending prompt to `{_hm.HYMOTION_SPACE_ID}` on Hugging Face…"
+                                    )
+                                    _hm_files = _hm.generate_motion(
+                                        prompt=_hm_prompt.strip(),
+                                        output_dir=_hm_subdir,
+                                        duration_seconds=_hm_duration,
+                                        cfg_scale=_hm_cfg,
+                                    )
+                                    _hm_status.update(
+                                        label=f"✅ Got {len(_hm_files)} motion file(s)",
+                                        state="complete",
+                                        expanded=False,
+                                    )
+                                st.success(
+                                    f"Saved {len(_hm_files)} FBX file(s) to `{_hm_subdir.name}/`."
+                                )
+                                for _hm_f in _hm_files:
+                                    st.markdown(f"- `{_hm_f.name}` ({_hm_f.stat().st_size // 1024} KB)")
+                                st.info(
+                                    "**Next step:** open the Mesh2Motion link above, upload "
+                                    "this FBX as the motion source, then apply it to a rigged "
+                                    "version of your mesh and export the result as an "
+                                    "**animated GLB**.  Drop that GLB into the Animated GLB "
+                                    "section at the top of this tab to publish."
+                                )
+                            except _hm.HYMotionError as _hm_exc:
+                                st.error(f"HY-Motion failed: {_hm_exc}")
+                            except Exception as _hm_exc:
+                                st.exception(_hm_exc)
+                    except ImportError as _hm_imp:
+                        st.caption(f"HY-Motion module unavailable: {_hm_imp}")
+
+                    # ── Anything World — animate ANY shape ──────────────
+                    # Purpose-built for non-humanoid: fish, snakes,
+                    # dragons, vehicles, abstract.  REST API, auto-
+                    # classifies the mesh, returns an animated GLB.
+                    # Async — typical job ~10 min.  Free tier covers a
+                    # few models/month, then pay per credit.
+                    try:
+                        import anything_world_client as _aw
+                        st.markdown("---")
+                        st.markdown(
+                            "**Anything World** *(animate ANY shape — fish, vehicles, abstract)*"
+                        )
+                        st.caption(
+                            f"REST API at `{_aw.ANYTHING_WORLD_BASE_URL}` — they auto-classify "
+                            "your mesh and apply an appropriate skeleton + animation library.  "
+                            "Designed for non-humanoid shapes that Mesh2Motion / Mixamo / UniRig "
+                            "won't handle.  [Sign up free]"
+                            "(https://app.anything.world/profile)."
+                        )
+                        _aw_token_present = _aw.has_api_key()
+                        if not _aw_token_present:
+                            st.caption(
+                                "⚠️ `ANYTHING_WORLD_API_KEY` not in environment.  Add it to "
+                                "`studio/.env` to enable this."
+                            )
+                        _aw_upload = st.file_uploader(
+                            "Mesh to animate via Anything World",
+                            type=["stl", "3mf", "obj", "glb", "gltf", "fbx", "dae", "ply"],
+                            key="video_3d_aw_upload",
+                            help="Any mesh format.  STL/3MF/PLY auto-convert to GLB before submit.",
+                        )
+                        _aw_type = st.text_input(
+                            "Model type (optional)",
+                            key="video_3d_aw_type",
+                            placeholder='e.g. "dolphin", "snake", "car" — leave empty for auto-detect',
+                            help="If you know what the mesh is, type it here for better results.  "
+                                 "Empty = let the AI classify it.",
+                        )
+                        if st.button(
+                            "Animate with Anything World (~10 min)",
+                            key="video_3d_aw_btn",
+                            disabled=(not _aw_upload) or (not _aw_token_present),
+                            use_container_width=True,
+                        ):
+                            try:
+                                from datetime import datetime as _dt
+                                if hasattr(_aw_upload, "seek"):
+                                    try:
+                                        _aw_upload.seek(0)
+                                    except Exception:
+                                        pass
+                                ANIMATIONS_THREE_D_DIR.mkdir(parents=True, exist_ok=True)
+                                _aw_stem = sanitize_filename_base(Path(_aw_upload.name).stem)
+                                _aw_ts = _dt.now().strftime("%Y%m%d-%H%M%S")
+                                _aw_in = (
+                                    ANIMATIONS_THREE_D_DIR
+                                    / f"{_aw_stem}_aw_input_{_aw_ts}{Path(_aw_upload.name).suffix.lower()}"
+                                )
+                                _aw_in.write_bytes(_aw_upload.getbuffer())
+
+                                with st.status(
+                                    "Animating via Anything World — they animate "
+                                    "in ~10 minutes.  Don't refresh.",
+                                    expanded=True,
+                                ) as _aw_status:
+                                    st.write(
+                                        f"📤 Uploading `{_aw_in.name}` to Anything World…"
+                                    )
+                                    _aw_progress_placeholder = st.empty()
+
+                                    def _aw_cb(stage: str, elapsed: float) -> None:
+                                        _aw_progress_placeholder.write(
+                                            f"⏳ {stage}"
+                                        )
+
+                                    _aw_result = _aw.animate_mesh(
+                                        _aw_in,
+                                        ANIMATIONS_THREE_D_DIR,
+                                        model_name=_aw_stem,
+                                        model_type=(_aw_type or None),
+                                        auto_classify=(not _aw_type),
+                                        progress_callback=_aw_cb,
+                                    )
+                                    _aw_status.update(
+                                        label=f"✅ Animated: {_aw_result.name}",
+                                        state="complete",
+                                        expanded=False,
+                                    )
+
+                                st.success(
+                                    f"Animated GLB saved to `{_aw_result.name}`.  "
+                                    "Appears in the **Recent exports** picker above — "
+                                    "click to make it active."
+                                )
+                                st.session_state["video_3d_last_glb"] = str(
+                                    _aw_result.resolve()
+                                )
+                                _meta_aw = {
+                                    "source_filename": _aw_upload.name,
+                                    "source": "anything_world",
+                                    "animation_embedded": True,
+                                    "model_type": (_aw_type or "auto"),
+                                    "timestamp": _aw_ts,
+                                    "glb_path": str(_aw_result.resolve()),
+                                }
+                                _meta_aw_path = _aw_result.with_suffix(".json")
+                                _meta_aw_path.write_text(
+                                    json.dumps(_meta_aw, indent=2), encoding="utf-8"
+                                )
+                                st.session_state["video_3d_last_meta"] = str(
+                                    _meta_aw_path.resolve()
+                                )
+                                st.session_state["video_3d_last_source"] = "anything_world"
+                            except _aw.AnythingWorldError as _aw_exc:
+                                st.error(f"Anything World failed: {_aw_exc}")
+                            except Exception as _aw_exc:
+                                st.exception(_aw_exc)
+                    except ImportError as _aw_imp:
+                        st.caption(f"Anything World module unavailable: {_aw_imp}")
+
+                # ── Voice (ElevenLabs) ──────────────────────────────────
+                # Generate a voice line for the toy that plays in WebAR
+                # when the user taps to place it.  Audio amplitude drives
+                # a subtle Y-axis scale wobble on the GLB so the toy reads
+                # as "talking" even without face blendshapes.
+                st.markdown('<hr class="pt-rail-divider">', unsafe_allow_html=True)
+                st.markdown('<div class="pt-rail-title">Voice (optional)</div>', unsafe_allow_html=True)
+                if not elevenlabs_api_key:
+                    st.caption(
+                        "⚠️ `ELEVENLABS_API_KEY` not in environment.  "
+                        "Add it to `studio/.env` to enable voice."
+                    )
+                _voice_line = st.text_area(
+                    "What does the toy say?",
+                    key="video_3d_voice_line",
+                    height=84,
+                    placeholder="e.g., \"Hi! Thanks for bringing me to life. Want to play?\"",
+                    help="Plays once when the user taps to place the toy in AR.  Keep it short — 1-3 sentences.",
+                )
+                _voice_preset_labels = list(VOICE_PRESETS.keys())
+                _voice_preset = st.selectbox(
+                    "Voice",
+                    options=_voice_preset_labels,
+                    index=(_voice_preset_labels.index("George (warm narrator)")
+                           if "George (warm narrator)" in _voice_preset_labels else 0),
+                    key="video_3d_voice_preset",
+                )
+                if st.button(
+                    "Generate voice line",
+                    key="video_3d_voice_gen_btn",
+                    disabled=(not elevenlabs_api_key) or (not _voice_line.strip()),
+                    use_container_width=True,
+                ):
+                    try:
+                        from datetime import datetime as _dt
+                        ANIMATIONS_THREE_D_DIR.mkdir(parents=True, exist_ok=True)
+                        _vid = VOICE_PRESETS.get(_voice_preset)
+                        _vts = _dt.now().strftime("%Y%m%d-%H%M%S")
+                        _vstem = sanitize_filename_base(_voice_line[:30] or "toy_voice")
+                        _vdest = ANIMATIONS_THREE_D_DIR / f"{_vstem}_{_vts}.mp3"
+                        with cool_loading("Generating voice via ElevenLabs…", kind="render"):
+                            generate_voice(
+                                api_key=elevenlabs_api_key,
+                                text=_voice_line.strip(),
+                                voice_id=_vid or DEFAULT_VOICE_ID,
+                                output_path=_vdest,
+                            )
+                        st.session_state["video_3d_last_voice_mp3"] = str(_vdest.resolve())
+                        st.session_state["video_3d_last_voice_text"] = _voice_line.strip()
+                        st.success(
+                            f"🎙️ Voice saved as `{_vdest.name}`.  Will bundle with the "
+                            "GLB on the next AR publish."
+                        )
+                        try:
+                            st.audio(str(_vdest))
+                        except Exception:
+                            pass
+                    except Exception as _vexc:
+                        st.error(f"Voice generation failed: {_vexc}")
+                _cached_voice = st.session_state.get("video_3d_last_voice_mp3")
+                if _cached_voice and Path(_cached_voice).exists() and not st.session_state.get("video_3d_voice_gen_btn"):
+                    st.caption(
+                        f"Current voice: `{Path(_cached_voice).name}` — "
+                        f"\"{st.session_state.get('video_3d_last_voice_text', '')}\".  "
+                        "Generate again to overwrite."
+                    )
+
+                # ═══════════════════════════════════════════════════════════
+                # SOURCE MESH — for AR marker render + procedural fallback
+                # ═══════════════════════════════════════════════════════════
+                #
+                # The raw STL/3MF/OBJ is still useful in TWO places: it
+                # provides the marker render that the AR setup needs as the
+                # tracked image target, and it feeds the procedural-GLB
+                # fallback (basic spin/hop/etc.) for cases where you don't
+                # have a rigged animation yet.
+                st.markdown('<hr class="pt-rail-divider">', unsafe_allow_html=True)
+                with st.expander(
+                    "Source mesh (marker render + procedural fallback)",
+                    expanded=False,
+                ):
+                    uploaded_mesh = st.file_uploader(
+                        "Upload 3D model (.stl / .3mf / .obj)",
+                        type=sorted(ext.lstrip(".") for ext in SUPPORTED_MESH_EXTENSIONS),
+                        key="video_mesh_upload",
+                        help="Used to render the AR marker image and as input to the procedural fallback.",
+                    )
+                    _mesh_az = st.slider(
+                        "View — rotation (azimuth)",
+                        min_value=-180, max_value=180,
+                        value=int(st.session_state.get("video_mesh_azimuth", 30)),
+                        key="video_mesh_azimuth",
+                    )
+                    _mesh_el = st.slider(
+                        "View — tilt (elevation)",
+                        min_value=-45, max_value=75,
+                        value=int(st.session_state.get("video_mesh_elevation", 18)),
+                        key="video_mesh_elevation",
+                    )
+                    if uploaded_mesh:
+                        try:
+                            from PIL import ImageColor
+                            _bg_rgb = ImageColor.getrgb(chroma_hex)
+                            if hasattr(uploaded_mesh, "seek"):
+                                try:
+                                    uploaded_mesh.seek(0)
+                                except Exception:
+                                    pass
+                            with cool_loading("Rendering 3D model…", kind="render"):
+                                rendered_mesh_image = render_mesh_to_pil(
+                                    uploaded_mesh,
+                                    file_type=Path(uploaded_mesh.name).suffix.lstrip(".").lower(),
+                                    background_rgb=_bg_rgb,
+                                    elevation_deg=float(_mesh_el),
+                                    azimuth_deg=float(_mesh_az),
+                                )
+                            mesh_title = Path(uploaded_mesh.name).stem
+                            source_label = uploaded_mesh.name
+                            selected_source = {
+                                "id": f"uploaded_mesh:{sanitize_filename_base(mesh_title)}",
+                                "kind": "uploaded",
+                                "label": uploaded_mesh.name,
+                                "title": mesh_title,
+                                "postcard_code": sanitize_filename_base(mesh_title),
+                                "video_asset_type": "3d",
+                                "video_source_group": "Uploaded 3D model",
+                                "display_prompt_summary": mesh_title,
+                            }
+                            stage_preview = create_ar_stage_reference(
+                                rendered_mesh_image,
+                                chroma_hex,
+                                stage_size=parse_video_size(st.session_state.video_output_size),
+                            )
+                        except Exception as exc:
+                            st.error(f"Could not render 3D model: {exc}")
+                            selected_source = None
+                            stage_preview = None
+                    else:
+                        st.info("Upload a .stl / .3mf / .obj to render the AR marker.")
+
+                    # ── Procedural fallback — basic motion, any mesh ────
+                    st.markdown(
+                        '<hr class="pt-rail-divider">', unsafe_allow_html=True
+                    )
+                    st.caption(
+                        "**Procedural fallback** — basic motion (hop / spin / "
+                        "wobble) applied to a raw mesh.  Looks generic.  Use only if "
+                        "you don't have a rigged GLB yet."
+                    )
+                    _preset_keys = list(WEBAR_ANIMATION_PRESETS.keys())
+                    _preset_labels = [
+                        WEBAR_ANIMATION_PRESETS[k]["label"] for k in _preset_keys
+                    ]
+                    _preset_idx_default = int(
+                        st.session_state.get("video_3d_procedural_preset_idx", 0) or 0
+                    )
+                    _preset_idx = st.selectbox(
+                        "Procedural preset",
+                        options=list(range(len(_preset_keys))),
+                        format_func=lambda i: _preset_labels[i],
+                        index=min(_preset_idx_default, len(_preset_keys) - 1),
+                        key="video_3d_procedural_preset_idx",
+                    )
+                    _preset_key = _preset_keys[_preset_idx]
+                    _preset = WEBAR_ANIMATION_PRESETS[_preset_key]
+
+                    # ── Orientation fix (manual, applied at export) ──
+                    # STL/3MF files come with whatever "up" axis the
+                    # source DCC chose.  Some are Z-up, some Y-up,
+                    # some sideways.  Pick a preset that looks right in
+                    # the live preview after exporting.
+                    _orient_options = {
+                        "Source orientation (no rotation)": (0.0, 0.0, 0.0),
+                        "Flip upside down (X +180°)": (180.0, 0.0, 0.0),
+                        "Z-up → Y-up (X -90°)": (-90.0, 0.0, 0.0),
+                        "Y-up flipped (X +90°)": (90.0, 0.0, 0.0),
+                        "Rotate 180° around Y (face the other way)": (0.0, 180.0, 0.0),
+                        "Lay on side (Z -90°)": (0.0, 0.0, -90.0),
+                    }
+                    _orient_labels = list(_orient_options.keys())
+                    _orient_pick = st.selectbox(
+                        "Mesh orientation",
+                        options=_orient_labels,
+                        index=int(st.session_state.get("video_3d_orient_idx", 0)),
+                        key="video_3d_orient_pick",
+                        help=(
+                            "If the toy appears upside down or sideways in the "
+                            "preview, cycle through these — each re-export "
+                            "rotates the source mesh before saving."
+                        ),
+                    )
+                    # Remember the index so the next rerun starts here.
+                    try:
+                        st.session_state["video_3d_orient_idx"] = _orient_labels.index(_orient_pick)
+                    except ValueError:
+                        st.session_state["video_3d_orient_idx"] = 0
+                    _orient_xyz = _orient_options[_orient_pick]
+
+                    if uploaded_mesh:
+                        if st.button(
+                            f"Export procedural GLB ({_preset['label']})",
+                            key="video_3d_export_glb_btn",
+                            use_container_width=True,
+                        ):
+                            try:
+                                from datetime import datetime as _dt
+                                if hasattr(uploaded_mesh, "seek"):
+                                    try:
+                                        uploaded_mesh.seek(0)
+                                    except Exception:
+                                        pass
+                                ANIMATIONS_THREE_D_DIR.mkdir(parents=True, exist_ok=True)
+                                _glb_stem = sanitize_filename_base(
+                                    Path(uploaded_mesh.name).stem
+                                )
+                                _ts = _dt.now().strftime("%Y%m%d-%H%M%S")
+                                _glb_dest = ANIMATIONS_THREE_D_DIR / f"{_glb_stem}_{_preset_key}_{_ts}.glb"
+                                _meta_dest = _glb_dest.with_suffix(".json")
+                                with cool_loading("Exporting GLB…", kind="render"):
+                                    export_mesh_as_glb(
+                                        uploaded_mesh,
+                                        _glb_dest,
+                                        file_type=Path(uploaded_mesh.name).suffix.lstrip(".").lower(),
+                                        rotate_xyz_deg=_orient_xyz,
+                                    )
+                                _meta = {
+                                    "source_filename": uploaded_mesh.name,
+                                    "source": "procedural",
+                                    "animation_embedded": False,
+                                    "preset_key": _preset_key,
+                                    "preset_label": _preset["label"],
+                                    "animation_aframe": _preset["aframe"],
+                                    "animation_extra": _preset.get("aframe_extra"),
+                                    "timestamp": _ts,
+                                    "glb_path": str(_glb_dest.resolve()),
+                                }
+                                _meta_dest.write_text(
+                                    json.dumps(_meta, indent=2), encoding="utf-8"
+                                )
+                                st.session_state["video_3d_last_glb"] = str(_glb_dest.resolve())
+                                st.session_state["video_3d_last_meta"] = str(_meta_dest.resolve())
+                                st.session_state["video_3d_last_source"] = "procedural"
+                                st.success(
+                                    f"Exported procedural `{_glb_dest.name}` — preview above."
+                                )
+                            except Exception as exc:
+                                st.error(f"GLB export failed: {exc}")
+            elif st.session_state.video_asset_type == "Sticker":
                 uploaded_sticker = st.file_uploader(
                     "Upload sticker artwork",
                     type=sorted(extension.lstrip(".") for extension in REFERENCE_IMAGE_EXTENSIONS),
@@ -5238,8 +6211,12 @@ def render_video_workspace(
                 else:
                     st.info("Upload an image above or generate front artwork to get started.")
 
+            if st.session_state.video_asset_type == "3D":
+                _video_prompt_text = build_3d_toy_animation_prompt(st.session_state.video_prompt)
+            else:
+                _video_prompt_text = st.session_state.video_prompt
             composed_prompt = build_ar_video_prompt(
-                st.session_state.video_prompt,
+                _video_prompt_text,
                 st.session_state.video_chroma_key_color,
                 source_label,
                 motion_intensity=st.session_state.video_motion_intensity,
@@ -9921,6 +10898,18 @@ QR_SOURCE_MODE_LABELS = {
 }
 
 
+def _session_qr_outer_ring_color() -> str:
+    """Return the user's chosen outer die-cut ring colour for sticker QR badges.
+
+    Reads the Studio radio value (``"Black"`` / ``"White"``) from session state
+    and normalises it to the lowercase string the renderer expects.  Defaults
+    to ``"black"`` so the historical sticker look is preserved when the toggle
+    has never been touched.
+    """
+    raw = st.session_state.get("qr_outer_ring_color_label", "Black")
+    return "white" if str(raw).strip().lower() == "white" else "black"
+
+
 def _ar_gallery_qr_target_url() -> str | None:
     """Return the public URL the AR gallery QR should encode, or None.
 
@@ -10032,6 +11021,7 @@ def save_qr_integrated_front_export(
     uploaded_qr_filename: str,
     qr_source_mode: str = QR_SOURCE_MODE_UPLOAD,
     qr_target_url: str | None = None,
+    outer_ring_color: str = "black",
 ) -> None:
     base_name = build_qr_export_base_name(source_item)
     _pt = _session_product_type()
@@ -10059,6 +11049,7 @@ def save_qr_integrated_front_export(
         position_offset_y_px=position_offset_y_px,
         bottom_text=bottom_text,
         surface_label="STICKERS" if is_sticker_product(_pt) else None,
+        outer_ring_color=outer_ring_color,
     )
     qr_source_path = path_bundle.generation_dir / f"{path_bundle.file_base}_qr_source.png"
 
@@ -10157,6 +11148,7 @@ def save_qr_integrated_front_export(
             "saved_qr_source_path": str(qr_source_path.resolve()),
             "qr_source_mode": qr_source_mode,
             "qr_target_url": qr_target_url,
+            "outer_ring_color": outer_ring_color,
             "validation": serialize_validation(validation),
         },
     }
@@ -10476,6 +11468,7 @@ def render_qr_integration_center_preview() -> None:
                 if is_sticker_product(_session_product_type())
                 else None
             ),
+            outer_ring_color=_session_qr_outer_ring_color(),
         )
     except Exception as exc:
         st.error(f"Could not build QR preview: {exc}")
@@ -10602,6 +11595,7 @@ def render_qr_integration_workspace() -> None:
                 step=1,
                 key="qr_badge_offset_y_px",
             )
+
         st.caption(
             f"Badge scale {QR_BADGE_FIXED_SCALE_PCT}% · QR scale {QR_CODE_FIXED_SCALE_PCT}% · "
             "Large preview updates in the center column."
@@ -10664,6 +11658,7 @@ def render_qr_integration_workspace() -> None:
                         uploaded_qr_filename=qr_filename_tag,
                         qr_source_mode=export_qr_source_mode,
                         qr_target_url=export_qr_target_url,
+                        outer_ring_color=_session_qr_outer_ring_color(),
                     )
                     st.rerun()
                 except Exception as exc:
@@ -11462,6 +12457,7 @@ def _ar_render_finalized_pair(
     slogan_letter_spacing: str = "Regular",
     animation_source_path: str | Path | None = None,
     animation_webm_path: str | Path | None = None,
+    outer_ring_color: str = "black",
 ) -> dict[str, Any]:
     """Build a print-ready front (slogan + optional QR) and back (slogan) pair.
 
@@ -11543,6 +12539,7 @@ def _ar_render_finalized_pair(
                 position_offset_x_px=int(qr_nudge_x),
                 position_offset_y_px=int(qr_nudge_y),
                 bottom_text=qr_bottom_text,
+                outer_ring_color=outer_ring_color,
                 surface_label=(
                     "STICKERS"
                     if is_sticker_product(_session_product_type())
@@ -12246,6 +13243,7 @@ def render_ar_workspace_controls() -> None:
                                     if effective_overlay_path
                                     else None
                                 ),
+                                outer_ring_color=_session_qr_outer_ring_color(),
                             )
                         st.success(
                             "Finalized pair saved: "
@@ -14201,6 +15199,7 @@ def _ar_setup_compute_previews(
     back_placement: SloganPlacementSettings,
     api_key: str = "",
     skip_back: bool = False,
+    outer_ring_color: str = "black",
 ) -> dict[str, Any]:
     """Build all four preview images the AR setup page needs.
 
@@ -14279,6 +15278,7 @@ def _ar_setup_compute_previews(
         int(qr_nudge_y),
         qr_bottom_text,
         _qr_surface_key,
+        str(outer_ring_color),
     )
     cached_qr = memo.get("front_with_qr")
     if cached_qr is not None and cached_qr[0] == qr_sig:
@@ -14308,6 +15308,7 @@ def _ar_setup_compute_previews(
                     position_offset_y_px=int(qr_nudge_y),
                     bottom_text=qr_bottom_text,
                     surface_label=_surface_label_for_badge,
+                    outer_ring_color=outer_ring_color,
                 )
             except Exception:
                 front_with_qr = front_with_slogan
@@ -14626,37 +15627,120 @@ def render_ar_setup_page(api_key: str) -> None:
 
         # ── LEFT: setup form ──────────────────────────────────────────────
         with step1_cols[0]:
-            _ar_subsection_label("Design", first=True)
-            marker_path, marker_label = _ar_setup_marker_picker(current_product_type)
-
-            # Sticker-only background removal toggle.  Mirrors the same
-            # ``remove_sticker_background`` (rembg) pipeline used by the
-            # sticker animation tab so the AR marker is always just the
-            # sticker silhouette — no rectangular postcard-style backdrop.
-            # Cached by content hash so flipping a slider doesn't re-run
-            # rembg on every rerun.
-            if is_sticker and marker_path is not None:
-                st.toggle(
-                    "Remove background",
-                    key="ar_sticker_remove_bg",
-                    value=bool(st.session_state.get("ar_sticker_remove_bg", True)),
-                    help=(
-                        "Strip any white / solid background so only the sticker "
-                        "shape is used as the AR marker and baked into the print "
-                        "exports. Recommended for stickers with non-transparent "
-                        "source files."
-                    ),
+            if is_3d_product(current_product_type):
+                # For 3D toys there is no postcard / sticker marker library —
+                # the rendered STL itself becomes the AR marker that downstream
+                # publish, chroma-keying, and plane-editor code expect.  Skip
+                # the standard marker picker entirely.
+                _ar_subsection_label("3D model", first=True)
+                ar_stl_upload = st.file_uploader(
+                    "Upload 3D model (.stl / .3mf / .obj)",
+                    type=sorted(ext.lstrip(".") for ext in SUPPORTED_MESH_EXTENSIONS),
+                    key="ar_finalize_3d_model_upload",
+                    help="Upload the same 3D model file you sent to the printer. We render it onto the chroma stage, then position the animation video over it in the AR plane editor below.",
                 )
-                if st.session_state.get("ar_sticker_remove_bg", True):
-                    try:
-                        marker_path = _ar_apply_sticker_bg_removal(marker_path)
-                    except Exception as bg_exc:
-                        st.warning(
-                            "Background removal failed for this sticker — "
-                            f"using the original image. Details: {bg_exc}"
-                        )
+                _ar_stl_az = st.slider(
+                    "Model view — rotation",
+                    min_value=-180,
+                    max_value=180,
+                    value=int(st.session_state.get("ar_finalize_3d_model_azimuth", 30)),
+                    key="ar_finalize_3d_model_azimuth",
+                )
+                _ar_stl_el = st.slider(
+                    "Model view — tilt",
+                    min_value=-45,
+                    max_value=75,
+                    value=int(st.session_state.get("ar_finalize_3d_model_elevation", 18)),
+                    key="ar_finalize_3d_model_elevation",
+                )
 
-        if marker_path is None:
+                marker_path = None
+                marker_label = None
+                if ar_stl_upload is not None:
+                    try:
+                        from PIL import ImageColor as _ARImageColor
+                        _ar_bg_hex = st.session_state.get("ar_overlay_chroma_override") or "#00C800"
+                        _ar_bg_rgb = _ARImageColor.getrgb(_ar_bg_hex)
+                        if hasattr(ar_stl_upload, "seek"):
+                            try:
+                                ar_stl_upload.seek(0)
+                            except Exception:
+                                pass
+                        with cool_loading("Rendering 3D reference…", kind="render"):
+                            _ar_stl_render = render_mesh_to_pil(
+                                ar_stl_upload,
+                                file_type=Path(ar_stl_upload.name).suffix.lstrip(".").lower(),
+                                background_rgb=_ar_bg_rgb,
+                                elevation_deg=float(_ar_stl_el),
+                                azimuth_deg=float(_ar_stl_az),
+                            )
+                        # Persist the render to disk so downstream AR setup
+                        # code (which expects a marker path on the filesystem)
+                        # can consume it just like a postcard or sticker.
+                        THREE_D_OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+                        _stl_stem = sanitize_filename_base(Path(ar_stl_upload.name).stem)
+                        _marker_dest = THREE_D_OUTPUTS_DIR / f"{_stl_stem}_marker.png"
+                        _ar_stl_render.save(_marker_dest, format="PNG")
+                        marker_path = _marker_dest
+                        marker_label = Path(ar_stl_upload.name).stem
+                        st.session_state["ar_finalize_3d_model_render"] = _ar_stl_render
+                        st.session_state["ar_finalize_3d_model_name"] = ar_stl_upload.name
+                        st.session_state["ar_finalize_3d_marker_path"] = str(_marker_dest)
+                        st.image(
+                            _ar_stl_render,
+                            caption=f"3D reference — {ar_stl_upload.name}",
+                            width="stretch",
+                        )
+                    except Exception as exc:
+                        st.session_state.pop("ar_finalize_3d_model_render", None)
+                        st.session_state.pop("ar_finalize_3d_model_name", None)
+                        st.session_state.pop("ar_finalize_3d_marker_path", None)
+                        st.error(f"Could not render 3D model: {exc}")
+                else:
+                    _cached_marker = st.session_state.get("ar_finalize_3d_marker_path")
+                    _cached_render = st.session_state.get("ar_finalize_3d_model_render")
+                    if _cached_marker and Path(_cached_marker).exists() and _cached_render is not None:
+                        marker_path = Path(_cached_marker)
+                        marker_label = st.session_state.get("ar_finalize_3d_model_name", "3D model")
+                        st.image(
+                            _cached_render,
+                            caption=f"3D reference — {marker_label}",
+                            width="stretch",
+                        )
+                    else:
+                        st.caption("Upload a 3D model to render it on the chroma stage.  The render becomes the AR marker and the visual reference for positioning the video.")
+            else:
+                _ar_subsection_label("Design", first=True)
+                marker_path, marker_label = _ar_setup_marker_picker(current_product_type)
+
+                # Sticker-only background removal toggle.  Mirrors the same
+                # ``remove_sticker_background`` (rembg) pipeline used by the
+                # sticker animation tab so the AR marker is always just the
+                # sticker silhouette — no rectangular postcard-style backdrop.
+                # Cached by content hash so flipping a slider doesn't re-run
+                # rembg on every rerun.
+                if is_sticker and marker_path is not None:
+                    st.toggle(
+                        "Remove background",
+                        key="ar_sticker_remove_bg",
+                        value=bool(st.session_state.get("ar_sticker_remove_bg", True)),
+                        help=(
+                            "Strip any white / solid background so only the sticker "
+                            "shape is used as the AR marker and baked into the print "
+                            "exports. Recommended for stickers with non-transparent "
+                            "source files."
+                        ),
+                    )
+                    if st.session_state.get("ar_sticker_remove_bg", True):
+                        try:
+                            marker_path = _ar_apply_sticker_bg_removal(marker_path)
+                        except Exception as bg_exc:
+                            st.warning(
+                                "Background removal failed for this sticker — "
+                                f"using the original image. Details: {bg_exc}"
+                            )
+
+        if marker_path is None and not is_3d_product(current_product_type):
             with step1_cols[1]:
                 middle_placeholder_copy = (
                     f"Pick a {surface_label} on the left — the finalized front "
@@ -14673,6 +15757,65 @@ def render_ar_setup_page(api_key: str) -> None:
                     "Slogan and QR placement sliders unlock once a design is selected."
                 )
             return
+
+        # For 3D-toy world tracking, skip the rest of Step 1 (slogan / QR
+        # placement / postcard back) entirely — none of it applies to a
+        # markerless WebAR scene.  Render a minimal preview of the
+        # animated GLB in the middle column instead so the user can
+        # confirm it's the right toy before publishing in Step 2.
+        if is_3d_product(current_product_type):
+            with step1_cols[1]:
+                _glb_path_str = st.session_state.get("video_3d_last_glb")
+                if _glb_path_str and Path(_glb_path_str).exists():
+                    try:
+                        import base64 as _b64
+                        import streamlit.components.v1 as _components
+                        _glb_bytes = Path(_glb_path_str).read_bytes()
+                        if len(_glb_bytes) <= 12 * 1024 * 1024:
+                            _glb_b64 = _b64.b64encode(_glb_bytes).decode("ascii")
+                            _components.html(
+                                "<script src=\"https://aframe.io/releases/1.5.0/aframe.min.js\"></script>"
+                                "<a-scene embedded vr-mode-ui=\"enabled: false\" "
+                                "renderer=\"colorManagement: true; physicallyCorrectLights: true; antialias: true\" "
+                                "style=\"height: 360px; width: 100%; background: #0f1216;\">"
+                                "<a-entity light=\"type: ambient; color: #ffffff; intensity: 0.7\"></a-entity>"
+                                "<a-entity light=\"type: directional; color: #ffffff; intensity: 0.9\" position=\"1 1.5 1\"></a-entity>"
+                                "<a-entity position=\"0 -0.4 -2.2\">"
+                                f"<a-entity gltf-model=\"url(data:model/gltf-binary;base64,{_glb_b64})\" "
+                                "animation-mixer=\"clip: *; loop: repeat\"></a-entity>"
+                                "</a-entity>"
+                                "<a-camera position=\"0 0 0\" look-controls=\"enabled: false\" wasd-controls=\"enabled: false\"></a-camera>"
+                                "</a-scene>",
+                                height=380,
+                            )
+                            st.caption(
+                                f"Preview of `{Path(_glb_path_str).name}` — "
+                                "the user will see the toy at this scale in real-world AR after they tap to place it."
+                            )
+                        else:
+                            st.caption(
+                                f"GLB is {len(_glb_bytes) // 1024 // 1024} MB — preview skipped. "
+                                "Publish + scan to verify."
+                            )
+                    except Exception as exc:
+                        st.caption(f"(Preview unavailable: {exc})")
+                else:
+                    st.info(
+                        "No animated GLB loaded yet.  Go to **Studio → 3D** and upload one "
+                        "(from Mesh2Motion or Mixamo), then come back here."
+                    )
+            with step1_cols[2]:
+                _ar_step_placeholder(
+                    "3D toys ship as markerless world-tracking WebAR — no slogan, no QR "
+                    "placement, no postcard back.  Jump to **Step 2** to set the toy's "
+                    "world-space scale and publish."
+                )
+            # 3D publish branch in Step 2 doesn't consume marker_path, so
+            # leaving it None is fine — but downstream slogan / QR widgets
+            # do consume product-type-specific paths.  Subsequent sections
+            # check is_3d_product() and bail where appropriate.
+            marker_path = None
+            marker_label = None
 
         with step1_cols[0]:
             _ar_subsection_label("Slogan")
@@ -14775,6 +15918,29 @@ def render_ar_setup_page(api_key: str) -> None:
                 st.session_state["ar_slogan_color_2"] = _ar_auto_colors[1]
                 st.session_state["ar_slogan_color_3"] = _ar_auto_colors[2]
                 st.rerun()
+
+            # ── Sticker-only: outer die-cut ring colour ─────────────
+            # Lives between the 3 palette pickers and the publish line
+            # picker because that's where the 4th colour belongs
+            # narratively: the three palette colours go INSIDE the
+            # badge (QR holder ring, "STICKERS COME TO LIFE" band,
+            # "SCAN & WATCH" band); this fourth choice sets the die-cut
+            # bleed ring that wraps the entire badge silhouette.
+            if is_sticker:
+                st.markdown("**Outer ring colour**")
+                st.radio(
+                    "Die-cut ring colour",
+                    options=("Black", "White"),
+                    key="qr_outer_ring_color_label",
+                    horizontal=True,
+                    label_visibility="collapsed",
+                    help=(
+                        "Colour of the thin die-cut ring around the "
+                        "entire badge. Use White for stickers placed "
+                        "on dark backgrounds where a black ring would "
+                        "clash."
+                    ),
+                )
 
             # Postcards have a back-of-card postmark + serial number;
             # stickers don't.  Skip those inputs entirely for stickers so
@@ -14901,6 +16067,7 @@ def render_ar_setup_page(api_key: str) -> None:
                 rotation_deg=float(st.session_state.get("ar_finalize_back_slogan_rot", 0.0)),
             ),
             api_key=api_key,
+            outer_ring_color=_session_qr_outer_ring_color(),
         )
         st.session_state["_ar_setup_previews"] = previews
         st.session_state["_ar_setup_marker_path"] = str(marker_path)
@@ -15707,7 +16874,130 @@ def render_ar_setup_page(api_key: str) -> None:
 
         with step2_bot_cols[1]:
             _ar_subsection_label("Publish", first=True)
-            if st.button(
+            if is_3d_product(current_product_type):
+                # ── 3D-TOY PUBLISH FLOW (markerless world tracking) ──────
+                # The animated GLB lives in session_state from the Studio 3D
+                # tab.  No image marker — the deployed scene uses 8thwall
+                # SLAM xrweb so the user taps to place the toy in real 3D
+                # world space (markerless), then walks around it.
+                _glb_path_str = st.session_state.get("video_3d_last_glb")
+                _glb_meta_str = st.session_state.get("video_3d_last_meta")
+                _glb_missing = not _glb_path_str or not Path(_glb_path_str).exists()
+                _publish_3d_disabled = _glb_missing
+                if _glb_missing:
+                    st.caption(
+                        "⚠️ No animated GLB in session.  Upload one in **Studio → 3D** "
+                        "(Mesh2Motion or Mixamo export), then come back here."
+                    )
+                # Per-toy scale + Y-offset.  Both are optional tuning knobs;
+                # defaults work for normalized GLBs from mesh_pipeline.
+                _toy_scale = st.slider(
+                    "Toy scale in world space (meters)",
+                    min_value=0.05, max_value=2.0,
+                    value=float(st.session_state.get("ar_3d_world_scale", 0.4)),
+                    step=0.05,
+                    key="ar_3d_world_scale",
+                    help="How big the toy appears in the real world when the user taps to place it.",
+                )
+                _toy_y_off = st.slider(
+                    "Lift off floor (meters)",
+                    min_value=0.0, max_value=0.5,
+                    value=float(st.session_state.get("ar_3d_world_y_offset", 0.0)),
+                    step=0.01,
+                    key="ar_3d_world_y_offset",
+                    help="Raise the toy if it's sinking into the floor.",
+                )
+                if st.button(
+                    "Publish 3D toy to toys.vizualizeronline.com",
+                    key="ar_setup_publish_3d_button",
+                    type="primary",
+                    width="stretch",
+                    disabled=_publish_3d_disabled,
+                ):
+                    try:
+                        with st.status(
+                            "Publishing 3D toy…",
+                            expanded=True,
+                        ) as _status_3d:
+                            total_3d = 2 + (1 if deploy_enabled else 0)
+                            _status_3d.update(
+                                label=f"Step 1/{total_3d} · Staging 3D experience…"
+                            )
+                            st.write(
+                                "🧊 Bundling GLB into a markerless world-tracking experience…"
+                            )
+                            _voice_mp3_str = st.session_state.get("video_3d_last_voice_mp3")
+                            _voice_mp3 = (
+                                _voice_mp3_str
+                                if _voice_mp3_str and Path(_voice_mp3_str).exists()
+                                else None
+                            )
+                            if _voice_mp3:
+                                st.write(f"🎙️ Voice line: `{Path(_voice_mp3).name}`")
+                            _entry_3d = eightwall_publish.add_3d_experience_to_gallery(
+                                model_glb=_glb_path_str,
+                                slug=title_val,
+                                title=title_val,
+                                scale=(_toy_scale, _toy_scale, _toy_scale),
+                                y_offset=_toy_y_off,
+                                voice_mp3=_voice_mp3,
+                                line="3d-toys",
+                            )
+                            st.write(f"✅ Bundled **{_entry_3d['title']}**.")
+
+                            if deploy_enabled:
+                                _status_3d.update(
+                                    label=f"Step 2/{total_3d} · Deploying to toys.vizualizeronline.com…"
+                                )
+                                st.write(
+                                    "☁️ Pushing the 3D-toys gallery to Cloudflare Pages "
+                                    "(this takes ~20–60 seconds)…"
+                                )
+                                _public_url_3d = eightwall_publish.deploy_gallery(
+                                    line="3d-toys"
+                                )
+                                _experience_url_3d = (
+                                    f"{_public_url_3d.rstrip('/')}/"
+                                    f"experiences/{_entry_3d['slug']}/"
+                                )
+                                st.write(f"✅ Live at {_experience_url_3d}")
+                                _status_3d.update(
+                                    label=f"Step {total_3d}/{total_3d} · Refreshing gallery QR…"
+                                )
+                                try:
+                                    eightwall_publish.generate_qr_png(
+                                        _experience_url_3d,
+                                        eightwall_publish.gallery_root_for("3d-toys")
+                                        / "qr.png",
+                                    )
+                                    st.write("✅ QR refreshed.")
+                                except Exception as _qr_exc:
+                                    st.write(f"⚠️ QR generation failed: {_qr_exc}")
+                                _status_3d.update(
+                                    label="✅ 3D publish complete!",
+                                    state="complete",
+                                    expanded=False,
+                                )
+                                st.success(
+                                    f"🚀 Published! Scan the marker at:\n\n{_experience_url_3d}"
+                                )
+                                try:
+                                    st.balloons()
+                                except Exception:
+                                    pass
+                            else:
+                                _status_3d.update(
+                                    label=f"Step {total_3d}/{total_3d} · Staged (deploy off)",
+                                    state="complete",
+                                )
+                                st.info(
+                                    "Cloudflare deploy is off — toggle it on above to push live."
+                                )
+                    except eightwall_publish.ARPublishError as _exc_3d:
+                        st.error(str(_exc_3d))
+                    except Exception as _exc_3d:
+                        st.exception(_exc_3d)
+            elif st.button(
                 "Publish to vizualizeronline.com",
                 key="ar_setup_publish_button",
                 type="primary",
@@ -21344,7 +22634,7 @@ def _main_body() -> None:
         return
 
     if st.session_state.media_mode == "Video":
-        render_video_workspace(api_key, gemini_api_key, xai_api_key, kling_access_key, kling_secret_key, fal_key)
+        render_video_workspace(api_key, gemini_api_key, xai_api_key, kling_access_key, kling_secret_key, fal_key, elevenlabs_api_key)
         return
     if st.session_state.media_mode == "Audio":
         AUDIO_OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)

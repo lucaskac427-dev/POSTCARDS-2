@@ -61,6 +61,7 @@ def render_qr_integrated_front(
     position_offset_y_px: int = 0,
     bottom_text: str = "",
     surface_label: str | None = None,
+    outer_ring_color: str = "black",
 ) -> tuple[Image.Image, QRPlacementResult]:
     """Render a local QR badge on top of a finished front postcard image.
 
@@ -69,6 +70,10 @@ def render_qr_integrated_front(
     ``"STICKERS"`` for sticker products so the printed badge reads
     ``STICKERS COME TO LIFE``.  ``None`` (default) keeps the baked-in
     PSD text untouched.
+
+    ``outer_ring_color`` toggles the die-cut bleed ring around sticker
+    badges between ``"black"`` (default) and ``"white"``.  Non-sticker
+    surfaces ignore this parameter because they don't get a bleed ring.
     """
     # Preserve alpha when the base already has it (stickers come in as
     # RGBA with a transparent backdrop and need to stay transparent so
@@ -86,6 +91,7 @@ def render_qr_integrated_front(
         qr_scale_pct=qr_scale_pct,
         bottom_text=bottom_text,
         surface_label=surface_label,
+        outer_ring_color=outer_ring_color,
     )
     placement = choose_qr_placement(
         canvas.convert("RGB"),
@@ -158,8 +164,16 @@ def render_scan_watch_badge(
     qr_scale_pct: int = 100,
     bottom_text: str = "",
     surface_label: str | None = None,
+    outer_ring_color: str = "black",
 ) -> Image.Image:
-    """Create a color-matched QR badge from the PSD template."""
+    """Create a color-matched QR badge from the PSD template.
+
+    ``outer_ring_color`` controls the colour of the die-cut bleed
+    ring that wraps sticker badges — ``"black"`` (default) or
+    ``"white"``.  Has no visible effect on non-sticker surfaces
+    because the ring is only added when the sticker template is in
+    use.
+    """
     _ = bottom_text
     size_px = max(120, int(size_px))
     try:
@@ -169,6 +183,7 @@ def render_scan_watch_badge(
             size_px,
             qr_scale_pct,
             surface_label=surface_label,
+            outer_ring_color=outer_ring_color,
         )
     except Exception:
         return _render_fallback_scan_watch_badge(qr_image, palette, size_px, qr_scale_pct)
@@ -180,6 +195,7 @@ def _render_psd_template_badge(
     size_px: int,
     qr_scale_pct: int,
     surface_label: str | None = None,
+    outer_ring_color: str = "black",
 ) -> Image.Image:
     # Sticker badges load a separate PNG variant of the scan-watch
     # template that ships with "STICKERS COME TO LIFE" and "SCAN &
@@ -230,11 +246,17 @@ def _render_psd_template_badge(
     # users can push the QR scale well past the holder without crashing.
     _safe_alpha_composite(recolored, qr_square, (qr_x, qr_y))
     if use_sticker_template:
-        # Wrap the sticker badge in a smooth circular black bleed so
-        # the outermost silhouette reads as a clean die-cut circle
+        # Wrap the sticker badge in a smooth circular bleed so the
+        # outermost silhouette reads as a clean die-cut circle
         # instead of the jagged sawtooth tips.  Matches how the rest
-        # of the sticker line uses a thin black outline.
-        recolored = _wrap_with_circle_bleed(recolored)
+        # of the sticker line uses a thin outline.  Ring colour is
+        # user-selectable (black or white) — black is the historical
+        # default, white is for product-photo / light-background
+        # stickers where a black ring would clash.
+        recolored = _wrap_with_circle_bleed(
+            recolored,
+            ring_color=outer_ring_color,
+        )
     return recolored.resize((size_px, size_px), Image.Resampling.LANCZOS)
 
 
@@ -455,25 +477,34 @@ def _wrap_with_circle_bleed(
     *,
     bleed_ratio: float = 0.018,
     supersample: int = 4,
+    ring_color: str = "black",
 ) -> Image.Image:
-    """Wrap the sticker badge in a smooth circular black bleed.
+    """Wrap the sticker badge in a smooth circular bleed ring.
 
     The sticker template's outermost silhouette is a sawtooth star,
     which reads as jagged at every scale because the points and
     valleys never form a true circle.  This helper renders a filled
-    black disc behind the badge at a supersampled resolution, then
+    disc behind the badge at a supersampled resolution, then
     downsamples so the outer edge is a clean anti-aliased circle.
 
     The disc's radius is sized to fully encompass the badge's
     outermost sawtooth tips and is then expanded by ``bleed_ratio``
-    (a fraction of the badge diameter) so a thin black ring is
-    visible past the tips — matching the die-cut outline used by
-    the rest of the sticker line.
+    (a fraction of the badge diameter) so a thin ring is visible
+    past the tips — matching the die-cut outline used by the rest
+    of the sticker line.
+
+    ``ring_color`` selects the ring fill — ``"black"`` (default,
+    matches the historical sticker look) or ``"white"`` (alternative
+    requested for product-photo / light-background stickers).
 
     Returns an RGBA image slightly larger than the input (the extra
     ``bleed`` is added on every side) so the final resize step
     preserves the bleed in the output.
     """
+    if str(ring_color).strip().lower() == "white":
+        ring_fill = (255, 255, 255, 255)
+    else:
+        ring_fill = (0, 0, 0, 255)
     badge_rgba = badge.convert("RGBA")
     width, height = badge_rgba.size
     diameter = min(width, height)
@@ -517,7 +548,7 @@ def _wrap_with_circle_bleed(
     big_r = final_radius * ss
     draw.ellipse(
         (big_cx - big_r, big_cy - big_r, big_cx + big_r, big_cy + big_r),
-        fill=(0, 0, 0, 255),
+        fill=ring_fill,
     )
     # Composite the badge in the centre of the new canvas.
     badge_big = badge_rgba.resize((width * ss, height * ss), Image.Resampling.LANCZOS)

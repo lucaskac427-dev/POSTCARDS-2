@@ -12,8 +12,10 @@ from typing import Any
 from product_specs import (
     OUTPUTS_VIDEO_SCREEN_PRINT_DIR,
     OUTPUTS_VIDEO_STICKER_DIR,
+    OUTPUTS_VIDEO_THREE_D_DIR,
     SCREEN_PRINT_OUTPUTS_DIR,
     STICKER_OUTPUTS_DIR,
+    THREE_D_OUTPUTS_DIR,
 )
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -26,11 +28,13 @@ DESIGNS_DIR = ROOT_DIR / "Designs"
 DESIGNS_POSTCARDS_DIR = DESIGNS_DIR / "Postcards"
 DESIGNS_STICKERS_DIR = DESIGNS_DIR / "Stickers"
 DESIGNS_SCREEN_PRINTS_DIR = DESIGNS_DIR / "Screen Prints"
+DESIGNS_THREE_D_DIR = THREE_D_OUTPUTS_DIR
 
 ANIMATIONS_DIR = ROOT_DIR / "Animations"
 ANIMATIONS_POSTCARDS_DIR = ANIMATIONS_DIR / "Postcards"
 ANIMATIONS_STICKERS_DIR = ANIMATIONS_DIR / "Stickers"
 ANIMATIONS_SCREEN_PRINTS_DIR = ANIMATIONS_DIR / "Screen Prints"
+ANIMATIONS_THREE_D_DIR = OUTPUTS_VIDEO_THREE_D_DIR
 
 # Flat archive of every generated animation MP4 (canonical ``*_animation.mp4``
 # only — thumbnails, metadata, muxed ``*_with_audio`` clips stay elsewhere).
@@ -98,9 +102,11 @@ def ensure_storage() -> None:
         DESIGNS_POSTCARDS_DIR,
         DESIGNS_STICKERS_DIR,
         DESIGNS_SCREEN_PRINTS_DIR,
+        DESIGNS_THREE_D_DIR,
         ANIMATIONS_POSTCARDS_DIR,
         ANIMATIONS_STICKERS_DIR,
         ANIMATIONS_SCREEN_PRINTS_DIR,
+        ANIMATIONS_THREE_D_DIR,
         LIVE_POSTCARD_SEA_LIFE_DIR,
         AUDIO_DIR,
     ):
