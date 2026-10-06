@@ -294,6 +294,16 @@ def save_generation_metadata(metadata_path: Path, payload: dict[str, Any]) -> No
         json.dumps(_make_json_serializable(payload), indent=2),
         encoding="utf-8",
     )
+    # Every provider funnels its completion metadata through here, so this is
+    # the one place that sees all of them.  ``payload['timestamp']`` is minted
+    # at job start by build_video_export_paths, so now-minus-that is true
+    # wall-clock duration including queue wait.  Import is local + fully
+    # guarded: telemetry must never be able to break a finished render.
+    try:
+        from generation_timing import record_from_metadata
+        record_from_metadata(payload)
+    except Exception:
+        pass
 
 
 def load_recent_generation_history(

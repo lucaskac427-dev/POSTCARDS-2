@@ -201,6 +201,18 @@ LINES: dict[str, dict[str, Any]] = {
         "product_types": ("Sticker",),
         "title": "Timberwolf AR",
     },
+    # MojoMan Swimwear & Clothing (Orlando) — custom client line.  Its
+    # own Cloudflare Pages project + subdomain so the branded start
+    # screen and the client's QR are completely independent of the
+    # souvenir lines.  Added last; every key above is untouched.
+    "mojoman": {
+        "label": "MojoMan (Orlando)",
+        "cf_project": "vizualizer-mojoman",
+        "subdomain": "mojoman.vizualizeronline.com",
+        "gallery_dirname": "vizualizer-mojoman",
+        "product_types": ("Sticker",),
+        "title": "MojoMan Orlando",
+    },
     # 3D-printed toys ship as live GLB models rendered in WebAR via the
     # parallel pipeline below (``stage_ar_experience_3d``) — completely
     # separate publish path from postcards / stickers / video-overlay.
@@ -1034,7 +1046,34 @@ def _normalize_image_target_to_tiff(
             continue
         try:
             with _PILImage.open(png_path) as im:
-                im.save(tiff_path, format="TIFF", compression="tiff_lzw")
+                # 8thwall's xrextras-image-target component crashes on
+                # 4-channel RGBA TIFFs — and that crash takes down the
+                # entire image-target registry, so NO targets in the
+                # gallery can track (not just the bad one).  Stickers
+                # are die-cut transparent PNGs, so by default PIL would
+                # preserve the alpha channel.  Composite onto white
+                # before saving so the output is always 3-channel RGB.
+                if im.mode in ("RGBA", "LA"):
+                    bg = _PILImage.new("RGB", im.size, (255, 255, 255))
+                    bg.paste(im, mask=im.split()[-1])
+                    flat = bg
+                else:
+                    flat = im.convert("RGB")
+                # JPEG-in-TIFF (compression tag 7) is what 8thwall's CLI
+                # emits via sharp's default tiffCompression.  WebKit / iOS
+                # Safari decodes JPEG-in-TIFF cleanly but silently fails
+                # on LZW-compressed TIFFs (tag 5) — the image-target
+                # binary loads as zero pixels, feature extraction
+                # rejects it, and the entire xrextras tracker never
+                # locks onto any target in the gallery.  Match the CLI
+                # format exactly so stickers track on iOS the same way
+                # postcards do.
+                flat.save(
+                    tiff_path,
+                    format="TIFF",
+                    compression="jpeg",
+                    quality=92,
+                )
             # Only delete the PNG if the TIFF wrote successfully.
             png_path.unlink(missing_ok=True)
             converted_any = True
@@ -2640,17 +2679,73 @@ def rebuild_gallery_index(title: str | None = None, line: str | None = None) -> 
         for entry in manifest
     ]
 
+    # ── Theme selection ───────────────────────────────────────────────
+    # The Timberwolf line + the legacy `vizualizer-ar` gallery (which
+    # now hosts only the 4 grandfathered Timberwolf stickers — see
+    # [[ar_qr_legacy_url_routing]] memory) get an Alaska-themed boot
+    # screen: aurora, mountains, pines, white-on-navy wordmark.  Every
+    # other line keeps the default Florida/Souvenir vibe.
+    # MojoMan is checked FIRST and matches only its own line name, so the
+    # alaska / souvenir branches below resolve exactly as they did before
+    # for every existing line.  Nothing already published changes.
+    is_alaska = (line == "timberwolf") or (line is None)
+    if line == "mojoman":
+        theme_class = "mojoman"
+        theme_eyebrow = "MojoMan Orlando"
+        theme_button_text = "Start experience"
+        theme_hint = "Hold steady 6–12 inches from the sticker"
+        theme_headline = gallery_title
+        theme_sub = "Point your camera at the sticker and watch MojoMan come to life."
+    elif is_alaska:
+        theme_class = "alaska"
+        theme_eyebrow = "Alaska AR Experience"
+        theme_button_text = "Tap to begin"
+        theme_hint = "Hold steady 6–12 inches from the sticker"
+        # unchanged from when the headline/sub were hardcoded in the template
+        theme_headline = gallery_title
+        theme_sub = "Point your camera at any design and watch the magic unfold."
+    else:
+        theme_class = "souvenir"
+        theme_eyebrow = "Postcard comes to life"
+        theme_button_text = "Start experience"
+        theme_hint = "Best held 6–12 inches from the card"
+        theme_headline = "Scan &amp; Watch Postcards"
+        theme_sub = "Point your camera at any postcard and watch it come to life."
+
     html = (
         template
         .replace("{{gallery_title}}", gallery_title)
         .replace("{{gallery_title_json}}", json.dumps(gallery_title))
         .replace("{{experiences_json}}", json.dumps(trimmed))
         .replace("{{is_empty_json}}", json.dumps(not manifest))
+        .replace("{{theme_class}}", theme_class)
+        .replace("{{theme_eyebrow}}", theme_eyebrow)
+        .replace("{{theme_button_text}}", theme_button_text)
+        .replace("{{theme_hint}}", theme_hint)
+        .replace("{{theme_headline}}", theme_headline)
+        .replace("{{theme_sub}}", theme_sub)
     )
     gallery_dir = gallery_root_for(line)
     out_path = gallery_dir / INDEX_FILENAME
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(html, encoding="utf-8")
+
+    # ── MojoMan theme assets ─────────────────────────────────────────
+    # His start screen and load-up cover reference the company wordmark
+    # at ``assets/mojoman_wordmark.png``.  Ship it alongside index.html
+    # or both screens render without a logo.  Guarded on theme_class so
+    # no other line's assets/ folder is read or written.
+    if theme_class == "mojoman":
+        # mojoman_wordmark.png  -> the start screen headline
+        # mojoman_logo_full.png -> the "allow camera" screen + load-up cover
+        for _mm_name in ("mojoman_wordmark.png", "mojoman_logo_full.png"):
+            _mm_src = AR_OUTPUTS_DIR / "_shared" / "mojoman_theme" / _mm_name
+            if not _mm_src.is_file():
+                continue
+            _mm_dst = gallery_dir / "assets" / _mm_name
+            _mm_dst.parent.mkdir(parents=True, exist_ok=True)
+            if (not _mm_dst.is_file()) or _mm_dst.stat().st_size != _mm_src.stat().st_size:
+                shutil.copy2(_mm_src, _mm_dst)
 
     # Cloudflare Pages ``_headers`` config — disables browser +
     # edge caching of the HTML entry point so a deploy is seen by

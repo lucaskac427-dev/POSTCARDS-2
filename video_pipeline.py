@@ -63,9 +63,25 @@ VIDEO_MODEL_OPTIONS = {
     "grok-imagine-video": {
         "label": "Grok Video",
         "provider": "xAI",
+        # Upgraded 1.0 → 1.5 on 2026-06-12 (then on the -preview alias).
+        # Repointed to the canonical GA id on 2026-08-03 after 1.5 went
+        # generally available 2026-06-16.  It's a drop-in
+        # replacement for 1.0 with better motion + ambient audio baked into
+        # every render at no extra latency.  UI label stays "Grok Video" so
+        # any persisted session state keeps selecting the same option.
+        "api_model": "grok-imagine-video-1.5",
+        "enabled": True,
+        "note": "xAI Grok Imagine Video 1.5 (GA). 480p/720p/1080p. Requires XAI_API_KEY.",
+    },
+    "grok-imagine-video-1.0-legacy": {
+        "label": "Grok Video 1.0 (legacy)",
+        "provider": "xAI",
+        # Kept as an explicit fallback so we can A/B against 1.5 or
+        # regenerate prior 1.0 runs deterministically.  Not the default —
+        # the new "Grok Video" option above lands on 1.5.
         "api_model": "grok-imagine-video",
         "enabled": True,
-        "note": "xAI Grok Imagine Video. Requires XAI_API_KEY.",
+        "note": "Original Grok Imagine Video 1.0. Use when 1.5 fails or for A/B.",
     },
     "seedance-2": {
         "label": "Seedance 2.0",
@@ -84,7 +100,9 @@ VIDEO_DURATION_OPTIONS_BY_API_MODEL: dict[str, list[int]] = {
     "sora-2": [4, 8, 12],
     "sora-2-pro": [4, 8, 12],
     # xAI Grok Imagine Video: duration is clamped to 15s in app; UI omits unsupported steps.
+    # 1.5 preview accepts the same 1–15 s range as 1.0 per xAI docs.
     "grok-imagine-video": [4, 8, 12, 15],
+    "grok-imagine-video-1.5": [4, 8, 12, 15],
     "kling-v2-6": [5, 10],
     "bytedance/seedance-2.0/image-to-video": [5, 8, 10, 12, 15],
     # Google Veo (Gemini API): typically 4–8s per generation for image-to-video.
@@ -102,8 +120,14 @@ VIDEO_RESOLUTION_OPTIONS_BY_MODEL = {
     "veo-3.1-generate-preview": ["720p", "1080p", "4K"],
     # xAI docs: "480p: Standard definition, faster processing (default)"
     # 480p is marked as the default AND faster option.  720p is available
-    # for higher-quality renders when speed is not a concern.
+    # for higher-quality renders when speed is not a concern.  1.5 preview
+    # supports the same two tiers per the xAI 1.5 release notes.
     "grok-imagine-video": ["480p", "720p"],
+    # 1080p added 2026-08-03 — xAI shipped native 1080p for Imagine Video 1.5
+    # in Aug 2026.  NOTE: keep 720p as the default for AR overlays — the
+    # overlay.mp4 ships inside the gallery and a bigger file directly slows
+    # first-scan time on iOS.  Use 1080p only for hero/marketing renders.
+    "grok-imagine-video-1.5": ["480p", "720p", "1080p"],
     "kling-v2-6": ["720p", "1080p"],
     "bytedance/seedance-2.0/image-to-video": ["480p", "720p"],
 }
@@ -122,6 +146,9 @@ VIDEO_SIZE_BY_MODEL_AND_RESOLUTION = {
     ("veo-3.1-generate-preview", "4K"): "3840x2160",
     ("grok-imagine-video", "480p"): "848x480",
     ("grok-imagine-video", "720p"): "1280x720",
+    ("grok-imagine-video-1.5", "480p"): "848x480",
+    ("grok-imagine-video-1.5", "720p"): "1280x720",
+    ("grok-imagine-video-1.5", "1080p"): "1920x1080",
     ("kling-v2-6", "720p"): "1280x720",
     ("kling-v2-6", "1080p"): "1920x1080",
     ("bytedance/seedance-2.0/image-to-video", "480p"): "864x496",
@@ -139,6 +166,7 @@ GOOGLE_VIDEO_SIZE_OPTIONS_BY_MODEL = {
 }
 XAI_VIDEO_SIZE_OPTIONS_BY_MODEL = {
     "grok-imagine-video": ["848x480", "1280x720"],
+    "grok-imagine-video-1.5": ["848x480", "1280x720", "1920x1080"],
 }
 KLING_VIDEO_SIZE_OPTIONS_BY_MODEL = {
     "kling-v2-6": ["1280x720", "1920x1080"],
@@ -154,6 +182,14 @@ CHROMA_KEY_OPTIONS = {
     "Purple screen": "#a020f0",
     "Blue screen": "#0057ff",
     "Red screen": "#ff0033",
+    # Orange + Magenta added 2026-06-20 for scenes with warm tones (red
+    # tongues, salmon skin) or gray-dominant compositions where the
+    # standard chroma colours overlap the subject palette.  Orange is
+    # uniquely absent from cold/winter scenes (auroras, snow, husky fur);
+    # neon magenta is uniquely absent from anything natural — use that
+    # one as the safe-default when in doubt.
+    "Orange screen": "#ff7700",
+    "Magenta screen": "#ff00ff",
     "Yellow screen": "#ffff00",
     "Gray screen": "#808080",
     "Black screen": "#000000",
@@ -524,22 +560,38 @@ def stabilize_ar_video(
         ref_bgr = cv2.resize(ref_bgr, (frame_w, frame_h), interpolation=cv2.INTER_AREA)
     ref_gray = cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2GRAY)
 
-    margin_x = int(frame_w * 0.22)
-    margin_y = int(frame_h * 0.22)
-    template = ref_gray[margin_y : frame_h - margin_y, margin_x : frame_w - margin_x]
+    # Template must be the POSTCARD itself, not a fixed inset of the canvas.
+    # A fixed inset is mostly flat chroma, and TM_CCOEFF_NORMED over a
+    # near-uniform patch returns noise - the match then falls under the
+    # confidence floor every frame and the whole pass silently no-ops.
+    _cb, _cg, _cr = chroma_bgr
+    _diff = (
+        np.abs(ref_bgr[:, :, 0].astype(np.int32) - _cb)
+        + np.abs(ref_bgr[:, :, 1].astype(np.int32) - _cg)
+        + np.abs(ref_bgr[:, :, 2].astype(np.int32) - _cr)
+    )
+    _card = (_diff > 60).astype(np.uint8) * 255
+    _card = cv2.morphologyEx(_card, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    _cnts, _ = cv2.findContours(_card, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if _cnts:
+        _x, _y, _w, _h = cv2.boundingRect(max(_cnts, key=cv2.contourArea))
+    else:  # reference had no detectable card - fall back to a centre crop
+        _x, _y = int(frame_w * 0.30), int(frame_h * 0.20)
+        _w, _h = int(frame_w * 0.40), int(frame_h * 0.60)
+
+    template = ref_gray[_y : _y + _h, _x : _x + _w]
     tmpl_h, tmpl_w = template.shape[:2]
 
-    expected_cx = margin_x + tmpl_w / 2.0
-    expected_cy = margin_y + tmpl_h / 2.0
+    expected_cx = _x + tmpl_w / 2.0
+    expected_cy = _y + tmpl_h / 2.0
 
     tmp_path = final_output.with_suffix(".stabilized.mp4")
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(str(tmp_path), fourcc, fps, (frame_w, frame_h))
 
-    scales = [
-        1.0, 0.98, 1.02, 0.96, 1.04, 0.93, 1.07,
-        0.90, 1.10, 0.86, 1.14, 0.82, 1.18,
-    ]
+    # Finer sweep: observed model drift is ~0-10% growth, so search mostly
+    # below 1.0 (frame must shrink to match the reference card).
+    scales = [round(1.0 - i * 0.01, 3) for i in range(0, 16)] + [1.01, 1.02, 1.03]
 
     MIN_MATCH_CONFIDENCE = 0.30
     EMA_ALPHA = 0.35
@@ -595,13 +647,18 @@ def stabilize_ar_video(
         smooth_dy = EMA_ALPHA * raw_dy + (1 - EMA_ALPHA) * smooth_dy
         smooth_scale = EMA_ALPHA * raw_scale + (1 - EMA_ALPHA) * smooth_scale
 
-        if abs(smooth_scale - 1.0) < 0.005 and abs(smooth_dx) < 1.0 and abs(smooth_dy) < 1.0:
+        if abs(smooth_scale - 1.0) < 0.003 and abs(smooth_dx) < 1.0 and abs(smooth_dy) < 1.0:
             writer.write(frame)
         else:
-            inv_s = 1.0 / smooth_scale
+            # If the card grew by k, the sweep found s = 1/k, so the frame
+            # must be scaled BY s to undo it.  The previous code applied
+            # 1/s, which enlarged the card further.
+            s_apply = smooth_scale
+            found_cx = expected_cx - smooth_dx
+            found_cy = expected_cy - smooth_dy
             M = np.array([
-                [inv_s, 0, expected_cx - inv_s * (expected_cx - smooth_dx)],
-                [0, inv_s, expected_cy - inv_s * (expected_cy - smooth_dy)],
+                [s_apply, 0, expected_cx - s_apply * found_cx],
+                [0, s_apply, expected_cy - s_apply * found_cy],
             ], dtype=np.float64)
             corrected = cv2.warpAffine(
                 frame, M, (frame_w, frame_h),

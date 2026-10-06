@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+import hashlib
 import math
+
+import numpy as np
 from pathlib import Path
 
 from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont, ImageOps, ImageStat
@@ -157,6 +160,9 @@ def create_test_qr_image(seed_text: str = "postcard-tool") -> Image.Image:
     return image
 
 
+_BADGE_MEMO: dict[tuple, Image.Image] = {}
+
+
 def render_scan_watch_badge(
     qr_image: Image.Image,
     palette: tuple[str, str, str],
@@ -176,8 +182,37 @@ def render_scan_watch_badge(
     """
     _ = bottom_text
     size_px = max(120, int(size_px))
+
+    # Memoised on the full set of inputs that affect the pixels.  Dragging the
+    # placement / nudge sliders does not change ANY of them — only where the
+    # finished badge gets composited — so a drag re-uses one render instead of
+    # rebuilding the template, recolour and bleed ring on every rerun.  Keyed on
+    # the QR's actual content (not identity) because callers rebuild the QR
+    # image object each run.
     try:
-        return _render_psd_template_badge(
+        _qr_key = (
+            qr_image.mode,
+            qr_image.size,
+            hashlib.blake2b(qr_image.tobytes(), digest_size=16).hexdigest(),
+        )
+        badge_key = (
+            _qr_key,
+            tuple(_normalize_palette(palette)),
+            size_px,
+            int(qr_scale_pct),
+            str(surface_label),
+            str(outer_ring_color),
+        )
+    except Exception:
+        badge_key = None
+
+    if badge_key is not None:
+        cached = _BADGE_MEMO.get(badge_key)
+        if cached is not None:
+            return cached.copy()
+
+    try:
+        built = _render_psd_template_badge(
             qr_image,
             palette,
             size_px,
@@ -186,7 +221,14 @@ def render_scan_watch_badge(
             outer_ring_color=outer_ring_color,
         )
     except Exception:
-        return _render_fallback_scan_watch_badge(qr_image, palette, size_px, qr_scale_pct)
+        built = _render_fallback_scan_watch_badge(qr_image, palette, size_px, qr_scale_pct)
+
+    if badge_key is not None:
+        if len(_BADGE_MEMO) > 24:
+            _BADGE_MEMO.clear()
+        _BADGE_MEMO[badge_key] = built
+        return built.copy()
+    return built
 
 
 def _render_psd_template_badge(
@@ -517,18 +559,16 @@ def _wrap_with_circle_bleed(
     # surrounds the artwork, never crops it).
     cx = (width - 1) / 2.0
     cy = (height - 1) / 2.0
-    alpha = badge_rgba.split()[-1]
-    alpha_pixels = alpha.load()
-    max_r_sq = 0.0
-    for y in range(height):
-        for x in range(width):
-            if alpha_pixels[x, y] == 0:
-                continue
-            dx = x - cx
-            dy = y - cy
-            r_sq = dx * dx + dy * dy
-            if r_sq > max_r_sq:
-                max_r_sq = r_sq
+    # Vectorised equivalent of the original per-pixel scan for the furthest
+    # opaque pixel from the badge centre.
+    alpha_arr = np.asarray(badge_rgba)[..., 3]
+    opaque = alpha_arr != 0
+    if opaque.any():
+        dxs = np.arange(width, dtype=np.float64)[None, :] - cx
+        dys = np.arange(height, dtype=np.float64)[:, None] - cy
+        max_r_sq = float((dxs * dxs + dys * dys)[opaque].max())
+    else:
+        max_r_sq = 0.0
     badge_outer_r = math.sqrt(max_r_sq) if max_r_sq > 0 else (diameter / 2.0)
 
     bleed_px = max(2, int(round(diameter * bleed_ratio)))
@@ -622,11 +662,122 @@ def _scale_qr_box(template_size: tuple[int, int]) -> tuple[int, int, int, int]:
     )
 
 
+# Exact palette that means "sweep a real rainbow around the badge" rather
+# than "fill three bands with these three colours".  Matched on the nose so
+# that nudging any picker drops straight back to normal 3-colour behaviour.
+RAINBOW_PALETTE = ("#FF2D2D", "#FFD400", "#7B2FF7")
+
+
+@lru_cache(maxsize=1)
+def _rainbow_lut() -> tuple[tuple[int, int, int], ...]:
+    """360 evenly spaced spectrum steps, indexed by degree."""
+    import colorsys
+
+    out = []
+    for deg in range(360):
+        r, g, b = colorsys.hsv_to_rgb(deg / 360.0, 0.95, 1.0)
+        out.append((int(r * 255), int(g * 255), int(b * 255)))
+    return tuple(out)
+
+
+def _is_rainbow_palette(
+    colors: tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]],
+) -> bool:
+    # Resolved lazily: _hex_to_rgb is defined further down this module.
+    return tuple(colors) == tuple(_hex_to_rgb(c) for c in RAINBOW_PALETTE)
+
+
+def _recolor_sticker_template_rainbow(
+    template: Image.Image,
+    outline_color: tuple[int, int, int],
+) -> Image.Image:
+    """Sweep a continuous spectrum around the badge.
+
+    Same anchor logic as the flat recolour, except the two ring anchors
+    (red sawtooth ribbon, yellow bottom band) take their colour from the
+    pixel's ANGLE around the badge centre instead of a fixed RGB.  That
+    is what makes it read as an actual rainbow rather than three stripes.
+    Black stays the outline and white stays white so the QR holder and
+    lettering keep their contrast.
+    """
+    # Vectorised with NumPy.  The previous implementation walked all ~3.7M
+    # template pixels in pure Python, which cost ~6s per render and was the
+    # single biggest reason the QR workspace could not preview at full print
+    # resolution.  Output is bit-identical to that loop — every branch,
+    # truncation and rounding rule below mirrors it exactly:
+    #   * ``int(math.degrees(...)) % 360`` truncates toward zero -> np.trunc
+    #   * ``int(rain[i] * 0.82)`` truncates    -> np.trunc
+    #   * ``int(round(v))``  is half-to-even   -> np.round
+    lut = np.asarray(_rainbow_lut(), dtype=np.float64)
+    source = template.convert("RGBA")
+    width, height = source.size
+    cx, cy = width / 2.0, height / 2.0
+    centre_color = (58, 22, 104)          # deep indigo disc so the QR pops
+
+    arr = np.asarray(source)
+    red = arr[..., 0].astype(np.float64)
+    grn = arr[..., 1].astype(np.float64)
+    blu = arr[..., 2].astype(np.float64)
+    alpha = arr[..., 3]
+
+    lum = (red * 0.299 + grn * 0.587 + blu * 0.114) / 255.0
+    highest = np.maximum(np.maximum(arr[..., 0], arr[..., 1]), arr[..., 2]).astype(np.float64)
+    lowest = np.minimum(np.minimum(arr[..., 0], arr[..., 1]), arr[..., 2]).astype(np.float64)
+    sat = np.where(highest == 0, 0.0, (highest - lowest) / np.where(highest == 0, 1.0, highest))
+
+    dxs = np.arange(width, dtype=np.float64)[None, :] - cx
+    dys = np.arange(height, dtype=np.float64)[:, None] - cy
+    deg = np.trunc(np.degrees(np.arctan2(dys, dxs))).astype(np.int64) % 360
+    rain = lut[deg]
+
+    base = rain.copy()
+    ribbon = (red > 165) & (grn > 145) & (blu < 145)
+    base[ribbon] = np.trunc(rain[ribbon] * 0.82)
+    centre = (grn > red) & (grn > blu) & (grn > 95)
+    base[centre] = np.asarray(centre_color, dtype=np.float64)
+
+    def _cov(value, lo, hi):
+        if hi <= lo:
+            return np.zeros_like(value)
+        return np.clip((value - lo) / (hi - lo), 0.0, 1.0)
+
+    # Pure black ink, full strength, soft only at the true edge.
+    b_cov = _cov(0.34 - lum, 0.0, 0.16)[..., None]
+    base = base + (np.asarray(outline_color, dtype=np.float64) - base) * b_cov
+    # Pure white ink, full strength, desaturated pixels only.
+    w_cov = (_cov(lum, 0.70, 0.90) * _cov(0.42 - sat, 0.0, 0.18))[..., None]
+    base = base + (255.0 - base) * w_cov
+
+    out = np.empty_like(arr)
+    out[..., :3] = np.clip(np.round(base), 0, 255).astype(np.uint8)
+    out[..., 3] = alpha
+    out[alpha == 0] = (0, 0, 0, 0)        # fully transparent pixels were skipped
+    return Image.fromarray(out, "RGBA")
+
+
+_STICKER_RECOLOR_MEMO: dict[tuple, Image.Image] = {}
+
+
 def _recolor_sticker_template(
     template: Image.Image,
     colors: tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]],
     outline_color: tuple[int, int, int],
 ) -> Image.Image:
+    # The recolour depends only on the template, palette and outline colour —
+    # never on badge size, QR scale or placement.  Memoising it means dragging
+    # the placement / scale sliders re-uses one render instead of repeating it.
+    # Callers mutate the result (they draw the QR holder onto it), so hand back
+    # a copy and keep the pristine original in the memo.
+    memo_key = (id(template), template.size, tuple(colors), tuple(outline_color))
+    cached = _STICKER_RECOLOR_MEMO.get(memo_key)
+    if cached is not None:
+        return cached.copy()
+    if _is_rainbow_palette(colors):
+        result = _recolor_sticker_template_rainbow(template, outline_color)
+        if len(_STICKER_RECOLOR_MEMO) > 8:
+            _STICKER_RECOLOR_MEMO.clear()
+        _STICKER_RECOLOR_MEMO[memo_key] = result
+        return result.copy()
     """Recolour the sticker badge template by anchor-blend mapping.
 
     The sticker template ships with five canonical pixel colours —

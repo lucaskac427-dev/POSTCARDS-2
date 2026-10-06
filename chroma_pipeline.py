@@ -504,24 +504,66 @@ def build_popout_prompt_grok(
     # Frame the task as ADDITIVE (add new elements) rather than TRANSFORMATIVE
     # (animate the scene).  Additive framing prevents Grok from treating the
     # prompt as license to reframe, zoom, or dolly toward the subject.
-    lines.append(
-        f"TASK: Augmented-reality pop-out effect. "
-        f"The reference image is a STATIC BACKGROUND PLATE — it does NOT "
-        f"move, zoom, scale, or change in any way. "
-        f"Your job: ADD NEW animated elements that emerge from inside the "
-        f"{asset_label} and extend into the {_prompt_chroma_label(chroma_hex_or_name)} "
-        f"border area. The {asset_label} rectangle is a flat 2D sticker "
-        f"locked to the screen; only the NEW elements you add may move."
-    )
+    # Does the caller actually want anything to leave the plate?  If not, the
+    # task must NOT be framed as a "pop-out … extend into the border area":
+    # that framing is the first thing Grok reads, it outranks the later
+    # "BREAKOUT: none", and Grok resolves the contradiction by dollying the
+    # whole plate at the camera (or bursting it) within the first frames.
+    wants_breakout = bool(intense_breakout or interactive_breakout)
+
+    if wants_breakout:
+        lines.append(
+            f"TASK: Augmented-reality pop-out effect. "
+            f"The reference image is a STATIC BACKGROUND PLATE — it does NOT "
+            f"move, zoom, scale, or change in any way. "
+            f"Your job: ADD NEW animated elements that emerge from inside the "
+            f"{asset_label} and extend into the {_prompt_chroma_label(chroma_hex_or_name)} "
+            f"border area. The {asset_label} rectangle is a flat 2D sticker "
+            f"locked to the screen; only the NEW elements you add may move."
+        )
+    else:
+        lines.append(
+            f"TASK: Contained in-plate animation. "
+            f"The reference image is a STATIC BACKGROUND PLATE — it does NOT "
+            f"move, zoom, scale, or change in any way. "
+            f"Your job: bring the artwork to life ENTIRELY WITHIN the "
+            f"{asset_label} rectangle. NOTHING emerges, extends, pops out, "
+            f"grows, or crosses into the "
+            f"{_prompt_chroma_label(chroma_hex_or_name)} border area. "
+            f"The {asset_label} rectangle is a flat 2D sticker locked to the "
+            f"screen at a fixed size."
+        )
 
     # ── Hard constraints ─────────────────────────────────────────────────
-    lines.append(
-        f"POSTCARD PLATE LOCK: The printed {asset_label} rectangle is a "
-        f"fixed 2D element — same pixel position, same pixel size, in EVERY "
-        f"frame. Zero zoom. Zero push-in. Zero Ken Burns. Zero drift. "
-        f"Artwork inside the rectangle stays still; only NEW breakout "
-        f"elements that emerge FROM it may move."
-    )
+    # The anti-dolly caveat.  interactive_breakout already injects its own
+    # copy of this into DIRECTION, and the breakout-ON path is known-good
+    # (the moose and the single-bear takes both came out right), so it is
+    # added ONLY on the contained path — where its absence is what let Grok
+    # dolly the plate at the camera.
+    if not wants_breakout:
+        lines.append(
+            f"PLATE SIZE LOCK: The {asset_label} card itself stays completely "
+            f"flat, fixed, and exactly the same size throughout — zero zoom, "
+            f"zero push-in, zero scaling, no dolly, no approach toward the "
+            f"camera, in every single frame including the first."
+        )
+
+    if wants_breakout:
+        lines.append(
+            f"POSTCARD PLATE LOCK: The printed {asset_label} rectangle is a "
+            f"fixed 2D element — same pixel position, same pixel size, in EVERY "
+            f"frame. Zero zoom. Zero push-in. Zero Ken Burns. Zero drift. "
+            f"Artwork inside the rectangle stays still; only NEW breakout "
+            f"elements that emerge FROM it may move."
+        )
+    else:
+        lines.append(
+            f"POSTCARD PLATE LOCK: The printed {asset_label} rectangle is a "
+            f"fixed 2D element — same pixel position, same pixel size, in EVERY "
+            f"frame. Zero zoom. Zero push-in. Zero Ken Burns. Zero drift. "
+            f"ALL animation happens strictly within the rectangle's pixel "
+            f"bounds. No element may cross the rectangle edge."
+        )
     if ar_safe_framing:
         lines.append(
             "CAMERA: Locked tripod. No pan, zoom, push-in, pull-out, dolly, "

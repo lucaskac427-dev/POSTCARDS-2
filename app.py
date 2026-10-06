@@ -28,6 +28,7 @@ except Exception:
 from design_library import (
     FinalPostcardDesign,
     extract_primary_colors_from_design,
+    extract_slogan_palette,
     list_final_postcard_designs,
     load_postcard_design_image,
     load_postcard_design_preview,
@@ -149,6 +150,7 @@ from utils import (
 
 # Folder that holds the curated postcard artwork for video generation.
 ALL_CHOSEN_DESIGNS_DIR = ROOT_DIR / "ALL CHOSEN DESIGNS"
+ALL_TIFFS_DIR = ROOT_DIR / "ALL TIFFS"
 from audio_pipeline import (
     AUDIO_OUTPUTS_DIR,
     DEFAULT_VOICE_ID,
@@ -205,6 +207,27 @@ from video_pipeline import (
     parse_video_size,
     resolve_video_output_size,
 )
+
+
+def _typical_job_seconds(
+    api_model: str,
+    clip_seconds: float | None = None,
+    fallback: float = 180.0,
+) -> float:
+    """Measured ETA for a generation, used by every provider's poll loop.
+
+    Reads the median of recent real runs from ``generation_timing`` and falls
+    back to the seeded rate, then to ``fallback``.  Import is local and fully
+    guarded so a telemetry problem can degrade the progress copy but never
+    stop a render.
+    """
+    try:
+        from generation_timing import typical_seconds
+        return typical_seconds(api_model, clip_seconds, fallback)
+    except Exception:
+        return float(fallback)
+
+
 from product_specs import (
     OUTPUTS_VIDEO_SCREEN_PRINT_DIR,
     OUTPUTS_VIDEO_STICKER_DIR,
@@ -212,6 +235,7 @@ from product_specs import (
     SCREEN_PRINT_OUTPUTS_DIR,
     STICKER_OUTPUTS_DIR,
     THREE_D_OUTPUTS_DIR,
+    artwork_target_dpi,
     artwork_target_pixels,
     is_3d_product,
     is_screen_print_product,
@@ -835,6 +859,12 @@ def schedule_image_generation_dialog(work: Callable[[], None]) -> None:
 
 
 OPENAI_IMAGE_MODEL = "gpt-image-1.5"
+
+# xAI's /v1/videos/extensions rejects some models outright.  Keep the list of
+# models known to work here rather than assuming the generating model can also
+# extend — grok-imagine-video-1.5 generates fine but cannot be extended.
+XAI_DEFAULT_EXTENSION_MODEL = "grok-imagine-video"
+XAI_EXTENSION_CAPABLE_MODELS = {"grok-imagine-video"}
 AUDIO_TRANSCRIPTION_MODEL = "gpt-4o-mini-transcribe"
 VIDEO_PROMPT_BUILDER_MODEL = "gpt-4o-mini"
 GEMINI_DIRECTOR_PROMPT_MODEL = "gemini-3-flash-preview"
@@ -4337,6 +4367,120 @@ def _label_from_chosen_filename(name: str) -> str:
     return stem.replace("_", " ").title()
 
 
+def _build_generated_design_items(limit: int = 80) -> list[dict[str, Any]]:
+    """Source items for designs generated or edited inside Studio.
+
+    These land in ``Designs/Postcards/<slug>/`` and are the artwork the
+    user just made, so they are listed ahead of the static
+    'ALL CHOSEN DESIGNS' set.  Newest folder first.
+    """
+    from datetime import datetime as _dt
+
+    items: list[dict[str, Any]] = []
+    root = DESIGNS_POSTCARDS_DIR
+    if not root.is_dir():
+        return items
+
+    supported = {".tiff", ".tif", ".png", ".jpg", ".jpeg"}
+    try:
+        folders = [d for d in root.iterdir() if d.is_dir()]
+    except OSError:
+        return items
+    folders.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+
+    for folder in folders[:limit]:
+        try:
+            assets = [f for f in folder.iterdir() if f.suffix.lower() in supported]
+        except OSError:
+            continue
+        if not assets:
+            continue
+        # Print-ready TIFF wins; the raw *_source.png is the fallback.
+        pick = (
+            next(
+                (f for f in assets
+                 if f.suffix.lower() in (".tiff", ".tif") and not f.stem.endswith("_source")),
+                None,
+            )
+            or next((f for f in assets if f.stem.endswith("_source")), None)
+            or assets[0]
+        )
+        # Generated folder names are prompt-derived and often share a long
+        # boilerplate prefix ("retro florida souvenir postcard illustration
+        # rich painterly ..."), so head-truncating makes several designs
+        # look identical.  Keep the head AND the distinguishing tail.
+        words = [w for w in folder.name.replace("-", "_").split("_") if w]
+        if len(words) > 8:
+            label = " ".join(words[:3] + ["..."] + words[-4:]).title()
+        else:
+            label = " ".join(words).title()
+        label = label or folder.name
+        stamp = _dt.fromtimestamp(folder.stat().st_mtime).strftime("%b %d")
+        source_path = str(pick.resolve())
+        items.append(
+            {
+                "id": f"generated_design:{source_path}",
+                "kind": "generated_design",
+                "label": f"{label}  ({stamp})",
+                "source_path": source_path,
+                "folder_name": folder.name,
+                "folder_path": str(folder),
+                "metadata_path": "",
+                "postcard_code": sanitize_filename_base(folder.name)[:40],
+                "title": label,
+                "display_prompt_summary": label,
+                "video_source_group": "Newly generated",
+            }
+        )
+    return items
+
+
+def _build_archive_items(limit: int = 400) -> list[dict[str, Any]]:
+    """Source items from the ALL TIFFS archive.
+
+    Several hundred previously generated designs live here and nothing in
+    the app ever surfaced them, so finished artwork was being redrawn from
+    scratch.  Listed after the newly generated and chosen sets.
+    """
+    from datetime import datetime as _dt
+
+    items: list[dict[str, Any]] = []
+    root = ALL_TIFFS_DIR
+    if not root.is_dir():
+        return items
+    supported = {".tiff", ".tif", ".png", ".jpg", ".jpeg"}
+    try:
+        files = [f for f in root.iterdir() if f.suffix.lower() in supported]
+    except OSError:
+        return items
+    files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+
+    for f in files[:limit]:
+        words = [w for w in f.stem.replace("-", "_").split("_") if w]
+        if len(words) > 8:
+            label = " ".join(words[:3] + ["..."] + words[-4:]).title()
+        else:
+            label = " ".join(words).title()
+        stamp = _dt.fromtimestamp(f.stat().st_mtime).strftime("%b %d")
+        source_path = str(f.resolve())
+        items.append(
+            {
+                "id": f"archive_tiff:{source_path}",
+                "kind": "archive_tiff",
+                "label": f"{label or f.stem}  ({stamp})",
+                "source_path": source_path,
+                "folder_name": root.name,
+                "folder_path": str(root),
+                "metadata_path": "",
+                "postcard_code": sanitize_filename_base(f.stem)[:40],
+                "title": label or f.stem,
+                "display_prompt_summary": label or f.stem,
+                "video_source_group": "Archive (ALL TIFFS)",
+            }
+        )
+    return items
+
+
 def build_video_source_items() -> list[dict[str, Any]]:
     """Return source items exclusively from the 'ALL CHOSEN DESIGNS' folder.
 
@@ -4374,7 +4518,9 @@ def build_video_source_items() -> list[dict[str, Any]]:
                 "video_source_group": "All Chosen Designs",
             }
         )
-    return items
+    # Newly generated / edited designs go first so the thing the user just
+    # made is at the top of the picker instead of buried under the static set.
+    return _build_generated_design_items() + items + _build_archive_items()
 
 
 @st.cache_data(ttl=120, show_spinner=False)
@@ -6190,9 +6336,13 @@ def render_video_workspace(
                         _src_title,
                         options=list(source_lookup.keys()),
                         key="video_source_id",
+                        # The picker renders in a ~198px column.  Leading with
+                        # the group name burns ~26 identical characters before
+                        # anything distinguishing appears, so every option
+                        # clipped to the same string and looked unselectable.
                         format_func=lambda item_id: (
-                            f"{source_lookup[item_id].get('video_source_group', 'Source')} | "
                             f"{source_lookup[item_id]['label']}"
+                            f"  ·  {source_lookup[item_id].get('video_source_group', 'Source')}"
                         ),
                     )
                     selected_source = source_lookup[st.session_state.video_source_id]
@@ -6559,7 +6709,12 @@ def run_openai_video_generation(
 
     status_norm = _normalize_openai_video_status(video_job) or "queued"
     started_at = time.time()
-    _SORA_TYPICAL_SECS = 150.0  # median Sora-2 job ~2.5 min
+    # Measured, not guessed — see generation_timing.py.  Sora runs ~20.5 s
+    # of wall clock per second of output (60/98/89 s observed for 4 s
+    # clips on 2026-08-03), so a flat 150 s badly under-called a 12 s job.
+    _SORA_TYPICAL_SECS = _typical_job_seconds(
+        model_details.get("api_model", "sora-2"), duration_seconds, 150.0
+    )
     _SORA_PHASES = {
         "queued":     "Queued with Sora — waiting for a slot.",
         "preparing":  "Sora picked up the job and is preparing your scene.",
@@ -7407,9 +7562,16 @@ def run_xai_grok_video_generation(
         # clip should read "almost there" around the 60 s mark, not
         # at the 3 min mark a flat 180 s default would imply.
         # Typical-seconds budget for the poll loop's phased progress.
-        # At 480p (xAI's faster option): target 3×clip_secs, floor 30 s.
-        # 15 s clip ≈ 45 s typical; 8 s clip ≈ 30 s typical.
-        _grok_typical = max(30, int(3.0 * clamped_duration))
+        # The old flat 3x-clip-length formula was wrong for BOTH Grok
+        # models and could never be right for both at once: measured
+        # 2026-08-03, 1.0 legacy runs ~19 s/output-s (285 s for a 15 s
+        # clip) while 1.5 runs ~6 s/output-s (90 s for the same clip).
+        # Now served per-model from measured medians.
+        _grok_typical = int(_typical_job_seconds(
+            model_details.get('api_model', 'grok-imagine-video-1.5'),
+            clamped_duration,
+            max(30, 3.0 * clamped_duration),
+        ))
         data = _poll_xai_video(
             xai_api_key=xai_api_key,
             request_id=request_id,
@@ -7508,7 +7670,9 @@ def _poll_kling_video(
 
     deadline = _time.time() + max_wait
     started_at = _time.time()
-    _KLING_TYPICAL_SECS = 300.0  # Kling averages ~5 min
+    # Seeded at the old 5 min guess; self-corrects once real Kling runs
+    # land in generation_timings.jsonl.
+    _KLING_TYPICAL_SECS = _typical_job_seconds("kling-v2-6", None, 300.0)
     while _time.time() < deadline:
         token = _generate_kling_jwt(access_key, secret_key)
         resp = _requests.get(
@@ -8030,8 +8194,19 @@ def run_xai_grok_extension_generation(
             "Content-Type": "application/json",
             "Authorization": f"Bearer {xai_api_key}",
         }
+        # The extensions endpoint does NOT accept every video model.  Passing the
+        # source run's model straight through fails with
+        #   400 invalid-argument: Video extension is not supported for this model
+        # for grok-imagine-video-1.5.  Route extensions through the base model,
+        # which is what this call already fell back to when no model was stored.
+        _source_model = str(source_run.get("api_model") or "grok-imagine-video")
+        _extend_model = (
+            _source_model
+            if _source_model in XAI_EXTENSION_CAPABLE_MODELS
+            else XAI_DEFAULT_EXTENSION_MODEL
+        )
         payload = {
-            "model": source_run.get("api_model", "grok-imagine-video"),
+            "model": _extend_model,
             "prompt": composed_extension_prompt,
             "duration": clamped_duration,
             "video": {"url": xai_video_url},
@@ -10420,8 +10595,13 @@ def render_compact_gallery_list(items: list[dict[str, Any]], key_prefix: str) ->
 
 
 def set_generation_bookmark(metadata_path: str | Path, bookmarked: bool) -> None:
+    # Archive gallery entries carry no metadata file.  Path("") resolves to
+    # "." which *exists* as a directory, so exists() lets it through and the
+    # read below blows up with IsADirectoryError - test for a real file.
+    if not str(metadata_path).strip():
+        return
     path = Path(metadata_path)
-    if not path.exists():
+    if not path.is_file():
         return
 
     try:
@@ -10477,6 +10657,53 @@ def open_gallery_image_in_edit_mode(item: dict[str, Any]) -> None:
     st.rerun()
 
 
+def _build_archive_gallery_items() -> list[dict[str, Any]]:
+    """Gallery entries for designs that have no generation metadata.
+
+    The gallery is built from ``*_metadata.json`` records, so several
+    hundred older designs in ALL TIFFS and ALL CHOSEN DESIGNS were
+    invisible - they predate the metadata convention or were dropped in
+    by hand.  Synthesise entries for them so the gallery really does show
+    everything ever designed.
+    """
+    from datetime import datetime as _dt
+
+    items: list[dict[str, Any]] = []
+    supported = {".tiff", ".tif", ".png", ".jpg", ".jpeg"}
+    for root, group in ((ALL_TIFFS_DIR, "ALL TIFFS"),
+                        (ALL_CHOSEN_DESIGNS_DIR, "ALL CHOSEN DESIGNS")):
+        if not root.is_dir():
+            continue
+        try:
+            files = [f for f in root.iterdir() if f.suffix.lower() in supported]
+        except OSError:
+            continue
+        files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+        for f in files:
+            try:
+                stamp = _dt.fromtimestamp(f.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+            except OSError:
+                stamp = "Unknown timestamp"
+            items.append(
+                {
+                    "id": f"archive:{str(f.resolve())}",
+                    "image_path": str(f.resolve()),
+                    "filename": f.name,
+                    "product_type": "Postcard",
+                    "generation_folder_name": group,
+                    "timestamp": stamp,
+                    "prompt_summary": summarize_text(
+                        f.stem.replace("_", " "), max_length=96
+                    ),
+                    "style_preset": "",
+                    "style_category": group,
+                    "metadata_path": "",
+                    "bookmarked": False,
+                }
+            )
+    return items
+
+
 def build_gallery_items(
     history_entries: list[dict[str, Any]],
     current_product_type: str | None = None,
@@ -10529,6 +10756,15 @@ def build_gallery_items(
                     "bookmarked": bool(entry.get("bookmarked", False)),
                 }
             )
+
+    # Fold in the un-tracked archive so the gallery shows every design,
+    # not just the ones with generation metadata.  De-dupe on real path.
+    if _pt == "Postcard":
+        seen = {item["image_path"] for item in gallery_items}
+        for archive_item in _build_archive_gallery_items():
+            if archive_item["image_path"] not in seen:
+                seen.add(archive_item["image_path"])
+                gallery_items.append(archive_item)
 
     return gallery_items
 
@@ -10589,19 +10825,20 @@ def render_design_gallery(gallery_items: list[dict[str, Any]]) -> None:
                 if item["prompt_summary"]:
                     st.caption(item["prompt_summary"])
 
-                bookmark_label = (
-                    "Remove bookmark" if item["bookmarked"] else "Bookmark design"
-                )
-                if st.button(
-                    bookmark_label,
-                    key=f"bookmark_{item['metadata_path']}_{item['filename']}",
-                    width="stretch",
-                ):
-                    set_generation_bookmark(
-                        item["metadata_path"],
-                        not item["bookmarked"],
+                if item.get("metadata_path"):
+                    bookmark_label = (
+                        "Remove bookmark" if item["bookmarked"] else "Bookmark design"
                     )
-                    st.rerun()
+                    if st.button(
+                        bookmark_label,
+                        key=f"bookmark_{item['id']}",
+                        width="stretch",
+                    ):
+                        set_generation_bookmark(
+                            item["metadata_path"],
+                            not item["bookmarked"],
+                        )
+                        st.rerun()
                 if st.button(
                     "Edit this image",
                     key=f"edit_gallery_{item['id']}",
@@ -10897,6 +11134,9 @@ QR_SOURCE_MODE_LABELS = {
     QR_SOURCE_MODE_UPLOAD: "Upload custom QR",
 }
 
+# Sentinel for "not a specific line" in the QR workspace gallery picker.
+QR_TARGET_LEGACY = "__legacy__"
+
 
 def _session_qr_outer_ring_color() -> str:
     """Return the user's chosen outer die-cut ring colour for sticker QR badges.
@@ -10917,6 +11157,23 @@ def _ar_gallery_qr_target_url() -> str | None:
     the QR encodes that line's subdomain (e.g. timberwolf.vizualizeronline.com).
     Falls back to the legacy combined-gallery URL when no line is selected.
     """
+    # An explicit pick in the QR workspace wins over everything else.  It is a
+    # separate key from ar_publish_line on purpose: choosing which gallery a
+    # printed QR points at is a different decision from which line you are
+    # publishing to, and a sticker for one client must never silently inherit
+    # the line left selected on the AR setup page.
+    qr_line = str(st.session_state.get("qr_target_line", "") or "")
+    if qr_line == QR_TARGET_LEGACY:
+        try:
+            return eightwall_publish.gallery_public_url()
+        except Exception:
+            return None
+    if qr_line and qr_line in eightwall_publish.LINES:
+        try:
+            return eightwall_publish.public_url_for(qr_line)
+        except Exception:
+            pass
+
     chosen_line = str(st.session_state.get("ar_publish_line", "") or "")
     if chosen_line and chosen_line in eightwall_publish.LINES:
         try:
@@ -11544,6 +11801,31 @@ def render_qr_integration_workspace() -> None:
         ar_target_url: str | None = None
 
         if qr_source_mode == QR_SOURCE_MODE_AR:
+            # Which gallery should this printed QR send people to?  Explicit,
+            # because a sticker is printed once and the URL is permanent.
+            _qr_line_choices = [(k, v.get("label", k)) for k, v in eightwall_publish.LINES.items()]
+            _qr_line_choices.append((QR_TARGET_LEGACY, "Legacy combined gallery"))
+            _qr_line_keys = [k for k, _ in _qr_line_choices]
+            _qr_line_labels = {k: lbl for k, lbl in _qr_line_choices}
+            if st.session_state.get("qr_target_line") not in _qr_line_keys:
+                _inherited = str(st.session_state.get("ar_publish_line", "") or "")
+                # Fall back to the legacy root, NOT the first line in the dict.
+                # That root is what every pre-line-split sticker QR already
+                # encodes, so an untouched picker must behave exactly as this
+                # workspace did before the picker existed.
+                st.session_state["qr_target_line"] = (
+                    _inherited if _inherited in _qr_line_keys else QR_TARGET_LEGACY
+                )
+            st.selectbox(
+                "QR points to",
+                options=_qr_line_keys,
+                format_func=lambda k: _qr_line_labels.get(k, k),
+                key="qr_target_line",
+                help=(
+                    "Which AR gallery a scan of this printed QR opens. Pick the line "
+                    "this artwork belongs to — the printed code cannot be changed later."
+                ),
+            )
             ar_target_url = _ar_gallery_qr_target_url()
             if ar_target_url:
                 st.success(
@@ -15210,12 +15492,21 @@ def _ar_setup_compute_previews(
     """
     heavy = _ar_setup_get_heavy_cached(marker_path, slogan_text, api_key=api_key)
     palette = heavy["palette"]
-    # Work at preview resolution for every composition below so sliders
-    # stay fluid.  Full-resolution renders only happen at publish time in
-    # ``_stage_ar_experience``.
-    front_base = heavy.get("front_base_preview") or heavy["front_base"]
-    slogan_art = heavy.get("slogan_art_preview") or heavy["slogan_art"]
-    edit_plan = heavy.get("edit_plan_preview") or heavy["edit_plan"]
+    # Compose at FULL artboard resolution — 1200x1500 @300dpi for a sticker,
+    # 1410x1875 for a postcard.  What the user previews here is byte-for-byte
+    # what "Download current work" hands them, so a downloaded file is print
+    # ready without a separate export step.
+    #
+    # This used to composite at AR_PREVIEW_MAX_WIDTH (720px) "so sliders stay
+    # fluid", which silently made every download a 60%-scale, DPI-less file.
+    # That trade no longer buys anything: the badge render is memoised on the
+    # inputs that actually affect its pixels (see qr_integration
+    # ``_BADGE_MEMO``), so dragging placement re-uses one render and a full-res
+    # rerun costs ~3ms instead of ~7.8s. The preview-resolution companions stay
+    # in the heavy cache for any caller that still wants a cheap thumbnail.
+    front_base = heavy["front_base"]
+    slogan_art = heavy["slogan_art"]
+    edit_plan = heavy["edit_plan"]
     slogan_text_clean = (slogan_text or "").strip()
 
     # Last-value memo caches keyed by input signature — so wiggling a
@@ -15561,6 +15852,32 @@ def _ar_ships_card(rows: list[tuple[str, str]]) -> None:
     )
 
 
+def _slogan_palette_options(
+    source_path: Any,
+    count: int = 5,
+    page: int = 0,
+) -> list[tuple[str, str, str]]:
+    """Return ``count`` distinct slogan gradient ramps for the design.
+
+    ``extract_slogan_palette`` wraps around once it runs out of hues, so
+    scan a fixed window and de-duplicate before paging.  Each ramp is a
+    top/middle/bottom gradient for the letterforms, not three unrelated
+    colours.
+    """
+    unique: list[tuple[str, str, str]] = []
+    for variant in range(24):
+        try:
+            ramp = extract_slogan_palette(source_path, variant=variant)
+        except Exception:
+            break
+        if ramp not in unique:
+            unique.append(ramp)
+    if not unique:
+        unique = [("#FFF3C4", "#F2B12C", "#8A4A12")]
+    start = (page * count) % len(unique)
+    return [unique[(start + i) % len(unique)] for i in range(count)]
+
+
 def render_ar_setup_page(api_key: str) -> None:
     """Two-step AR setup page.
 
@@ -15889,13 +16206,24 @@ def render_ar_setup_page(api_key: str) -> None:
             _ar_palette_src = str(marker_path) if marker_path else ""
             if st.session_state.get("_ar_slogan_color_palette_source") != _ar_palette_src and _ar_palette_src:
                 try:
-                    _ar_auto_colors = extract_primary_colors_from_design(marker_path)
+                    _ar_auto_colors = extract_slogan_palette(marker_path)
                 except Exception:
                     _ar_auto_colors = ("#1F3A5F", "#E8C547", "#F6F3EC")
                 st.session_state["_ar_slogan_color_palette_source"] = _ar_palette_src
+                st.session_state["_ar_slogan_color_variant"] = 0
+                st.session_state["_ar_slogan_palette_page"] = 0
                 st.session_state["ar_slogan_color_1"] = _ar_auto_colors[0]
                 st.session_state["ar_slogan_color_2"] = _ar_auto_colors[1]
                 st.session_state["ar_slogan_color_3"] = _ar_auto_colors[2]
+            # Redo writes its picks here and reruns; they must be applied
+            # BEFORE the color_picker widgets are instantiated, because
+            # Streamlit forbids writing a widget's key after the widget
+            # exists in the same run.
+            _ar_pending_colors = st.session_state.pop("_ar_slogan_color_pending", None)
+            if _ar_pending_colors:
+                st.session_state["ar_slogan_color_1"] = _ar_pending_colors[0]
+                st.session_state["ar_slogan_color_2"] = _ar_pending_colors[1]
+                st.session_state["ar_slogan_color_3"] = _ar_pending_colors[2]
             st.caption(
                 f"Slogan colors — auto-matched from the {surface_label}. "
                 "Change any picker then regenerate."
@@ -15905,18 +16233,61 @@ def render_ar_setup_page(api_key: str) -> None:
             _ar_cpick_cols[1].color_picker("Color 2", key="ar_slogan_color_2")
             _ar_cpick_cols[2].color_picker("Color 3", key="ar_slogan_color_3")
             if _ar_cpick_cols[3].button(
-                "Reset",
+                "More",
                 key="ar_reset_slogan_colors",
-                help=f"Reset to auto-detected {surface_label} colors",
+                help="Show five different colour sets",
                 use_container_width=True,
             ):
-                try:
-                    _ar_auto_colors = extract_primary_colors_from_design(marker_path)
-                except Exception:
-                    _ar_auto_colors = ("#1F3A5F", "#E8C547", "#F6F3EC")
-                st.session_state["ar_slogan_color_1"] = _ar_auto_colors[0]
-                st.session_state["ar_slogan_color_2"] = _ar_auto_colors[1]
-                st.session_state["ar_slogan_color_3"] = _ar_auto_colors[2]
+                st.session_state["_ar_slogan_palette_page"] = (
+                    int(st.session_state.get("_ar_slogan_palette_page", 0)) + 1
+                )
+                st.rerun()
+
+            # Five ready-made gradient ramps drawn from the design's own
+            # hues — click one to load it into the three pickers above.
+            if marker_path:
+                _ar_palette_page = int(st.session_state.get("_ar_slogan_palette_page", 0))
+                _ar_options = _slogan_palette_options(marker_path, count=5, page=_ar_palette_page)
+                st.caption("Pick a colour set — each is a top-to-bottom gradient for the lettering")
+                _ar_swatch_cols = st.columns(5, gap="small")
+                for _opt_i, (_opt, _swatch_col) in enumerate(zip(_ar_options, _ar_swatch_cols)):
+                    _swatch_col.markdown(
+                        f'<div style="height:38px;border-radius:7px;'
+                        f'border:1px solid rgba(0,0,0,0.22);'
+                        f'background:linear-gradient(180deg,{_opt[0]} 0%,{_opt[1]} 50%,{_opt[2]} 100%);">'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+                    if _swatch_col.button(
+                        f"{_opt_i + 1}",
+                        key=f"ar_slogan_palette_opt_{_opt_i}",
+                        use_container_width=True,
+                    ):
+                        st.session_state["_ar_slogan_color_pending"] = list(_opt)
+                        st.rerun()
+
+            # Rainbow preset.  Sits apart from the design-derived ramps
+            # above because it is deliberately NOT sampled from the
+            # artwork — some lines (Pride, Orlando) want the badge to
+            # read rainbow no matter what the sticker's own hues are.
+            # _assign_template_colors sorts by warmth, so red lands on
+            # the top sawtooth ribbon, yellow on the bottom band and
+            # violet on the centre disc behind the QR.
+            _AR_RAINBOW_SET = ("#FF2D2D", "#FFD400", "#7B2FF7")
+            st.markdown(
+                '<div style="height:38px;border-radius:7px;margin-top:2px;'
+                'border:1px solid rgba(0,0,0,0.22);'
+                'background:linear-gradient(90deg,#FF2D2D 0%,#FF8A00 18%,#FFD400 36%,'
+                '#3BD16F 56%,#2E9BFF 76%,#7B2FF7 100%);"></div>',
+                unsafe_allow_html=True,
+            )
+            if st.button(
+                "🌈 Rainbow",
+                key="ar_slogan_palette_rainbow",
+                help="Load a rainbow set into the three pickers above, then regenerate.",
+                use_container_width=True,
+            ):
+                st.session_state["_ar_slogan_color_pending"] = list(_AR_RAINBOW_SET)
                 st.rerun()
 
             # ── Sticker-only: outer die-cut ring colour ─────────────
@@ -16193,6 +16564,58 @@ def render_ar_setup_page(api_key: str) -> None:
                 'margin: 10px 0 10px 0;"></div>',
                 unsafe_allow_html=True,
             )
+
+            # Download whatever is composed right now — artwork + badge +
+            # slogan exactly as previewed — without having to publish first.
+            _dl_front = previews.get("front_with_qr") if isinstance(previews, dict) else None
+            _dl_back = previews.get("back_with_slogan") if isinstance(previews, dict) else None
+            _dl_stem = sanitize_filename_base(
+                Path(marker_path).stem if marker_path else "vizualize-current-work"
+            )
+
+            try:
+                _dl_dpi = artwork_target_dpi(_session_product_type())
+            except Exception:
+                _dl_dpi = 300
+
+            def _ar_png_bytes(_img):
+                if _img is None:
+                    return None
+                try:
+                    _buf = BytesIO()
+                    # Stamp the DPI so the downloaded PNG reports its true
+                    # physical size (4x5in for a sticker).  Without this tag
+                    # Illustrator and most RIPs assume 72 DPI.
+                    _img.convert("RGBA").save(
+                        _buf, format="PNG", dpi=(_dl_dpi, _dl_dpi)
+                    )
+                    return _buf.getvalue()
+                except Exception:
+                    return None
+
+            _front_bytes = _ar_png_bytes(_dl_front)
+            _back_bytes = _ar_png_bytes(_dl_back)
+            if _front_bytes or _back_bytes:
+                _dl_cols = st.columns(2, gap="small") if (_front_bytes and _back_bytes) else [st, st]
+                if _front_bytes:
+                    _dl_cols[0].download_button(
+                        "⬇️ Download current work",
+                        data=_front_bytes,
+                        file_name=f"{_dl_stem}_current_front.png",
+                        mime="image/png",
+                        key="ar_dl_current_front",
+                        help="Save the front exactly as previewed above — artwork, QR badge and slogan baked in.",
+                        width="stretch",
+                    )
+                if _back_bytes:
+                    _dl_cols[1].download_button(
+                        "⬇️ Download back",
+                        data=_back_bytes,
+                        file_name=f"{_dl_stem}_current_back.png",
+                        mime="image/png",
+                        key="ar_dl_current_back",
+                        width="stretch",
+                    )
 
             regen_disabled = (
                 not slogan_text_for_ai
@@ -18033,7 +18456,10 @@ def _run_google_video_operation_with_retry(
             save_generation_metadata(metadata_path, metadata_payload)
 
         started_at = time.time()
-        _VEO_TYPICAL_SECS = 180.0  # Veo averages ~3 min for 8 s clips
+        # Seeded at the old 3 min guess; self-corrects from measurements.
+        _VEO_TYPICAL_SECS = _typical_job_seconds(
+            "veo-3.1-generate-preview", None, 180.0
+        )
         while not getattr(operation, "done", False):
             elapsed_secs = time.time() - started_at
             elapsed = format_elapsed_time(elapsed_secs)
@@ -20994,6 +21420,7 @@ def render_postcard_back_workspace(api_key: str) -> None:
         source_preview = load_postcard_design_preview(selected_postcard.source_path, max_side=620)
         base_front_preview = load_processed_front_base_preview(selected_postcard.source_path)
         auto_border_colors = extract_primary_colors_from_design(selected_postcard.source_path)
+        auto_slogan_colors = extract_slogan_palette(selected_postcard.source_path)
     except Exception as exc:
         st.error(f"Could not load the selected postcard design: {exc}")
         return
@@ -21002,9 +21429,11 @@ def render_postcard_back_workspace(api_key: str) -> None:
     _palette_src_key = str(selected_postcard.source_path)
     if st.session_state.get("_slogan_color_palette_source") != _palette_src_key:
         st.session_state["_slogan_color_palette_source"] = _palette_src_key
-        st.session_state["slogan_color_1"] = auto_border_colors[0]
-        st.session_state["slogan_color_2"] = auto_border_colors[1]
-        st.session_state["slogan_color_3"] = auto_border_colors[2]
+        st.session_state["slogan_color_1"] = auto_slogan_colors[0]
+        st.session_state["slogan_color_2"] = auto_slogan_colors[1]
+        st.session_state["slogan_color_3"] = auto_slogan_colors[2]
+        st.session_state["_slogan_color_variant"] = 0
+        st.session_state["_slogan_palette_page"] = 0
 
     input_columns = st.columns([0.96, 1.04], gap="large")
     with input_columns[0]:
@@ -21036,16 +21465,49 @@ def render_postcard_back_workspace(api_key: str) -> None:
             placeholder="Enter the slogan for the back of this postcard.",
         )
 
+    # Applied before the pickers are built — see the AR block for why.
+    _pending_colors = st.session_state.pop("_slogan_color_pending", None)
+    if _pending_colors:
+        st.session_state["slogan_color_1"] = _pending_colors[0]
+        st.session_state["slogan_color_2"] = _pending_colors[1]
+        st.session_state["slogan_color_3"] = _pending_colors[2]
     st.caption("Slogan colors — auto-matched from the postcard. Use the pickers to override.")
     _cpick_cols = st.columns([1, 1, 1, 0.65], gap="small")
     _cpick_cols[0].color_picker("Color 1", key="slogan_color_1")
     _cpick_cols[1].color_picker("Color 2", key="slogan_color_2")
     _cpick_cols[2].color_picker("Color 3", key="slogan_color_3")
-    if _cpick_cols[3].button("Reset", key="reset_slogan_colors", help="Reset to auto-detected postcard colors", use_container_width=True):
-        st.session_state["slogan_color_1"] = auto_border_colors[0]
-        st.session_state["slogan_color_2"] = auto_border_colors[1]
-        st.session_state["slogan_color_3"] = auto_border_colors[2]
+    if _cpick_cols[3].button(
+        "More",
+        key="reset_slogan_colors",
+        help="Show five different colour sets",
+        use_container_width=True,
+    ):
+        st.session_state["_slogan_palette_page"] = (
+            int(st.session_state.get("_slogan_palette_page", 0)) + 1
+        )
         st.rerun()
+
+    _pc_palette_page = int(st.session_state.get("_slogan_palette_page", 0))
+    _pc_options = _slogan_palette_options(
+        selected_postcard.source_path, count=5, page=_pc_palette_page
+    )
+    st.caption("Pick a colour set — each is a top-to-bottom gradient for the lettering")
+    _pc_swatch_cols = st.columns(5, gap="small")
+    for _opt_i, (_opt, _swatch_col) in enumerate(zip(_pc_options, _pc_swatch_cols)):
+        _swatch_col.markdown(
+            f'<div style="height:38px;border-radius:7px;'
+            f'border:1px solid rgba(0,0,0,0.22);'
+            f'background:linear-gradient(180deg,{_opt[0]} 0%,{_opt[1]} 50%,{_opt[2]} 100%);">'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+        if _swatch_col.button(
+            f"{_opt_i + 1}",
+            key=f"slogan_palette_opt_{_opt_i}",
+            use_container_width=True,
+        ):
+            st.session_state["_slogan_color_pending"] = list(_opt)
+            st.rerun()
     effective_palette: tuple[str, str, str] = (
         str(st.session_state.get("slogan_color_1") or auto_border_colors[0]),
         str(st.session_state.get("slogan_color_2") or auto_border_colors[1]),

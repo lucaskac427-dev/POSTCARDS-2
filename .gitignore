@@ -94,3 +94,6 @@ outputs_audio/**
 
 # Cloudflare wrangler state
 .wrangler/
+
+# Generation timing telemetry (machine-local measurements)
+generation_timings.jsonl

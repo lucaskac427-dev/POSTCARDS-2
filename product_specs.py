@@ -75,6 +75,21 @@ def artwork_target_pixels(product_type: str | None) -> tuple[int, int]:
     return (TARGET_WIDTH_PX, TARGET_HEIGHT_PX)
 
 
+def artwork_target_dpi(product_type: str | None) -> int:
+    """Print resolution the artboard for ``product_type`` is sized against.
+
+    Every surface is currently authored at 300 DPI; this exists so callers can
+    stamp a correct DPI tag into exported files (a PNG with no DPI tag is read
+    as 72 DPI by Illustrator and most RIPs, which silently turns a 4x5" sticker
+    into a 16.7x20.8" one).
+    """
+    if is_screen_print_product(product_type):
+        return SCREEN_PRINT_DPI
+    if is_sticker_product(product_type):
+        return STICKER_DPI
+    return 300
+
+
 def primary_image_output_dir(product_type: str | None) -> Path:
     if is_3d_product(product_type):
         return THREE_D_OUTPUTS_DIR

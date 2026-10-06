@@ -10,7 +10,7 @@
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
   <meta http-equiv="Pragma" content="no-cache" />
   <meta http-equiv="Expires" content="0" />
-  <meta name="viz-build" content="20260427-shared-video-v2-playkick" />
+  <meta name="viz-build" content="20260915-asi-fix-watchdog-mutedfallback" />
   <title>{{gallery_title}}</title>
 
   <!-- ═══════════════════════════════════════════════════════════════════
@@ -1536,10 +1536,808 @@
       .ss-boot-sun, .ss-boot-sun::after, .viz-ripple,
       #viz-start-btn, .ss-boot-line.active .ind::after { animation: none !important; }
     }
+    /* ═══════════════════════════════════════════════════════════════════
+       ALASKA THEME OVERRIDES — only active when <body class="alaska">.
+       Used for the Timberwolf line + the legacy gallery (which now
+       hosts only the 4 timberwolf stickers).  All other lines keep
+       the default Florida/Souvenir vibe above.
+       Uses a real photographic aurora backdrop (assets/aurora_bg.jpg)
+       — no cheap vector geometry.
+       ═══════════════════════════════════════════════════════════════════ */
+    .ak-aurora, .ak-mountains, .ak-pines, .ak-stars-overlay { display: none; }
+    /* MojoMan decorations — hidden unless <body class="mojoman">. */
+    .mm-aurora, .mm-halftone, .mm-glow, .mm-sparkles, .mm-logo { display: none; }
+
+    /* Hero photo backdrop on body — but #viz-start is position:fixed
+       and has its own sunset gradient background that covers the whole
+       viewport ABOVE the body.  So we override #viz-start's background
+       directly when Alaska is on (this is the screen you actually see
+       on the "Tap to begin" landing). */
+    body.alaska {
+      background: #02040c;
+    }
+    body.alaska #viz-start {
+      background:
+        linear-gradient(180deg, rgba(5,8,20,0.0) 0%, rgba(5,8,20,0.35) 60%, rgba(2,4,12,0.85) 100%),
+        url("assets/aurora_bg.jpg") center center / cover no-repeat !important;
+    }
+    /* Hide the inner sunset radial that lives ABOVE #viz-start's background
+       and tints the centre coral.  Created via #viz-start::after in the
+       Florida theme. */
+    body.alaska #viz-start::after { display: none !important; }
+    body.alaska::before {
+      content: "";
+      position: fixed; inset: 0;
+      z-index: 0;
+      pointer-events: none;
+      background:
+        radial-gradient(ellipse at 50% 35%, rgba(0,232,138,0.06) 0%, transparent 55%),
+        radial-gradient(ellipse at 50% 100%, rgba(0,0,0,0.6) 0%, transparent 50%);
+    }
+    /* Subtle film-grain noise overlay — gives the photo extra depth */
+    body.alaska::after {
+      content: "";
+      position: fixed; inset: 0;
+      z-index: 0;
+      pointer-events: none;
+      opacity: 0.08;
+      mix-blend-mode: overlay;
+      background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.95' numOctaves='2' stitchTiles='stitch'/></filter><rect width='100%' height='100%' filter='url(%23n)' opacity='0.85'/></svg>");
+    }
+    /* Hide all Florida/Souvenir decor when Alaska is on.
+       Includes BOTH palm sets (.fl-palms is on the landing, .ss-palm is
+       on the boot screen — both got missed in the first pass).  Also
+       .ss-coconuts / .ss-flower / .ss-toucan in case more souvenir
+       motifs sneak in via future template edits. */
+    body.alaska .fl-rays,
+    body.alaska .fl-clouds,
+    body.alaska .fl-sun,
+    body.alaska .fl-trail,
+    body.alaska .fl-flamingo,
+    body.alaska .fl-grid,
+    body.alaska .fl-palms,
+    body.alaska .fl-palm,
+    body.alaska .ss-palm,
+    body.alaska .ss-palm-left,
+    body.alaska .ss-palm-right,
+    body.alaska .ss-coconut,
+    body.alaska .ss-flower,
+    body.alaska .ss-toucan,
+    body.alaska .viz-plankton,
+    body.alaska .viz-waves,
+    body.alaska .ak-mountains,
+    body.alaska .ak-pines,
+    body.alaska .ak-aurora { display: none !important; }
+
+    /* Tiny extra star twinkle — sparse, layered ON TOP of the photo */
+    body.alaska .ak-stars-overlay { display: block; }
+    body.alaska .ak-stars-overlay {
+      position: absolute; inset: 0;
+      pointer-events: none;
+      z-index: 1;
+      background:
+        radial-gradient(1.0px 1.0px at 12% 18%, rgba(255,255,255,0.6), transparent),
+        radial-gradient(1.4px 1.4px at 45% 12%, rgba(255,255,255,0.7), transparent),
+        radial-gradient(0.9px 0.9px at 78% 15%, rgba(255,255,255,0.55), transparent),
+        radial-gradient(1.3px 1.3px at 8%  38%, rgba(255,255,255,0.6), transparent),
+        radial-gradient(1.4px 1.4px at 55% 38%, rgba(255,255,255,0.75), transparent),
+        radial-gradient(1.0px 1.0px at 92% 45%, rgba(255,255,255,0.55), transparent),
+        radial-gradient(1.2px 1.2px at 28% 60%, rgba(255,255,255,0.5), transparent);
+      animation: akTwinkle 4s ease-in-out infinite;
+    }
+    @keyframes akTwinkle {
+      0%,100% { opacity: 0.75; }
+      50%     { opacity: 1.0; }
+    }
+
+    /* Wordmark / start card tweaks for Alaska — translucent so the
+       aurora photo reads through. */
+    body.alaska .viz-start-inner {
+      background:
+        linear-gradient(180deg, rgba(8,14,32,0.42) 0%, rgba(5,10,28,0.32) 100%) !important;
+      backdrop-filter: blur(14px) saturate(120%) !important;
+      -webkit-backdrop-filter: blur(14px) saturate(120%) !important;
+      border: 1px solid rgba(150,210,255,0.22) !important;
+      box-shadow:
+        0 0 30px rgba(0,232,138,0.10),
+        0 16px 48px rgba(0,0,0,0.45) !important;
+    }
+    body.alaska .viz-start-inner::before,
+    body.alaska .viz-start-inner::after { display: none !important; }
+
+    body.alaska .viz-start-eyebrow {
+      color: rgba(180,230,255,0.85) !important;
+      letter-spacing: 0.32em !important;
+      font-size: 11px !important;
+    }
+    body.alaska .viz-start-eyebrow::before,
+    body.alaska .viz-start-eyebrow::after {
+      background: linear-gradient(90deg, transparent, rgba(180,230,255,0.45), transparent) !important;
+    }
+
+    body.alaska #viz-start h1 {
+      background:
+        linear-gradient(180deg, #ffffff 0%, #cfe8ff 60%, #9ad0ff 100%) !important;
+      -webkit-background-clip: text !important;
+      background-clip: text !important;
+      color: transparent !important;
+      letter-spacing: 0.08em !important;
+      text-shadow: 0 0 30px rgba(122,200,255,0.35) !important;
+    }
+
+    body.alaska #viz-start p {
+      color: rgba(220,238,255,0.78) !important;
+    }
+
+    body.alaska #viz-start button {
+      background:
+        linear-gradient(135deg, rgba(0,232,138,0.85), rgba(77,219,255,0.75) 50%, rgba(122,77,255,0.85)) !important;
+      color: #051124 !important;
+      box-shadow:
+        0 0 30px rgba(0,232,138,0.45),
+        0 12px 36px rgba(0,0,0,0.55),
+        inset 0 1px 0 rgba(255,255,255,0.4) !important;
+      font-weight: 700 !important;
+      letter-spacing: 0.05em !important;
+    }
+    body.alaska #viz-start button::before,
+    body.alaska #viz-start button::after { display: none !important; }
+
+    body.alaska .viz-start-hint {
+      color: rgba(180,220,255,0.7) !important;
+    }
+    body.alaska .viz-start-hint::before { content: "❄ " !important; margin-right: 4px !important; }
+
+    /* Boot sequence — Alaska skin (same aurora photo for visual continuity) */
+    body.alaska #viz-boot {
+      background:
+        linear-gradient(180deg, rgba(2,4,12,0.55) 0%, rgba(2,4,12,0.85) 100%),
+        url("assets/aurora_bg.jpg") center center / cover no-repeat !important;
+    }
+    body.alaska .ss-boot-sun {
+      background: radial-gradient(circle at 35% 30%,
+        rgba(255,255,255,0.95),
+        rgba(190,235,255,0.85) 18%,
+        rgba(122,200,255,0.7) 38%,
+        rgba(77,219,255,0.5) 60%,
+        rgba(122,77,255,0.25) 82%,
+        transparent 100%) !important;
+      box-shadow:
+        0 0 90px rgba(0,232,138,0.55),
+        0 0 220px rgba(122,77,255,0.4) !important;
+    }
+    /* ══════════════════════════════════════════════════════════════════
+       MOJO MAN THEME — only active when <body class="mojoman">.
+       Client line: MojoMan Swimwear & Clothing, Orlando.
+
+       Every selector below is prefixed body.mojoman, and every .mm-*
+       decoration is display:none by default (see the hide rule near the
+       Alaska block).  Nothing here can reach body.alaska or
+       body.souvenir.  Do not widen these selectors.
+
+       Look: deep indigo night, a rainbow ray fan behind the card that
+       echoes his cape, an Orlando skyline silhouette along the bottom
+       and drifting gold sparkles.
+       ══════════════════════════════════════════════════════════════════ */
+    body.mojoman { background: #0a0420; }
+
+    /* The plate: indigo night lit from every corner by his cape
+       colours.  All static gradients — no blur filters — so it costs
+       the phone GPU nothing before the camera feed starts. */
+    body.mojoman #viz-start {
+      background:
+        radial-gradient(78% 52% at 16% 18%, rgba(255, 45, 45, 0.26) 0%, transparent 62%),
+        radial-gradient(70% 48% at 84% 14%, rgba(255, 138, 0, 0.22) 0%, transparent 62%),
+        radial-gradient(82% 56% at 88% 74%, rgba(46, 155, 255, 0.26) 0%, transparent 64%),
+        radial-gradient(78% 52% at 10% 80%, rgba(59, 209, 111, 0.20) 0%, transparent 64%),
+        radial-gradient(130% 92% at 50% 44%, rgba(123, 47, 247, 0.42) 0%,
+                        rgba(20, 6, 52, 0.92) 52%, #07021a 100%),
+        #07021a !important;
+    }
+    body.mojoman #viz-start::after { display: none !important; }
+
+    /* Hide every Florida / souvenir / Alaska decoration.  The attribute
+       selectors catch the whole ss-/fl-/ak- families including any added
+       later, which a hand-written list kept missing (.ss-sun, .ss-rays,
+       .ss-horizon and the .ss-icon emoji set all leaked through). */
+    body.mojoman #viz-start [class*="ss-"],
+    body.mojoman #viz-start [class*="fl-"],
+    body.mojoman #viz-start [class*="ak-"],
+    body.mojoman .viz-waves,
+    body.mojoman .viz-plankton {
+      display: none !important;
+    }
+
+    /* Reveal the MojoMan decorations. */
+    body.mojoman .mm-aurora,
+    body.mojoman .mm-halftone,
+    body.mojoman .mm-glow,
+    body.mojoman .mm-sparkles { display: block !important; }
+
+    /* Cape ribbon — a rainbow band of light drifting across the top,
+       masked so it dissolves instead of ending in a hard edge. */
+    body.mojoman .mm-aurora {
+      position: absolute; inset: -22% -12%;
+      pointer-events: none; z-index: 0; opacity: 0.78;
+      background: linear-gradient(104deg,
+        transparent 4%,
+        rgba(255, 45, 45, 0.34) 17%, rgba(255, 138, 0, 0.30) 26%,
+        rgba(255, 212, 0, 0.26) 34%, rgba(59, 209, 111, 0.26) 45%,
+        rgba(46, 155, 255, 0.32) 56%, rgba(123, 47, 247, 0.36) 67%,
+        rgba(255, 46, 205, 0.26) 77%, transparent 92%);
+      -webkit-mask-image: radial-gradient(124% 48% at 50% 14%, #000 0%,
+                          rgba(0,0,0,0.62) 48%, transparent 84%);
+              mask-image: radial-gradient(124% 48% at 50% 14%, #000 0%,
+                          rgba(0,0,0,0.62) 48%, transparent 84%);
+      animation: mm-sway 30s ease-in-out infinite alternate;
+    }
+    @keyframes mm-sway {
+      from { transform: translate3d(-3%, 0, 0)     scale(1.02); }
+      to   { transform: translate3d( 3%, -2.5%, 0) scale(1.09); }
+    }
+
+    /* Ben-day halftone — comic-book paper texture, strongest at the
+       edges so the card always sits on clean ground. */
+    body.mojoman .mm-halftone {
+      position: absolute; inset: 0;
+      pointer-events: none; z-index: 0; opacity: 0.12;
+      background-image: radial-gradient(rgba(255,255,255,0.95) 1px, transparent 1.7px);
+      background-size: 11px 11px;
+      -webkit-mask-image: radial-gradient(92% 68% at 50% 46%, transparent 30%, #000 88%);
+              mask-image: radial-gradient(92% 68% at 50% 46%, transparent 30%, #000 88%);
+    }
+
+    /* Floor glow — the rainbow of the CTA pooling along the bottom
+       edge.  Replaces the old skyline silhouette entirely. */
+    body.mojoman .mm-glow {
+      position: absolute; left: 0; right: 0; bottom: 0; height: 42vh;
+      pointer-events: none; z-index: 0; opacity: 0.62;
+      background: linear-gradient(90deg,
+        #ff2d2d 0%, #ff8a00 18%, #ffd400 34%, #3bd16f 52%, #2e9bff 72%, #7b2ff7 100%);
+      -webkit-mask-image: radial-gradient(125% 104% at 50% 122%, #000 0%,
+                          rgba(0,0,0,0.42) 44%, transparent 76%);
+              mask-image: radial-gradient(125% 104% at 50% 122%, #000 0%,
+                          rgba(0,0,0,0.42) 44%, transparent 76%);
+    }
+
+    /* Drifting gold sparkles. */
+    body.mojoman .mm-sparkles { position: absolute; inset: 0; pointer-events: none; z-index: 1; }
+    body.mojoman .mm-sparkles i {
+      position: absolute; width: 3px; height: 3px; border-radius: 50%;
+      background: #ffe9a8; box-shadow: 0 0 8px 2px rgba(255,214,120,0.75);
+      animation: mm-float 9s ease-in-out infinite;
+    }
+    @keyframes mm-float {
+      0%, 100% { transform: translateY(0) scale(0.8); opacity: 0.25; }
+      50%      { transform: translateY(-26px) scale(1.15); opacity: 0.95; }
+    }
+
+    /* The company wordmark replaces the text headline entirely. */
+    body.mojoman .mm-logo {
+      display: block !important;
+      width: min(80vw, 420px);
+      max-width: 100%;
+      /* Intrinsic ratio of mojoman_logo_full.png (1000x568).  The image is a
+         CSS background, NOT an <img>: a display:none <img> still fetches its
+         src, which would have made every other line 404 on this file.  As a
+         background it is only ever requested by pages carrying body.mojoman. */
+      aspect-ratio: 1000 / 568;
+      margin: 0 auto 4px;
+      background: url('assets/mojoman_logo_full.png') center / contain no-repeat;
+      filter: drop-shadow(0 6px 18px rgba(0,0,0,0.5));
+    }
+    body.mojoman .viz-start-inner h1 { display: none !important; }
+
+    /* Card + type in his brand colours. */
+    body.mojoman .viz-start-inner { position: relative; z-index: 3; }
+    /* No eyebrow pill above the wordmark — the logo IS the headline. */
+    body.mojoman .viz-start-eyebrow { display: none !important; }
+    body.mojoman .viz-start-inner p { color: rgba(236,226,255,0.88) !important; }
+    body.mojoman .viz-start-hint { color: rgba(214,200,255,0.68) !important; }
+
+    body.mojoman #viz-start-btn {
+      background: linear-gradient(95deg, #ff2d2d 0%, #ff8a00 25%, #ffd400 45%,
+                  #3bd16f 62%, #2e9bff 80%, #7b2ff7 100%) !important;
+      color: #ffffff !important;
+      border: 2px solid rgba(255,255,255,0.28) !important;
+      box-shadow: 0 10px 34px rgba(123,47,247,0.5), 0 0 60px rgba(255,45,45,0.25) !important;
+      text-shadow: 0 1px 2px rgba(0,0,0,0.45) !important;
+    }
+    body.mojoman #viz-start-btn::before { display: none !important; }
+
+
+    /* ──────────────────────────────────────────────────────────────────
+       AFTER "START EXPERIENCE" — MojoMan's own load-up + permission
+       screens.  Everything the user sees between the tap and the live
+       camera feed is styled here: the load-up cover, 8th Wall's
+       camera/motion permission prompt, its ALLOW button, and its
+       permission-denied instruction panels.  Without these the journey
+       falls back to the shared Florida-sunset pink, which is what we
+       are replacing for this client.
+
+       All of it is body.mojoman scoped, so the souvenir + Alaska
+       flows keep the pink/gold treatment they already ship with.
+       ────────────────────────────────────────────────────────────── */
+
+    /* Load-up cover: replaces the flat black hand-off card with a
+       branded holding screen (wordmark + rainbow progress sweep).
+       #viz-cam-cover is display-toggled by the existing JS — we only
+       repaint it, we never touch when it shows or hides. */
+    body.mojoman #viz-cam-cover {
+      /* Fully opaque — this cover exists to hide A-Frame chrome during
+         hand-off, so every stop must be solid. */
+      background:
+        radial-gradient(130% 90% at 50% 8%, #38127f 0%, #170738 55%, #07021a 100%)
+        !important;
+    }
+    body.mojoman #viz-cam-cover::before {
+      content: "";
+      position: absolute; left: 50%; top: 44%;
+      width: min(86vw, 460px); aspect-ratio: 1000 / 568; height: auto;
+      transform: translate(-50%, -50%);
+      background: url('assets/mojoman_logo_full.png') center/contain no-repeat;
+      filter: drop-shadow(0 6px 22px rgba(0,0,0,0.55));
+      animation: mm-cover-pulse 2.6s ease-in-out infinite;
+    }
+    body.mojoman #viz-cam-cover::after {
+      content: "";
+      position: absolute; left: 50%; bottom: 20%;
+      width: min(62vw, 300px); height: 5px;
+      transform: translateX(-50%);
+      border-radius: 999px;
+      background: linear-gradient(90deg, #ff2d2d, #ff8a00, #ffd400,
+                  #3bd16f, #2e9bff, #7b2ff7, #ff2d2d);
+      background-size: 220% 100%;
+      opacity: 0.9;
+      animation: mm-cover-sweep 1.5s linear infinite;
+    }
+    @keyframes mm-cover-pulse {
+      0%, 100% { opacity: 0.86; transform: translate(-50%, -50%) scale(1); }
+      50%      { opacity: 1;    transform: translate(-50%, -50%) scale(1.04); }
+    }
+    @keyframes mm-cover-sweep {
+      to { background-position: -220% 0; }
+    }
+
+    /* 8th Wall permission + error panels (camera denied, motion denied,
+       open-in-browser, etc.) — repainted onto the indigo night. */
+    body.mojoman #loadingContainer .absolute-fill,
+    body.mojoman .permission-error {
+      background:
+        radial-gradient(130% 90% at 50% 8%, rgba(123,47,247,0.5) 0%,
+                        rgba(24,8,60,0.95) 55%, #07021a 100%) !important;
+      color: #f1e9ff !important;
+      font-family: 'Outfit', system-ui, -apple-system, sans-serif !important;
+    }
+    body.mojoman #loadImageContainer { background: transparent !important; }
+
+    body.mojoman .loading-error-header,
+    body.mojoman .error-text-header,
+    body.mojoman .open-header-unknown,
+    body.mojoman .permission-error h1 {
+      color: #ffd400 !important;
+      font-weight: 800 !important;
+      letter-spacing: 0.01em !important;
+    }
+    body.mojoman .loading-error-instructions,
+    body.mojoman .loading-error-footer,
+    body.mojoman .bottom-message,
+    body.mojoman #cameraPermissionsErrorAppleMessage,
+    body.mojoman #microphonePermissionsErrorAppleMessage,
+    body.mojoman .permission-error p {
+      color: rgba(238, 229, 255, 0.86) !important;
+    }
+    body.mojoman .highlight,
+    body.mojoman .wk-app-name,
+    body.mojoman .camera-instruction-block,
+    body.mojoman .microphone-instruction-block {
+      color: #ffd400 !important;
+    }
+
+    /* The single-prompt permission dialog (grant camera / motion). */
+    body.mojoman .prompt-box-8w {
+      background: linear-gradient(135deg, rgba(123,47,247,0.26) 0%,
+                  rgba(20,6,52,0.72) 100%) !important;
+      border: 1px solid rgba(255, 247, 237, 0.34) !important;
+      border-radius: 26px !important;
+      backdrop-filter: blur(24px) saturate(150%) !important;
+      -webkit-backdrop-filter: blur(24px) saturate(150%) !important;
+      color: #f6f0ff !important;
+      box-shadow:
+        0 30px 80px rgba(10, 2, 34, 0.6),
+        0 0 70px rgba(123, 47, 247, 0.35),
+        inset 0 1px 0 rgba(255, 255, 255, 0.18) !important;
+    }
+    body.mojoman .prompt-box-8w-inner { color: rgba(240, 232, 255, 0.9) !important; }
+
+    /* ALLOW / primary CTAs — same rainbow sweep as START EXPERIENCE. */
+    body.mojoman .prompt-button-8w,
+    body.mojoman .main-button,
+    body.mojoman .start-ar-button,
+    body.mojoman .copy-link-btn,
+    body.mojoman .camera-instruction-button,
+    body.mojoman .microphone-instruction-button {
+      background: linear-gradient(95deg, #ff2d2d 0%, #ff8a00 25%, #ffd400 45%,
+                  #3bd16f 62%, #2e9bff 80%, #7b2ff7 100%) !important;
+      color: #ffffff !important;
+      border: 2px solid rgba(255,255,255,0.28) !important;
+      border-radius: 999px !important;
+      font-weight: 800 !important;
+      letter-spacing: 0.08em !important;
+      text-shadow: 0 1px 2px rgba(0,0,0,0.45) !important;
+      box-shadow: 0 10px 30px rgba(123,47,247,0.48),
+                  0 0 50px rgba(255,45,45,0.22) !important;
+    }
+    body.mojoman .button-secondary-8w {
+      background: rgba(18, 6, 46, 0.6) !important;
+      color: rgba(238, 229, 255, 0.88) !important;
+      border: 1px solid rgba(255, 247, 237, 0.26) !important;
+    }
+
+    body.mojoman #requestingCameraPermissions,
+    body.mojoman #requestingCameraIcon {
+      color: #f1e9ff !important;
+      text-shadow: 0 1px 8px rgba(10, 2, 34, 0.6) !important;
+    }
+
+    /* In-AR chrome (hint pill, title pill, mute) in his indigo. */
+    body.mojoman #viz-hint span,
+    body.mojoman #viz-title span,
+    body.mojoman #viz-mute {
+      background: rgba(18, 6, 46, 0.62) !important;
+      border-color: rgba(255, 212, 0, 0.30) !important;
+      color: #f6f0ff !important;
+    }
+
+    /* Belt-and-braces for the pre-launch state: if 8th Wall managed to
+       inject its loading / permission chrome before the scene was torn
+       out, keep it off the branded page.  .mm-prelaunch is only ever
+       set by the empty-gallery branch of the MojoMan script. */
+    body.mm-prelaunch #loadingContainer,
+    body.mm-prelaunch #loadBackground,
+    body.mm-prelaunch a-scene { display: none !important; }
+
+    /* Card gutters.  The shared .viz-start-inner is box-sizing: content-box,
+       so its max-width:460px caps only the CONTENT box and the 48px side
+       padding is added on top — on a 375px phone that rendered a 374px card
+       with zero gutter, so the left and right borders sat off-screen and only
+       the top and bottom edges were visible.  Switching to border-box and
+       capping against the viewport gives a real, visible gutter on all four
+       sides.  Scoped to body.mojoman, so every other line keeps the exact
+       card geometry it ships with today. */
+    body.mojoman .viz-start-inner {
+      box-sizing: border-box !important;
+      width: min(100%, 430px) !important;
+      max-width: calc(100vw - 72px) !important;
+      padding: 32px 28px 28px !important;
+    }
+    /* The wordmark drove the overflow: min(80vw,420px) = 300px on a 375px
+       phone, wider than the card's content box. Tie it to the card instead. */
+    body.mojoman .mm-logo {
+      width: 100% !important;
+      max-width: 340px !important;
+    }
+
+    /* Boot overlay between START and the camera feed.  #viz-boot sits
+       OUTSIDE #viz-start, so the decoration hides scoped to #viz-start
+       do not reach it and the souvenir sunset leaked through here. */
+    body.mojoman #viz-boot {
+      background:
+        radial-gradient(78% 52% at 16% 18%, rgba(255, 45, 45, 0.22) 0%, transparent 62%),
+        radial-gradient(82% 56% at 88% 74%, rgba(46, 155, 255, 0.24) 0%, transparent 64%),
+        radial-gradient(130% 92% at 50% 44%, rgba(123, 47, 247, 0.42) 0%,
+                        rgba(20, 6, 52, 0.94) 52%, #07021a 100%),
+        #07021a !important;
+    }
+    body.mojoman #viz-boot .ss-rays,
+    body.mojoman #viz-boot .ss-horizon { display: none !important; }
+    body.mojoman .ss-boot-sun {
+      background: radial-gradient(circle at 35% 30%,
+        rgba(255,255,255,0.95),
+        rgba(255,212,0,0.85) 18%,
+        rgba(255,45,45,0.6) 42%,
+        rgba(123,47,247,0.45) 70%,
+        transparent 100%) !important;
+      box-shadow:
+        0 0 90px rgba(123,47,247,0.55),
+        0 0 220px rgba(255,45,45,0.32) !important;
+    }
+    body.mojoman .ss-boot-title { color: #ffd400 !important; }
+    body.mojoman .ss-boot-sub,
+    body.mojoman .ss-boot-foot,
+    body.mojoman .ss-boot-line .label { color: rgba(238, 229, 255, 0.86) !important; }
+    body.mojoman .ss-boot-foot::before { content: "\26A1 " !important; }
+
+    /* FIX 3: the souvenir white shine sweep still animated across his
+       rainbow CTA — unscoped .viz-ripple, missed by the #viz-start hide
+       because it is not an ss-/fl-/ak- class. */
+    body.mojoman .viz-ripple { display: none !important; }
+
+    /* Pre-launch panel — shown after START while the gallery has no
+       registered stickers yet.  Branded so the client never lands on
+       the generic navy "nothing here" screen. */
+    body.mojoman #viz-empty {
+      background:
+        radial-gradient(78% 52% at 16% 18%, rgba(255, 45, 45, 0.22) 0%, transparent 62%),
+        radial-gradient(82% 56% at 88% 74%, rgba(46, 155, 255, 0.22) 0%, transparent 64%),
+        radial-gradient(130% 92% at 50% 44%, rgba(123, 47, 247, 0.40) 0%,
+                        rgba(20, 6, 52, 0.94) 52%, #07021a 100%),
+        #07021a !important;
+      gap: 18px !important;
+    }
+    body.mojoman #viz-empty::before {
+      content: "";
+      width: min(86vw, 460px);
+      /* intrinsic ratio of mojoman_logo_full.png (1000x568) */
+      aspect-ratio: 1000 / 568;
+      height: auto;
+      background: url('assets/mojoman_logo_full.png') center/contain no-repeat;
+      filter: drop-shadow(0 8px 26px rgba(0,0,0,0.6));
+    }
+    body.mojoman #viz-empty h2 {
+      color: #ffd400 !important;
+      font-weight: 800 !important;
+      font-family: 'Outfit', system-ui, sans-serif !important;
+    }
+    body.mojoman #viz-empty p {
+      color: rgba(238, 229, 255, 0.86) !important;
+      font-family: 'Outfit', system-ui, sans-serif !important;
+    }
+    body.mojoman #viz-empty::after {
+      content: "";
+      width: min(58vw, 280px); height: 4px; border-radius: 999px;
+      background: linear-gradient(90deg, #ff2d2d, #ff8a00, #ffd400,
+                  #3bd16f, #2e9bff, #7b2ff7);
+      opacity: 0.85;
+    }
+
+    body.mojoman .viz-start-hint::before { content: "\26A1 " !important; margin-right: 4px !important; }
+
+    @media (prefers-reduced-motion: reduce) {
+      body.mojoman .mm-aurora, body.mojoman .mm-sparkles i { animation: none !important; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      body.mojoman #viz-cam-cover::before,
+      body.mojoman #viz-cam-cover::after { animation: none !important; }
+    }
+
+    /* ══════════════════════════════════════════════════════════════════
+       DEEP-WATER THEME — souvenir line only (postcards).
+       Everything below is scoped to body.souvenir, so body.alaska (the
+       Timberwolf / legacy galleries, which carry the Alaskan sticker)
+       is untouched by design. Do not widen these selectors.
+
+       Replaces the pink sunset look: deep ocean ground, caustic light
+       shafts, drifting bubbles, dark frosted glass, brass accent —
+       matching the Vizualizer catalogue.
+       ══════════════════════════════════════════════════════════════ */
+    body.souvenir {
+      --dw-abyss:#04101C; --dw-deep:#0A2736; --dw-surf:#123A5C;
+      --dw-foam:#EAF4F8;  --dw-brass:#E8A33D; --dw-cyan:#1FA6D8;
+      background:
+        radial-gradient(120% 78% at 50% -14%, #1E5F7E 0%, #0E3A57 34%, #06203A 62%, #04101C 100%)
+        #04101C !important;
+    }
+    body.souvenir #viz-start,
+    body.souvenir #viz-boot {
+      background:
+        radial-gradient(120% 78% at 50% -14%, #1E5F7E 0%, #0E3A57 34%, #06203A 62%, #04101C 100%)
+        #04101C !important;
+    }
+    /* retire the tropical set-dressing */
+    body.souvenir .ss-sun,
+    body.souvenir .ss-icons,
+    body.souvenir .ss-palm,
+    body.souvenir .ss-palm-left,
+    body.souvenir .ss-palm-right,
+    body.souvenir .ss-coconut,
+    body.souvenir .ss-flower,
+    body.souvenir .fl-sun,
+    body.souvenir .fl-palms,
+    body.souvenir .fl-palm,
+    body.souvenir .fl-flamingo,
+    body.souvenir .fl-trail,
+    body.souvenir .fl-grid,
+    body.souvenir .fl-clouds,
+    body.souvenir .ss-boot-sun { display:none !important; }
+
+    /* caustic shafts from the surface */
+    body.souvenir .ss-rays {
+      background:
+        repeating-linear-gradient(97deg,
+          rgba(150,225,255,.085) 0 3px, rgba(150,225,255,0) 3px 46px),
+        repeating-linear-gradient(83deg,
+          rgba(120,205,245,.06) 0 2px, rgba(120,205,245,0) 2px 61px) !important;
+      opacity:.85 !important; mix-blend-mode:screen;
+      animation: dwCaustic 14s ease-in-out infinite alternate !important;
+    }
+    @keyframes dwCaustic {
+      from { transform:translateX(-2.5%) skewX(-1.5deg); opacity:.55 }
+      to   { transform:translateX(2.5%)  skewX(1.5deg);  opacity:.95 }
+    }
+    /* seabed glow instead of a sunset horizon */
+    body.souvenir .ss-horizon {
+      background:linear-gradient(to top,
+        rgba(4,16,28,.96) 0%, rgba(10,39,64,.55) 45%, rgba(10,39,64,0) 100%) !important;
+      height:46% !important; bottom:0 !important; top:auto !important;
+    }
+    body.souvenir .ss-horizon::after { display:none !important; }
+
+    /* sparkle particles become rising bubbles */
+    body.souvenir .ss-sparkle {
+      background:radial-gradient(circle at 34% 32%,
+        rgba(255,255,255,.95) 0 12%, rgba(190,235,255,.34) 42%, rgba(160,220,250,.08) 70%,
+        rgba(160,220,250,0) 72%) !important;
+      box-shadow:0 0 6px rgba(150,220,255,.4) !important;
+      border-radius:50% !important;
+      animation-name: dwBubble !important;
+      animation-timing-function: ease-in !important;
+    }
+    @keyframes dwBubble {
+      0%   { transform:translateY(14vh) scale(.5); opacity:0 }
+      12%  { opacity:.85 }
+      88%  { opacity:.7 }
+      100% { transform:translateY(-92vh) translateX(16px) scale(1.15); opacity:0 }
+    }
+
+    /* the start panel: dark frosted glass, brass rule, no pink */
+    body.souvenir #viz-start::before {
+      background:linear-gradient(165deg,
+        rgba(18,58,92,.58) 0%, rgba(10,39,64,.72) 48%, rgba(4,16,28,.82) 100%) !important;
+      border:1px solid rgba(31,166,216,.34) !important;
+      box-shadow:0 30px 70px rgba(0,0,0,.6), inset 0 1px 0 rgba(234,244,248,.09) !important;
+      backdrop-filter:blur(13px) saturate(115%) !important;
+      -webkit-backdrop-filter:blur(13px) saturate(115%) !important;
+    }
+    body.souvenir #viz-start h1,
+    body.souvenir .ss-title {
+      color:var(--dw-foam) !important;
+      background:linear-gradient(180deg,#FFFFFF 0%,#CFE8F5 52%,var(--dw-brass) 100%) !important;
+      -webkit-background-clip:text !important; background-clip:text !important;
+      -webkit-text-fill-color:transparent !important;
+      text-shadow:none !important;
+    }
+    body.souvenir #viz-start p,
+    body.souvenir .ss-sub { color:#9FC2D6 !important; }
+    body.souvenir .ss-eyebrow,
+    body.souvenir #viz-start .eyebrow {
+      color:var(--dw-brass) !important;
+      background:rgba(4,16,28,.5) !important;
+      border:1px solid rgba(232,163,61,.34) !important;
+    }
+    body.souvenir #viz-start button,
+    body.souvenir #viz-start .btn {
+      background:linear-gradient(180deg,#F3B457 0%,var(--dw-brass) 54%,#C9832A 100%) !important;
+      color:#04101C !important;
+      border:1px solid rgba(255,214,150,.6) !important;
+      box-shadow:0 14px 30px rgba(232,163,61,.3), inset 0 1px 0 rgba(255,255,255,.45) !important;
+      text-shadow:none !important;
+    }
+    body.souvenir #viz-start .hintline,
+    body.souvenir #viz-start small { color:#7FA6BE !important; }
+
+    /* boot / loading screen */
+    body.souvenir .ss-boot-title {
+      background:linear-gradient(180deg,#FFFFFF 0%,#CFE8F5 55%,var(--dw-brass) 100%) !important;
+      -webkit-background-clip:text !important; background-clip:text !important;
+      -webkit-text-fill-color:transparent !important; text-shadow:none !important;
+    }
+    body.souvenir .ss-boot-sub    { color:#9FC2D6 !important; }
+    body.souvenir .ss-boot-line   { color:#8FB4CA !important; }
+    body.souvenir .ss-boot-line.active { color:var(--dw-foam) !important; }
+    body.souvenir .ss-boot-line.done   { color:#6E93AB !important; }
+    body.souvenir .ss-boot-line .ind::after { background:var(--dw-cyan) !important; }
+    body.souvenir .ss-boot-line.active .ind::after { background:var(--dw-brass) !important; }
+    body.souvenir .ss-boot-line.done   .ind::after { background:#3E6A85 !important; }
+    body.souvenir .ss-boot-foot   { color:#7FA6BE !important; }
+    body.souvenir .ss-boot-foot::before { content:"" !important; margin-right:0 !important; }
+
+    /* exact element ids/classes from the rendered start panel */
+    body.souvenir .viz-start-eyebrow {
+      background:rgba(4,16,28,.55) !important;
+      background-image:none !important;
+      border:1px solid rgba(232,163,61,.38) !important;
+      color:var(--dw-brass) !important;
+    }
+    /* the button's spinning halo was a pink conic sweep */
+    body.souvenir #viz-start-btn::before {
+      background-image:conic-gradient(
+        rgba(31,166,216,0) 0%, rgba(31,166,216,.9) 10%,
+        rgba(160,225,255,.85) 24%, #FFFFFF 38%,
+        rgba(232,163,61,.9) 54%, rgba(31,166,216,.75) 72%,
+        rgba(31,166,216,0) 100%) !important;
+    }
+    body.souvenir #viz-start-btn {
+      background:linear-gradient(180deg,#F3B457 0%,var(--dw-brass) 54%,#C9832A 100%) !important;
+      color:#04101C !important;
+      border:1px solid rgba(255,214,150,.6) !important;
+      box-shadow:0 14px 30px rgba(232,163,61,.3), inset 0 1px 0 rgba(255,255,255,.45) !important;
+      text-shadow:none !important;
+    }
+    body.souvenir .viz-start-hint { color:#7FA6BE !important; }
+    body.souvenir .viz-start-hint::before { content:"" !important; margin-right:0 !important; }
+    body.souvenir .viz-start-title { text-shadow:none !important; }
+
   </style>
 </head>
-<body>
+<body class="{{theme_class}}">
   <div id="viz-start">
+    <!-- ═══════════════════════════════════════════════════════════════
+         ALASKA THEME DECORATIONS — hidden by default; only revealed
+         when <body class="alaska">.  See style block above for the
+         CSS rules that toggle them.
+         ═══════════════════════════════════════════════════════════ -->
+    <!-- Twinkling star field across the whole viewport. -->
+    <div class="ak-stars-overlay" aria-hidden="true"></div>
+
+    <!-- ═══════════════════════════════════════════════════════════════
+         MOJO MAN DECORATIONS — hidden by default; only revealed when
+         <body class="mojoman">.  Scoped CSS lives in the MojoMan
+         theme block above.
+         ═══════════════════════════════════════════════════════════ -->
+    <div class="mm-aurora" aria-hidden="true"></div>
+    <div class="mm-halftone" aria-hidden="true"></div>
+    <div class="mm-glow" aria-hidden="true"></div>
+    <div class="mm-sparkles" aria-hidden="true">
+      <i style="left:12%;top:26%;animation-delay:0s"></i>
+      <i style="left:27%;top:62%;animation-delay:1.3s"></i>
+      <i style="left:44%;top:18%;animation-delay:2.6s"></i>
+      <i style="left:58%;top:70%;animation-delay:0.7s"></i>
+      <i style="left:71%;top:34%;animation-delay:3.4s"></i>
+      <i style="left:86%;top:54%;animation-delay:1.9s"></i>
+      <i style="left:34%;top:42%;animation-delay:4.2s"></i>
+      <i style="left:64%;top:22%;animation-delay:2.1s"></i>
+      <i style="left:8%;top:78%;animation-delay:5.1s"></i>
+      <i style="left:92%;top:14%;animation-delay:3.0s"></i>
+    </div>
+
+    <!-- Aurora ribbons — two layered, drifting at different speeds. -->
+    <div class="ak-aurora r1" aria-hidden="true"></div>
+    <div class="ak-aurora r2" aria-hidden="true"></div>
+
+    <!-- Mountain ridge silhouette (deep navy). -->
+    <div class="ak-mountains" aria-hidden="true">
+      <svg viewBox="0 0 1440 240" preserveAspectRatio="none">
+        <polygon fill="#040711"
+          points="0,240 0,170 80,140 160,168 240,110 330,148 410,90 490,140 560,72 640,118 720,60 800,120 880,82 960,140 1040,98 1120,150 1200,110 1280,160 1360,128 1440,170 1440,240"/>
+      </svg>
+    </div>
+
+    <!-- Pine treeline (in front of mountains). -->
+    <div class="ak-pines" aria-hidden="true">
+      <svg viewBox="0 0 1440 180" preserveAspectRatio="none">
+        <g fill="#020308">
+          <!-- Repeating pine triangles along the bottom -->
+          <polygon points="0,180 0,120 30,80 60,120"/>
+          <polygon points="60,180 60,135 95,75 130,135"/>
+          <polygon points="130,180 130,128 160,90 190,128"/>
+          <polygon points="190,180 190,115 230,60 270,115"/>
+          <polygon points="270,180 270,130 305,85 340,130"/>
+          <polygon points="340,180 340,118 380,68 420,118"/>
+          <polygon points="420,180 420,135 455,80 490,135"/>
+          <polygon points="490,180 490,125 530,72 570,125"/>
+          <polygon points="570,180 570,140 605,88 640,140"/>
+          <polygon points="640,180 640,118 680,60 720,118"/>
+          <polygon points="720,180 720,130 760,80 800,130"/>
+          <polygon points="800,180 800,118 840,68 880,118"/>
+          <polygon points="880,180 880,135 915,82 950,135"/>
+          <polygon points="950,180 950,125 990,70 1030,125"/>
+          <polygon points="1030,180 1030,140 1065,90 1100,140"/>
+          <polygon points="1100,180 1100,118 1140,60 1180,118"/>
+          <polygon points="1180,180 1180,130 1220,80 1260,130"/>
+          <polygon points="1260,180 1260,120 1300,68 1340,120"/>
+          <polygon points="1340,180 1340,135 1380,80 1420,135"/>
+          <polygon points="1420,180 1420,130 1440,100 1440,180"/>
+          <!-- Solid base under the trees -->
+          <rect x="0" y="135" width="1440" height="45"/>
+        </g>
+      </svg>
+    </div>
+
+    <!-- ═══════════════════════════════════════════════════════════════
+         FLORIDA / SOUVENIR DECORATIONS — default theme.  Hidden when
+         <body class="alaska">.
+         ═══════════════════════════════════════════════════════════ -->
     <!-- Rotating ray fan behind the sun. -->
     <div class="fl-rays" aria-hidden="true"></div>
 
@@ -1705,9 +2503,10 @@
     </svg>
 
     <div class="viz-start-inner">
-      <span class="viz-start-eyebrow">Souvenir comes to life</span>
-      <h1>{{gallery_title}}</h1>
-      <p>Point your camera at any design and watch the magic unfold.</p>
+      <span class="viz-start-eyebrow">{{theme_eyebrow}}</span>
+      <span class="mm-logo" role="img" aria-label="MojoMan Orlando"></span>
+      <h1>{{theme_headline}}</h1>
+      <p>{{theme_sub}}</p>
       <!-- Inline handlers below are a deliberate belt-and-suspenders.
            The main script further down also attaches click + touchend
            + pointerdown listeners on this element.  Any ONE of those
@@ -1727,9 +2526,9 @@
         ontouchend="window.vizDismissStart && window.vizDismissStart(event)"
       >
         <span class="viz-ripple" aria-hidden="true"></span>
-        Start AR <span class="viz-btn-arrow" aria-hidden="true">→</span>
+        {{theme_button_text}} <span class="viz-btn-arrow" aria-hidden="true">→</span>
       </button>
-      <div class="viz-start-hint">Best held 6–12 inches from the card</div>
+      <div class="viz-start-hint">{{theme_hint}}</div>
     </div>
   </div>
 
@@ -1796,12 +2595,19 @@
         if (!lines.length) return;
         lines.forEach(function (l) { l.classList.remove('active', 'done'); });
         // Tick — gentle pacing, camera-request step is the longest.
+        // ── Boot tick schedule ──────────────────────────────────────
+        // Original timing was 0 → 4600ms (4.6s of "feel-good" status
+        // ticks).  For the Alaska / Timberwolf customer flow that's
+        // far too long — they scanned a QR and want the AR NOW.
+        // Compressed to ~1s total — engine init usually finishes
+        // sooner than the user finishes reading the lines, and the
+        // boot overlay fades the moment the engine signals ready.
         var schedule = [
-          { idx: 0, after: 0    },
-          { idx: 1, after: 700  },  // asking camera (slowest — user dialog)
-          { idx: 2, after: 2600 },
-          { idx: 3, after: 3500 },
-          { idx: 4, after: 4600 },
+          { idx: 0, after: 0   },
+          { idx: 1, after: 120 },  // camera prompt
+          { idx: 2, after: 320 },
+          { idx: 3, after: 540 },
+          { idx: 4, after: 780 },
         ];
         schedule.forEach(function (step) {
           ssBootTimers.push(setTimeout(function () {
@@ -2141,6 +2947,42 @@
       // audio routing.
 
       if (!experiences.length) {
+        // PRE-LAUNCH PREVIEW (MojoMan only).  His gallery goes live
+        // ahead of the sticker artwork so the client can see the branded
+        // experience shell, which means the default behaviour above —
+        // hide the start screen, show "Nothing registered yet" — is
+        // exactly wrong for him.  Guarded on the body class, so every
+        // other line falls through to the identical code it always ran.
+        //
+        // vizDismissStart is REBOUND rather than edited: the dismiss
+        // handlers at the top of the file are delegated on `document`
+        // and fire for a tap anywhere inside #viz-start, so neutering
+        // the button alone would not hold.  Rebinding the one function
+        // they all call routes the tap to the branded pre-launch panel
+        // instead of booting 8th Wall with zero image targets.
+        if (document.body.classList.contains('mojoman')) {
+          var mmH2 = emptyEl.querySelector('h2')
+          var mmP = emptyEl.querySelector('p')
+          if (mmH2) mmH2.textContent = 'Sticker on the way'
+          if (mmP) mmP.textContent =
+            'The MojoMan AR sticker is in production \u2014 scan it right here the moment it ships.'
+          // There is no AR to run yet, so tear the scene out before 8th
+          // Wall boots.  The <a-scene> above carries xrextras-loading +
+          // xrweb, which request the camera on page load regardless of
+          // how many experiences exist — so without this a visitor is
+          // prompted for camera access for an experience that does not
+          // exist, and declining buries the branded page under 8th
+          // Wall's permission-instructions panel.
+          document.body.classList.add('mm-prelaunch')
+          var mmScene = document.querySelector('a-scene')
+          if (mmScene && mmScene.parentNode) mmScene.parentNode.removeChild(mmScene)
+          window.vizDismissStart = function (e) {
+            if (e && e.preventDefault) e.preventDefault()
+            startEl.classList.add('hidden')
+            emptyEl.classList.add('visible')
+          }
+          return
+        }
         startEl.classList.add('hidden')
         emptyEl.classList.add('visible')
         return
@@ -2308,7 +3150,11 @@
         var url = urlForSlug(slug)
         if (!url) { if (onReady) onReady(false); return }
 
-        if (loadedSlug === slug && sharedVideo.readyState >= 2) {
+        // readyState >= 3 (HAVE_FUTURE_DATA), not >= 2.  readyState 2
+        // means "one frame is decoded" with NO guarantee that a second
+        // frame's worth of data exists.  Starting playback there is
+        // what paints a frozen first frame onto the postcard.
+        if (loadedSlug === slug && sharedVideo.readyState >= 3) {
           if (onReady) onReady(true)
           return
         }
@@ -2328,16 +3174,23 @@
         var fire = function (ok) {
           if (settled) return
           settled = true
-          sharedVideo.removeEventListener('canplay',    handler)
-          sharedVideo.removeEventListener('loadeddata', handler)
+          sharedVideo.removeEventListener('canplay',       handler)
+          sharedVideo.removeEventListener('canplaythrough', handler)
+          sharedVideo.removeEventListener('loadeddata',     handler)
           if (onReady) onReady(ok)
         }
+        // loadeddata fires at readyState 2 and canplay at 3.  We used
+        // to accept whichever arrived first, which meant ALWAYS 2 —
+        // the bare minimum, one decoded frame and nothing buffered
+        // behind it.  Now loadeddata only prompts a re-check; we do
+        // not report ready until the element actually has future data.
         var handler = function () {
           if (loadedSlug !== slug) { fire(false); return }
-          fire(true)
+          if (sharedVideo.readyState >= 3) fire(true)
         }
-        sharedVideo.addEventListener('canplay',    handler)
-        sharedVideo.addEventListener('loadeddata', handler)
+        sharedVideo.addEventListener('canplay',       handler)
+        sharedVideo.addEventListener('canplaythrough', handler)
+        sharedVideo.addEventListener('loadeddata',    handler)
 
         // Kick the decoder.  Without this, iOS Safari never decodes
         // the first frame after an src swap.  AbortError on play()
@@ -2354,8 +3207,8 @@
               // a secondary readiness signal — but only if the
               // actual decoded data is available.
               if (loadedSlug !== slug) { fire(false); return }
-              if (sharedVideo.readyState >= 2) fire(true)
-              // else: wait for canplay/loadeddata to fire.
+              if (sharedVideo.readyState >= 3) fire(true)
+              // else: wait for canplay/canplaythrough to fire.
             }).catch(function (err) {
               if (err && err.name === 'AbortError') return
               console.error('[viz] sharedVideo.play() rejected during load for',
@@ -2440,6 +3293,12 @@
       // current active card has actually left view.
       var lastUpdateAt = {}
       var userMutePref = false
+      // Set when iOS refuses UNMUTED autoplay (NotAllowedError).  From
+      // that point on we play muted rather than not at all: a silent
+      // animation is recoverable, a frozen frame on a printed postcard
+      // is not.  audioWatchdog honours this flag so it cannot unmute
+      // us straight back into another rejection.
+      var unmutedDenied = false
       var hasStarted = false
       var hasFoundAny = false
       var notFoundTimer = null
@@ -2503,6 +3362,70 @@
           if (p && p.catch) p.catch(function () {})
         }
       }
+
+      // ── Playback watchdog ────────────────────────────────────────
+      //
+      // The state machine had no way to notice a video that stalled
+      // AFTER playback began.  Every recovery path tested
+      // ``paused || ended`` — but a video starved of data is neither.
+      // ``paused`` stays false the whole time it is buffering, so a
+      // stall on frame 1 was permanent: the plane sat there showing
+      // one frozen frame and nothing in the page ever retried.
+      //
+      // This 10 Hz watchdog makes the plane's visibility a direct
+      // function of whether the video is genuinely advancing:
+      //   * advancing + has future data  -> plane visible
+      //   * not advancing for > 500 ms   -> re-kick play()
+      //   * not advancing for > 1200 ms  -> hide the plane, so the
+      //     user never sees a frozen frame pinned to the postcard
+      // and it recovers on its own the moment bytes arrive.
+      //
+      // It deliberately does nothing while a grace timer is pending
+      // for the slug: that means tracking just dropped and
+      // onImageLost paused the video on purpose.  Re-kicking there
+      // would restart audio after the user looked away.
+      var wdSlug     = null
+      var wdLastTime = -1
+      var wdLastMove = 0
+
+      function playbackWatchdog() {
+        if (!hasStarted) return
+        var slug = activeSlug
+        if (!slug || loadedSlug !== slug) { wdSlug = null; return }
+        if (graceTimers[slug]) { wdSlug = null; return }  // intentionally paused
+
+        var now = performance.now()
+        if (wdSlug !== slug) {          // new card — reset the baseline
+          wdSlug = slug
+          wdLastTime = -1
+          wdLastMove = now
+        }
+
+        var ct = sharedVideo.currentTime
+        if (ct !== wdLastTime) { wdLastTime = ct; wdLastMove = now }
+        var stalledMs = now - wdLastMove
+
+        if (stalledMs < 250 && sharedVideo.readyState >= 3) {
+          setPlaneReady(slug, true)
+          return
+        }
+        if (stalledMs > 500) {
+          try { sharedVideo.muted = (!!userMutePref) || unmutedDenied } catch (_e) {}
+          var p = sharedVideo.play()
+          if (p && p.catch) p.catch(function (err) {
+            if (err && err.name === 'NotAllowedError' && !sharedVideo.muted) {
+              unmutedDenied = true
+              try { sharedVideo.muted = true } catch (_e) {}
+              var mp2 = sharedVideo.play()
+              if (mp2 && mp2.catch) mp2.catch(function () {})
+            }
+          })
+          // Still frozen after 1.2 s — pull the plane rather than
+          // leave a dead still frame sitting on the postcard.
+          if (stalledMs > 1200) setPlaneReady(slug, false)
+        }
+      }
+      setInterval(playbackWatchdog, 100)
 
       // ── Plane-visibility gate ────────────────────────────────────────
       // The chroma-key shader has a ``ready`` uniform that discards
@@ -2613,6 +3536,16 @@
                 'readyState=' + sharedVideo.readyState,
                 'paused=' + sharedVideo.paused,
                 'muted=' + sharedVideo.muted)
+              // iOS refused unmuted autoplay.  Retry MUTED so the
+              // animation still runs.  Without this the card shows a
+              // single decoded frame and never moves.
+              if (err && err.name === 'NotAllowedError' && !sharedVideo.muted) {
+                unmutedDenied = true
+                try { sharedVideo.muted = true } catch (_e) {}
+                var mp = sharedVideo.play()
+                if (mp && mp.catch) mp.catch(function () {})
+                console.warn('[viz] falling back to MUTED playback for', slug)
+              }
             })
           }
         }
@@ -2728,6 +3661,11 @@
       function makeActive(slug) {
         var entry = experiences.find(function (e) { return e.slug === slug })
         if (!entry) return
+
+        // A card is going on screen — it gets the whole connection.
+        // Any background overlay prefetch is cancelled immediately so
+        // it cannot starve this card's decode.
+        try { if (window.vizAbortPrefetch) window.vizAbortPrefetch() } catch (_e) {}
 
         // Retire the previous active card: hide its plane, cancel
         // its grace timer, hide its container.  We do NOT pause
@@ -2858,7 +3796,7 @@
                 (sharedVideo.paused || sharedVideo.ended)) {
               playAudioFor(name)
             }
-          } else if (loadedSlug === name && sharedVideo.readyState >= 2) {
+          } else if (loadedSlug === name && sharedVideo.readyState >= 3) {
             // Plane gate failed to flip ready (rare race with mesh
             // construction).  Loaded + decoded — safe to flip now.
             if (sharedVideo.paused || sharedVideo.ended) {
@@ -2967,8 +3905,19 @@
         installListeners()
       }
 
-      if (window.XR8) onXrLoaded()
-      else window.addEventListener('xrloaded', onXrLoaded)
+      // NOTE THE SEMICOLONS.  Without them, the ``(`` that opens the
+      // audioWatchdog IIFE below is parsed as a call on the RESULT of
+      // window.addEventListener (which is undefined), throwing
+      // "window.addEventListener(...) is not a function" and aborting
+      // EVERY remaining statement in this IIFE — including the
+      // 'viz-ar-start' wiring for runStartSideEffects, the Start-button
+      // listeners and the mute-button listener.  With runStartSideEffects
+      // never running, hasStarted stayed false, the iOS unmuted-autoplay
+      // unlock never happened, and atomicStart's unmute caused iOS to
+      // pause the video the instant a card was found — one decoded frame
+      // pinned to the postcard and no motion.  Do not remove these.
+      if (window.XR8) onXrLoaded();
+      else window.addEventListener('xrloaded', onXrLoaded);
 
       // ── Audio watchdog ──────────────────────────────────────────────
       // Audio comes from the ACTIVE video element.  Every OTHER video
@@ -3011,9 +3960,9 @@
       // is active, the video should be paused.  No multi-element
       // bleed enforcement is needed — there is only one audio
       // source by construction.
-      (function audioWatchdog() {
+      ;(function audioWatchdog() {
         if (activeSlug) {
-          var want = !!userMutePref
+          var want = (!!userMutePref) || unmutedDenied
           if (sharedVideo.muted !== want) {
             try { sharedVideo.muted = want } catch (_e) {}
           }
@@ -3142,32 +4091,65 @@
 
         try { updateMuteUi() } catch (_e) {}
 
-        // ── Browser cache priming for every overlay URL ────────────
+        // ── Serialized idle prefetch (ONE request at a time) ──────
         //
-        // The sharedVideo unlock above only loads the FIRST card's
-        // bytes.  Cache-prime every other card's URL so that when
-        // the user scans card N for the first time, the bytes are
-        // already in the HTTP cache and only the first-frame decode
-        // (~100-300 ms) runs on the src swap — no network round-trip.
+        // WAS: a fetch() fired at EVERY overlay URL simultaneously.
+        // With the 7-card gallery this code was written for, that was
+        // harmless.  With 48 cards x ~7 MB it puts ~340 MB in flight
+        // at once, and because HTTP/2 multiplexes every one of those
+        // streams onto the SAME connection, the card the user is
+        // actually looking at receives roughly 1/48th of the
+        // available bandwidth.  It gets just enough bytes to decode
+        // its first frame — so the plane pops on and the postcard
+        // appears to come alive — and then starves.  The video
+        // stalls on frame 1 and never advances.  That is exactly
+        // the "thumbnail shows but the animation never plays" bug.
         //
-        // fetch() with no-cors is safe across CDN origins; the
-        // bytes land in the browser's HTTP cache and sharedVideo's
-        // implicit load() on the next src swap will find them
-        // there instead of re-fetching.
-        setTimeout(function () {
+        // NOW: at most one prefetch in flight, it only runs while no
+        // card is on screen, and it is aborted the instant a card
+        // goes active (see makeActive).  The card being viewed always
+        // owns the entire connection.
+        var prefetchIdx  = 0
+        var prefetchCtl  = null
+        var prefetchDone = {}
+
+        window.vizAbortPrefetch = function () {
+          if (prefetchCtl) {
+            try { prefetchCtl.abort() } catch (_e) {}
+            prefetchCtl = null
+          }
+        }
+
+        function prefetchNext() {
+          // Never compete with a card that is currently on screen.
+          if (activeSlug) { setTimeout(prefetchNext, 1200); return }
+          while (prefetchIdx < experiences.length &&
+                 prefetchDone[experiences[prefetchIdx].slug]) prefetchIdx++
+          if (prefetchIdx >= experiences.length) return
+
+          var exp = experiences[prefetchIdx]
+          var url = exp.overlay_relpath ||
+            ('experiences/' + exp.slug + '/overlay.mp4')
+          var ctl = (window.AbortController ? new AbortController() : null)
+          prefetchCtl = ctl
+
+          // Only advance the cursor on a completed fetch.  An aborted
+          // one (user scanned a card mid-download) is retried later
+          // rather than being skipped forever.
+          var settle = function (ok) {
+            if (prefetchCtl === ctl) prefetchCtl = null
+            if (ok) { prefetchDone[exp.slug] = true; prefetchIdx++ }
+            setTimeout(prefetchNext, ok ? 150 : 1500)
+          }
           try {
-            experiences.forEach(function (exp, idx) {
-              if (idx === 0) return  // already loaded into sharedVideo
-              var url = exp.overlay_relpath ||
-                ('experiences/' + exp.slug + '/overlay.mp4')
-              if (!url) return
-              try {
-                fetch(url, { mode: 'no-cors', credentials: 'same-origin' })
-                  .catch(function () {})
-              } catch (_e) {}
-            })
-          } catch (_e) {}
-        }, 1500)
+            fetch(url, {
+              mode: 'no-cors',
+              credentials: 'same-origin',
+              signal: ctl ? ctl.signal : undefined
+            }).then(function () { settle(true) }, function () { settle(false) })
+          } catch (_e) { settle(false) }
+        }
+        setTimeout(prefetchNext, 2500)
       }
 
       // Wire into the custom event dispatched by vizDismissStart.

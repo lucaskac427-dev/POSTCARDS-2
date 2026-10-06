@@ -222,7 +222,14 @@ def load_postcard_design_image(
 def extract_primary_colors_from_design(
     source_path: str | Path,
     count: int = 3,
+    variant: int = 0,
 ) -> tuple[str, str, str]:
+    """Pick ``count`` primary colours out of a design.
+
+    ``variant`` rotates through the ranked palette so the Redo button can
+    offer a different combination each press.  ``variant=0`` returns the
+    original top-``count`` selection unchanged.
+    """
     image = _load_design_image_cached(str(Path(source_path).resolve()), 420)
     working = image.copy().convert("RGB")
     working.thumbnail((240, 240), Image.Resampling.LANCZOS)
@@ -248,11 +255,14 @@ def extract_primary_colors_from_design(
             score *= 0.72
         candidates.append((score, color))
 
+    # Collect a deeper pool than we need so ``variant`` has somewhere to
+    # rotate to; the first ``count`` entries are still the original picks.
+    pool_target = max(count * 3, count + 6)
     selected_colors: list[tuple[int, int, int]] = []
     for _, color in sorted(candidates, key=lambda item: item[0], reverse=True):
         if all(_color_distance(color, chosen) >= 58 for chosen in selected_colors):
             selected_colors.append(color)
-        if len(selected_colors) == count:
+        if len(selected_colors) >= pool_target:
             break
 
     if len(selected_colors) < count:
@@ -266,7 +276,74 @@ def extract_primary_colors_from_design(
         fallback_color = DEFAULT_BORDER_COLORS[len(selected_colors) % len(DEFAULT_BORDER_COLORS)]
         selected_colors.append(_hex_to_rgb(fallback_color))
 
+    if variant and len(selected_colors) > count:
+        offset = variant % len(selected_colors)
+        selected_colors = selected_colors[offset:] + selected_colors[:offset]
+
     return tuple(_rgb_to_hex(color) for color in selected_colors[:count])  # type: ignore[return-value]
+
+
+def extract_slogan_palette(
+    source_path: str | Path,
+    variant: int = 0,
+) -> tuple[str, str, str]:
+    """Build a 3-stop gradient ramp for slogan lettering.
+
+    ``render_slogan_wordmark`` uses the three colours as a vertical
+    gradient down the letterforms - top, middle, bottom - inside a
+    near-black outline.  Three unrelated dominant colours therefore
+    produce a muddy, incoherent ramp, which is why picking the design's
+    top-3 colours reads badly as type.
+
+    Instead this borrows a *hue* the design actually contains and builds
+    a coherent pale -> vivid -> deep ramp from it, which is how souvenir
+    lettering is normally drawn.  ``variant`` steps to the next hue in
+    the design, then to two dependable fallback ramps.
+    """
+    import colorsys
+
+    image = _load_design_image_cached(str(Path(source_path).resolve()), 420)
+    working = image.copy().convert("RGB")
+    working.thumbnail((240, 240), Image.Resampling.LANCZOS)
+    quantized = working.quantize(colors=18, method=Image.Quantize.MEDIANCUT)
+    palette = quantized.getpalette() or []
+
+    hues: list[tuple[float, float]] = []
+    for _, palette_index in sorted(quantized.getcolors() or [], reverse=True):
+        red, green, blue = palette[palette_index * 3 : palette_index * 3 + 3]
+        hue, sat, val = colorsys.rgb_to_hsv(red / 255, green / 255, blue / 255)
+        if sat < 0.25 or val < 0.25:
+            continue
+        if any(min(abs(hue - h), 1 - abs(hue - h)) < 0.06 for h, _ in hues):
+            continue
+        hues.append((hue, sat))
+        if len(hues) >= 5:
+            break
+
+    def _ramp(hue: float, sat: float) -> tuple[str, str, str]:
+        sat = max(0.45, min(1.0, sat))
+        stops = ((hue, sat * 0.40, 1.00), (hue, min(1.0, sat), 0.93), (hue, min(1.0, sat * 1.05), 0.58))
+        return tuple(  # type: ignore[return-value]
+            _rgb_to_hex(tuple(int(round(c * 255)) for c in colorsys.hsv_to_rgb(*stop)))
+            for stop in stops
+        )
+
+    ramps: list[tuple[str, str, str]] = [_ramp(h, s) for h, s in hues]
+    if hues:
+        # A single-hue design (an all-blue ocean scene, say) yields only one
+        # ramp, so derive a few more that still belong to the artwork:
+        # the complementary hue reads as a deliberate accent, and a small
+        # analogous shift stays in family while looking different.
+        base_hue, base_sat = hues[0]
+        ramps.append(_ramp((base_hue + 0.50) % 1.0, max(0.70, base_sat)))
+        ramps.append(_ramp((base_hue + 0.08) % 1.0, max(0.60, base_sat)))
+        ramps.append(_ramp((base_hue - 0.08) % 1.0, max(0.60, base_sat)))
+    ramps.append(("#FFF3C4", "#F2B12C", "#8A4A12"))   # classic souvenir gold
+    ramps.append(("#FFE9E3", "#E8543F", "#7A1E14"))   # warm coral
+    ramps.append(("#EAF2FF", "#3E7BD6", "#152F5E"))   # deep marine blue
+    if not ramps:
+        return ("#FFF3C4", "#F2B12C", "#8A4A12")
+    return ramps[variant % len(ramps)]
 
 
 @lru_cache(maxsize=128)
